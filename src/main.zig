@@ -17,8 +17,10 @@ const usage_text =
     \\  reconcile [dir|file]           Reconcile expired IN_FLIGHT WAL intents via resource.read
     \\  import-tfstate <f1.tfstate>... Import one or more .tfstate v4 JSON files into unified graph
     \\  export-tfstate [--out <path>]  Export tracked live state back to a Terraform v4 .tfstate JSON file
-    \\  observe [dir|file]             Run continuous/one-shot drift observer sweep
+    \\  observe [dir|file]             Run continuous/one-shot drift observer sweep (add --reconcile for Mode 1 self-healing)
     \\  observe-health                 Check observer health (exits 0=healthy, 1=unhealthy; ECS Fargate CMD healthCheck)
+    \\  observe-pause                  Break-glass pause auto-reconciliation (--ttl <sec>, --prefix <str>, --reason <text>)
+    \\  observe-resume                 Resume auto-reconciliation (clears --prefix pause or all active pauses)
     \\  ingest-event <event.json>      Mark nodes DRIFTED from an EventBridge/CloudTrail JSON event
     \\  provider fetch [ns/type] [ver] Fetch & verify provider binary from OpenTofu Registry
     \\  schema export-pkl <bin>        Generate strongly-typed Pkl classes from provider schema
@@ -40,7 +42,7 @@ const usage_text =
     \\  --max-age <sec>                Per-node staleness ceiling in seconds (default: 3600 = 1h; 0 = disable)
     \\  --account <id>                 AWS account ID for import-tfstate / export-tfstate filter
     \\  --region <region>              Default AWS region (default: eu-north-1)
-    \\  --prefix <str>                 Node ID prefix for import-tfstate / export-tfstate
+    \\  --prefix <str>                 Node ID prefix for import-tfstate / export-tfstate / observe-pause / observe-resume
     \\  --max-accounts <n>             Blast-radius guardrail: max AWS accounts per apply (0 = unlimited)
     \\  --max-mutations <n>            Blast-radius guardrail: max total mutations per run (0 = unlimited)
     \\  --max-deletes <n>              Blast-radius guardrail: max DELETE mutations (0 = forbid all deletes)
@@ -71,6 +73,15 @@ const usage_text =
     \\  --interval <sec>               Observer poll interval in seconds (default: 30)
     \\  --sqs-queue-url <url>          SQS queue URL for Option B EventBridge CloudTrail events
     \\  --ignore-principal <prefix>    Ignore CloudTrail events from IAM ARN/prefix (repeatable; or $SUBSTATE_IGNORE_PRINCIPALS)
+    \\  --reconcile                    Mode 1 self-healing: auto-remediate DRIFTED nodes back to stored desired config (UPDATE-only)
+    \\  --reconcile-allow-create       Also recreate out-of-band deleted resources during `--reconcile`
+    \\  --reconcile-prefix <str>       Restrict `--reconcile` to node ID prefix (repeatable)
+    \\  --reconcile-type <t1,t2,...>   Restrict `--reconcile` to resource type(s) (repeatable/comma-separated)
+    \\  --reconcile-max-per-sweep <n>  Max nodes auto-remediated per observe sweep (default: 10)
+    \\  --reconcile-max-attempts <n>   Anti-flap limit per node per hour before quarantine (default: 3)
+    \\  --reconcile-cooldown <sec>     Minimum cooldown between auto-fixes on the same node (default: 60)
+    \\  --ttl <sec>                    Auto-expiring pause TTL in seconds for `observe-pause` (default: 3600)
+    \\  --reason <text>                Reason/ticket annotation for `observe-pause`
     \\  --aws-profile <name>           AWS CLI profile for SQS polling (default: $AWS_PROFILE)
     \\  --wait-sec <0..20>             SQS long-poll wait time in seconds (default: 20)
     \\  --drifted-only                 Only refresh DRIFTED/RECONCILE_NEEDED nodes during observe sweep
@@ -113,6 +124,7 @@ const CliConfig = struct {
     account_filter: ?[]const u8 = null,
     region: []const u8 = "eu-north-1",
     prefix: []const u8 = "",
+    prefix_set: bool = false,
     max_accounts: usize = 0,
     max_mutations: usize = 0,
     max_deletes: ?usize = null,
@@ -142,12 +154,21 @@ const CliConfig = struct {
     aws_profile: ?[]const u8 = null,
     wait_sec: u8 = 20,
     drifted_only: bool = false,
+    reconcile_enabled: bool = false,
+    reconcile_allow_create: bool = false,
+    reconcile_max_per_sweep: usize = 10,
+    reconcile_max_attempts: usize = 3,
+    reconcile_cooldown_sec: i64 = 60,
+    pause_ttl_sec: i64 = 3600,
+    pause_reason: []const u8 = "",
     resources_csv: ?[]const u8 = null,
     core_import: []const u8 = "../substate/Core.pkl",
     out_path: ?[]const u8 = null,
     protected_types: std.ArrayList([]const u8) = .empty,
     allowed_prefixes: std.ArrayList([]const u8) = .empty,
     ignore_principals: std.ArrayList([]const u8) = .empty,
+    reconcile_prefixes: std.ArrayList([]const u8) = .empty,
+    reconcile_types: std.ArrayList([]const u8) = .empty,
     hcl_vars: std.ArrayList([]const u8) = .empty,
     hcl_var_files: std.ArrayList([]const u8) = .empty,
     provider_maps: std.ArrayList([]const u8) = .empty,
@@ -261,6 +282,7 @@ fn runCli(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--prefix") and i + 1 < args.len) {
             i += 1;
             cfg.prefix = args[i];
+            cfg.prefix_set = true;
         } else if (std.mem.eql(u8, arg, "--max-accounts") and i + 1 < args.len) {
             i += 1;
             cfg.max_accounts = try std.fmt.parseInt(usize, args[i], 10);
@@ -349,6 +371,35 @@ fn runCli(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--ignore-principal") and i + 1 < args.len) {
             i += 1;
             try cfg.ignore_principals.append(alloc, args[i]);
+        } else if (std.mem.eql(u8, arg, "--reconcile")) {
+            cfg.reconcile_enabled = true;
+        } else if (std.mem.eql(u8, arg, "--reconcile-allow-create")) {
+            cfg.reconcile_allow_create = true;
+        } else if (std.mem.eql(u8, arg, "--reconcile-prefix") and i + 1 < args.len) {
+            i += 1;
+            try cfg.reconcile_prefixes.append(alloc, args[i]);
+        } else if (std.mem.eql(u8, arg, "--reconcile-type") and i + 1 < args.len) {
+            i += 1;
+            var tit = std.mem.splitScalar(u8, args[i], ',');
+            while (tit.next()) |tok| {
+                const tr = std.mem.trim(u8, tok, " \t\r\n");
+                if (tr.len > 0) try cfg.reconcile_types.append(alloc, tr);
+            }
+        } else if (std.mem.eql(u8, arg, "--reconcile-max-per-sweep") and i + 1 < args.len) {
+            i += 1;
+            cfg.reconcile_max_per_sweep = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--reconcile-max-attempts") and i + 1 < args.len) {
+            i += 1;
+            cfg.reconcile_max_attempts = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--reconcile-cooldown") and i + 1 < args.len) {
+            i += 1;
+            cfg.reconcile_cooldown_sec = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--ttl") and i + 1 < args.len) {
+            i += 1;
+            cfg.pause_ttl_sec = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--reason") and i + 1 < args.len) {
+            i += 1;
+            cfg.pause_reason = args[i];
         } else if (std.mem.eql(u8, arg, "--aws-profile") and i + 1 < args.len) {
             i += 1;
             cfg.aws_profile = args[i];
@@ -541,6 +592,31 @@ fn runCli(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "observe-pause")) {
+        const now_sec = substate.executor.nowUnixSeconds(io);
+        const pref = if (cfg.prefix_set) cfg.prefix else "";
+        try store.setReconcilePause(pref, cfg.pause_reason, now_sec, cfg.pause_ttl_sec);
+        const scope = if (pref.len == 0) "ALL" else pref;
+        try out.print("Paused auto-reconciliation for scope='{s}' for {d}s (expires_at={d}, reason='{s}')\n", .{
+            scope,
+            @max(cfg.pause_ttl_sec, 1),
+            now_sec + @max(cfg.pause_ttl_sec, 1),
+            cfg.pause_reason,
+        });
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "observe-resume")) {
+        const target: ?[]const u8 = if (cfg.prefix_set) cfg.prefix else null;
+        try store.clearReconcilePause(target);
+        if (target) |pref| {
+            try out.print("Resumed auto-reconciliation for prefix='{s}'\n", .{pref});
+        } else {
+            try out.writeAll("Resumed auto-reconciliation (cleared all active pauses).\n");
+        }
+        return;
+    }
+
     if (std.mem.eql(u8, cmd, "import-tfstate")) {
         if (cfg.positionals.items.len == 0) {
             try out.writeAll("Error: specify at least one .tfstate file\n");
@@ -644,6 +720,8 @@ fn runCli(init: std.process.Init) !void {
 
         var singleflight = substate.observer.ReadSingleflight.init(alloc, io);
         defer singleflight.deinit();
+        var flap_tracker = substate.reconciler.FlapTracker.init(alloc, io);
+        defer flap_tracker.deinit();
         var last_full_sweep_sec: i64 = 0;
 
         while (!substate.executor.shutdown_requested.load(.acquire)) {
@@ -770,9 +848,61 @@ fn runCli(init: std.process.Init) !void {
                     sweep.drifted,
                 });
             }
+
+            var reconcile_had_errors = false;
+            if (cfg.reconcile_enabled and sweep.errors == 0 and !substate.executor.shutdown_requested.load(.acquire)) {
+                const rec = substate.reconciler.reconcileDriftedNodes(alloc, io, store, &providers, &flap_tracker, .{
+                    .allow_create = cfg.reconcile_allow_create,
+                    .allow_replace = false,
+                    .allowed_prefixes = cfg.reconcile_prefixes.items,
+                    .allowed_types = cfg.reconcile_types.items,
+                    .max_per_sweep = cfg.reconcile_max_per_sweep,
+                    .max_attempts_per_window = cfg.reconcile_max_attempts,
+                    .cooldown_sec = cfg.reconcile_cooldown_sec,
+                    .lease_ttl_sec = cfg.lease_ttl,
+                    .observer_id = obs_id,
+                }) catch |err| blk: {
+                    const rec_err_now = substate.executor.nowUnixSeconds(io);
+                    health_state.recordFailure(rec_err_now, @errorName(err));
+                    if (cfg.health_file) |hpath| {
+                        health_state.writeHealthFile(alloc, io, hpath, rec_err_now) catch {};
+                    }
+                    store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch {};
+                    try out.print("Observe reconcile error: {s} (health=unhealthy)\n", .{@errorName(err)});
+                    reconcile_had_errors = true;
+                    break :blk substate.reconciler.ReconcileSummary{ .errors = 1 };
+                };
+                if (!reconcile_had_errors) {
+                    const rec_now = substate.executor.nowUnixSeconds(io);
+                    const total_quarantined = @max(rec.quarantined, flap_tracker.quarantinedCount(rec_now));
+                    health_state.recordReconcile(rec_now, rec.remediated, rec.blocked_unsafe, total_quarantined, rec.errors);
+                    if (cfg.health_file) |hpath| {
+                        health_state.writeHealthFile(alloc, io, hpath, rec_now) catch {};
+                    }
+                    if (rec.errors > 0) {
+                        reconcile_had_errors = true;
+                        store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch {};
+                    }
+                    try out.print(
+                        "Observe reconcile: remediated={d} (updated={d} created={d}) clean={d} blocked={d} quarantined={d} paused={d} locked={d} errors={d}\n",
+                        .{
+                            rec.remediated,
+                            rec.updated,
+                            rec.created,
+                            rec.already_clean,
+                            rec.blocked_unsafe,
+                            total_quarantined,
+                            rec.paused_skipped,
+                            rec.locked_skipped,
+                            rec.errors,
+                        },
+                    );
+                }
+            }
+
             try out.flush();
             if (cfg.once) {
-                if (sweep.errors > 0) return error.ObserverUnhealthy;
+                if (sweep.errors > 0 or reconcile_had_errors) return error.ObserverUnhealthy;
                 break;
             }
             if (substate.executor.shutdown_requested.load(.acquire)) break;

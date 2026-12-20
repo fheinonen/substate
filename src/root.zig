@@ -14,6 +14,7 @@ pub const metrics = @import("engine/metrics.zig");
 pub const planner = @import("engine/planner.zig");
 pub const executor = @import("engine/executor.zig");
 pub const observer = @import("engine/observer.zig");
+pub const reconciler = @import("engine/reconciler.zig");
 pub const health = @import("engine/health.zig");
 pub const tfstate = @import("importer/tfstate.zig");
 pub const opentofu = @import("registry/opentofu.zig");
@@ -37,6 +38,7 @@ test {
     _ = planner;
     _ = executor;
     _ = observer;
+    _ = reconciler;
     _ = health;
     _ = tfstate;
     _ = opentofu;

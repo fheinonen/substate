@@ -22,6 +22,10 @@ pub const Snapshot = struct {
     last_sweep_polled: usize,
     last_sweep_drifted: usize,
     last_sweep_errors: usize,
+    reconcile_remediated_total: usize = 0,
+    reconcile_blocked: usize = 0,
+    reconcile_quarantined: usize = 0,
+    reconcile_errors: usize = 0,
     draining: bool,
     last_error_buf: [128]u8 = undefined,
     last_error_len: usize = 0,
@@ -49,6 +53,10 @@ pub const HealthState = struct {
     last_sweep_polled: usize = 0,
     last_sweep_drifted: usize = 0,
     last_sweep_errors: usize = 0,
+    reconcile_remediated_total: usize = 0,
+    reconcile_blocked: usize = 0,
+    reconcile_quarantined: usize = 0,
+    reconcile_errors: usize = 0,
     draining: bool = false,
     last_error_buf: [128]u8 = undefined,
     last_error_len: usize = 0,
@@ -86,7 +94,31 @@ pub const HealthState = struct {
         self.last_sweep_polled = polled;
         self.last_sweep_drifted = drifted;
         self.last_sweep_errors = 0;
+        self.reconcile_errors = 0;
         self.last_error_len = 0;
+    }
+
+    pub fn recordReconcile(
+        self: *HealthState,
+        now_sec: i64,
+        remediated: usize,
+        blocked: usize,
+        quarantined: usize,
+        reconcile_errors: usize,
+    ) void {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        self.last_attempt_at = now_sec;
+        self.reconcile_remediated_total += remediated;
+        self.reconcile_blocked = blocked;
+        self.reconcile_quarantined = quarantined;
+        self.reconcile_errors = reconcile_errors;
+        if (reconcile_errors > 0) {
+            self.consecutive_errors += 1;
+            self.errors_total += 1;
+            self.setLastErrorLocked("ReconcileApplyErrors");
+        }
     }
 
     pub fn recordPartialObserveErrors(
@@ -148,6 +180,10 @@ pub const HealthState = struct {
             .last_sweep_polled = self.last_sweep_polled,
             .last_sweep_drifted = self.last_sweep_drifted,
             .last_sweep_errors = self.last_sweep_errors,
+            .reconcile_remediated_total = self.reconcile_remediated_total,
+            .reconcile_blocked = self.reconcile_blocked,
+            .reconcile_quarantined = self.reconcile_quarantined,
+            .reconcile_errors = self.reconcile_errors,
             .draining = self.draining,
             .last_error_len = self.last_error_len,
         };
@@ -163,6 +199,10 @@ pub const HealthState = struct {
             snap.healthy = false;
             snap.status = "unhealthy";
             snap.reason = "observe_read_errors";
+        } else if (self.reconcile_errors > 0) {
+            snap.healthy = false;
+            snap.status = "unhealthy";
+            snap.reason = "reconcile_errors";
         } else if (self.consecutive_errors > 0) {
             snap.healthy = false;
             snap.status = "unhealthy";
@@ -231,6 +271,22 @@ pub const HealthState = struct {
         try w.writeAll("# TYPE substate_observe_errors_total counter\n");
         try w.print("substate_observe_errors_total{{observer_id=\"{s}\"}} {d}\n", .{ snap.observer_id, snap.errors_total });
 
+        try w.writeAll("# HELP substate_observe_reconcile_remediated_total Total drifted nodes auto-remediated.\n");
+        try w.writeAll("# TYPE substate_observe_reconcile_remediated_total counter\n");
+        try w.print("substate_observe_reconcile_remediated_total{{observer_id=\"{s}\"}} {d}\n", .{ snap.observer_id, snap.reconcile_remediated_total });
+
+        try w.writeAll("# HELP substate_observe_reconcile_blocked Drifted nodes blocked from auto-remediation (REPLACE/CREATE safety guardrail).\n");
+        try w.writeAll("# TYPE substate_observe_reconcile_blocked gauge\n");
+        try w.print("substate_observe_reconcile_blocked{{observer_id=\"{s}\"}} {d}\n", .{ snap.observer_id, snap.reconcile_blocked });
+
+        try w.writeAll("# HELP substate_observe_reconcile_quarantined Nodes quarantined by anti-flapping circuit breaker.\n");
+        try w.writeAll("# TYPE substate_observe_reconcile_quarantined gauge\n");
+        try w.print("substate_observe_reconcile_quarantined{{observer_id=\"{s}\"}} {d}\n", .{ snap.observer_id, snap.reconcile_quarantined });
+
+        try w.writeAll("# HELP substate_observe_reconcile_errors Errors during the most recent auto-reconciliation pass.\n");
+        try w.writeAll("# TYPE substate_observe_reconcile_errors gauge\n");
+        try w.print("substate_observe_reconcile_errors{{observer_id=\"{s}\"}} {d}\n", .{ snap.observer_id, snap.reconcile_errors });
+
         return try out.toOwnedSlice();
     }
 
@@ -290,7 +346,9 @@ fn formatSnapshotJson(alloc: Allocator, snap: *const Snapshot) ![]u8 {
         ",\"sqs_enabled\":{s},\"started_at\":{d},\"last_success_at\":{d},\"last_attempt_at\":{d}," ++
             "\"age_sec\":{d},\"max_stale_sec\":{d},\"consecutive_errors\":{d}," ++
             "\"cycles_total\":{d},\"errors_total\":{d},\"last_sweep_polled\":{d}," ++
-            "\"last_sweep_drifted\":{d},\"last_sweep_errors\":{d},\"draining\":{s}",
+            "\"last_sweep_drifted\":{d},\"last_sweep_errors\":{d}," ++
+            "\"reconcile_remediated_total\":{d},\"reconcile_blocked\":{d}," ++
+            "\"reconcile_quarantined\":{d},\"reconcile_errors\":{d},\"draining\":{s}",
         .{
             if (snap.sqs_enabled) "true" else "false",
             snap.started_at,
@@ -304,6 +362,10 @@ fn formatSnapshotJson(alloc: Allocator, snap: *const Snapshot) ![]u8 {
             snap.last_sweep_polled,
             snap.last_sweep_drifted,
             snap.last_sweep_errors,
+            snap.reconcile_remediated_total,
+            snap.reconcile_blocked,
+            snap.reconcile_quarantined,
+            snap.reconcile_errors,
             if (snap.draining) "true" else "false",
         },
     );
@@ -419,6 +481,10 @@ pub fn checkHealthFile(
         .last_sweep_polled = @intCast(@max(getIntField(obj, "last_sweep_polled", 0), 0)),
         .last_sweep_drifted = @intCast(@max(getIntField(obj, "last_sweep_drifted", 0), 0)),
         .last_sweep_errors = if (sweep_errs > 0) @intCast(sweep_errs) else 0,
+        .reconcile_remediated_total = @intCast(@max(getIntField(obj, "reconcile_remediated_total", 0), 0)),
+        .reconcile_blocked = @intCast(@max(getIntField(obj, "reconcile_blocked", 0), 0)),
+        .reconcile_quarantined = @intCast(@max(getIntField(obj, "reconcile_quarantined", 0), 0)),
+        .reconcile_errors = @intCast(@max(getIntField(obj, "reconcile_errors", 0), 0)),
         .draining = draining,
     };
     const le = getStrField(obj, "last_error", "");
@@ -436,6 +502,10 @@ pub fn checkHealthFile(
         snap.healthy = false;
         snap.status = "unhealthy";
         snap.reason = "observe_read_errors";
+    } else if (snap.reconcile_errors > 0) {
+        snap.healthy = false;
+        snap.status = "unhealthy";
+        snap.reason = "reconcile_errors";
     } else if (consec_errs > 0) {
         snap.healthy = false;
         snap.status = "unhealthy";

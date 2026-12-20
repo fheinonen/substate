@@ -92,6 +92,13 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\    expires_at INTEGER NOT NULL
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_observer_expires ON observer_heartbeats(expires_at);
+    \\CREATE TABLE IF NOT EXISTS reconcile_pauses (
+    \\    prefix TEXT PRIMARY KEY,
+    \\    reason TEXT NOT NULL DEFAULT '',
+    \\    created_at INTEGER NOT NULL,
+    \\    expires_at INTEGER NOT NULL
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_reconcile_pauses_exp ON reconcile_pauses(expires_at);
 ;
 
 const SQLITE_TRANSIENT: c.sqlite3_destructor_type = @ptrFromInt(std.math.maxInt(usize));
@@ -167,6 +174,9 @@ pub const SqliteStore = struct {
         .recordObserverHeartbeat = recordObserverHeartbeatImpl,
         .hasActiveObserver = hasActiveObserverImpl,
         .listObserverHeartbeats = listObserverHeartbeatsImpl,
+        .setReconcilePause = setReconcilePauseImpl,
+        .clearReconcilePause = clearReconcilePauseImpl,
+        .listActiveReconcilePauses = listActiveReconcilePausesImpl,
     };
 
     fn fromPtr(ptr: *anyopaque) *SqliteStore {
@@ -1270,6 +1280,82 @@ pub const SqliteStore = struct {
                 .last_heartbeat_at = last_hb,
                 .last_sweep_at = last_sw,
                 .expires_at = exp,
+            });
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
+    fn setReconcilePauseImpl(
+        ptr: *anyopaque,
+        prefix: []const u8,
+        reason: []const u8,
+        now_sec: i64,
+        ttl_sec: i64,
+    ) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "INSERT INTO reconcile_pauses(prefix, reason, created_at, expires_at) VALUES(?1, ?2, ?3, ?4) " ++
+                "ON CONFLICT(prefix) DO UPDATE SET reason = excluded.reason, created_at = excluded.created_at, expires_at = excluded.expires_at;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, prefix);
+        try bindText(stmt, 2, reason);
+        _ = c.sqlite3_bind_int64(stmt, 3, now_sec);
+        _ = c.sqlite3_bind_int64(stmt, 4, now_sec + @max(ttl_sec, 1));
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+    }
+
+    fn clearReconcilePauseImpl(ptr: *anyopaque, prefix: ?[]const u8) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        if (prefix) |p| {
+            const stmt = try prepare(self.db, "DELETE FROM reconcile_pauses WHERE prefix = ?1;");
+            defer _ = c.sqlite3_finalize(stmt);
+            try bindText(stmt, 1, p);
+            if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        } else {
+            try execSimple(self.db, "DELETE FROM reconcile_pauses;");
+        }
+    }
+
+    fn listActiveReconcilePausesImpl(ptr: *anyopaque, alloc: Allocator, now_sec: i64) StoreError![]gs.ReconcilePauseRecord {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "SELECT prefix, reason, created_at, expires_at FROM reconcile_pauses WHERE expires_at > ?1 ORDER BY prefix;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_int64(stmt, 1, now_sec);
+
+        var out: std.ArrayList(gs.ReconcilePauseRecord) = .empty;
+        errdefer {
+            for (out.items) |*r| r.deinit(alloc);
+            out.deinit(alloc);
+        }
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+            const pref = try colText(alloc, stmt, 0);
+            errdefer alloc.free(pref);
+            const reason = try colText(alloc, stmt, 1);
+            errdefer alloc.free(reason);
+            const created = c.sqlite3_column_int64(stmt, 2);
+            const expires = c.sqlite3_column_int64(stmt, 3);
+            try out.append(alloc, .{
+                .prefix = pref,
+                .reason = reason,
+                .created_at = created,
+                .expires_at = expires,
             });
         }
         return try out.toOwnedSlice(alloc);

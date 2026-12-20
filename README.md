@@ -209,6 +209,7 @@ Built specifically for the failure modes that actually break IaC control planes:
 | **Single-Primary Postgres Hygiene & One-Shot Migration** | Lock pile-ups (`SET lock_timeout='5s'; SET statement_timeout='30s'`), poisoned idle connections (`PQTRANS_IDLE` guard), full-table observer scans (composite indexes), and risky SQLite → Postgres cutovers (`substate migrate` copies nodes, edges, WAL intents, and idempotency keys with bit-for-bit SHA-256 parity). | `substate migrate --from substate.db --to postgres://...`, `substate migrate verify` |
 | **External-First SLI Metrics & Rollback Escape Hatch** | Blind error budgets in CI (append-only `O_APPEND` JSONL or atomic-rename Prometheus `.prom` export) and vendor lock-in (lossless `.tfstate` v4 export back to Terraform / OpenTofu). | `--metrics-out <path>`, `substate export-tfstate --out rollback.tfstate` |
 | **Observer Health Checks (Fargate / K8s / Monitoring)** | Silent drift-observer failures (expired creds, broken SQS/DB, failed `resource.read`, or hung daemon). Immediately invalidates DB heartbeat (`substate plan` fails safe to live refresh) and flips `substate observe-health` (exit code `1`) + optional `/healthz` (`503`). | `substate observe --daemon --health-file /tmp/health.json [--health-listen 0.0.0.0:8080]`, `substate observe-health` |
+| **Mode 1 Continuous Drift Self-Healing** | Out-of-band security/config drift lingering between CI runs. Opt-in `--reconcile` auto-heals drifted resources back to stored `desired_config_json` under subgraph leases (**in-place `UPDATE` only** by default; skips active CI leases, blocks `REPLACE`/`CREATE`, quarantines flapping nodes, supports DB-backed TTL break-glass pause). | `substate observe --daemon --reconcile [--reconcile-type ...]`, `substate observe-pause --ttl 7200`, `substate observe-resume` |
 
 #### Running `substate observe` on Amazon ECS Fargate
 
@@ -221,6 +222,8 @@ Use the built-in `substate observe-health` command directly as your ECS containe
     "--db", "postgres://user:pass@rds-host:5432/substate?sslmode=verify-full",
     "--sqs-queue-url", "https://sqs.eu-north-1.amazonaws.com/111122223333/substate-drift",
     "--ignore-principal", "arn:aws:iam::111122223333:role/substate-ci-deployer",
+    "--reconcile",
+    "--reconcile-type", "aws_security_group,aws_s3_bucket_public_access_block,aws_iam_role_policy",
     "--observer-id", "fargate-observer-eu-north-1",
     "--health-file", "/tmp/substate-observe-health.json"
   ],
@@ -236,6 +239,7 @@ Use the built-in `substate observe-health` command directly as your ECS containe
 
 - **Local file check (`--health-file`)**: checks the atomic JSON status snapshot AND enforces wall-clock staleness (`now - last_success_at <= max_stale_sec`), catching hung/deadlocked daemons with zero extra DB connections per probe.
 - **Direct DB check (`substate observe-health --db postgres://...`)**: checks `observer_heartbeats` directly from any monitoring script, Lambda, or laptop (exits `0` when active & healthy, `1` when missing, expired, erroring, draining, or DB unreachable).
+- **Break-glass incident pause**: freeze auto-remediation across all Fargate replicas during an incident with an auto-expiring TTL (`substate observe-pause --db postgres://... --ttl 7200 --prefix prod/net/ --reason "INC-1234"`), and resume early anytime with `substate observe-resume`.
 - **Optional HTTP endpoint (`--health-listen 0.0.0.0:8080`)**: exposes `/healthz` and `/readyz` (`200` / `503` JSON), `/livez`, and `/metrics` (Prometheus text) when needed for ALB target groups or Prometheus/CloudWatch Agent scraping.
 
 ### Optional: Pkl Authoring Layer & Auto-Generated AWS Schemas

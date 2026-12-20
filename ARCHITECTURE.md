@@ -233,9 +233,12 @@ Drift detection is decoupled from CI plans so plans stay fast without blinding o
    - Benign provider read normalizations are filtered by confirming with `resource.plan` against `desired_config_json`.
    - Observer DB updates strictly ignore `IN_FLIGHT` nodes (`WHERE status != 'IN_FLIGHT'`) so background sweeps can never clobber an active apply.
 4. **Health Checks & Immediate Fail-Safe (`src/engine/health.zig`)**:
-   - On any SQS poll error, sweep error, or per-node `resource.read` error (`sweep.errors > 0`), `substate observe` immediately invalidates its `observer_heartbeats` row (`expires_at = 0`, `mode = "error"`), causing `substate plan` to fail safe back to full live refresh immediately rather than waiting for TTL expiry.
+   - On any SQS poll error, sweep error, per-node `resource.read` error (`sweep.errors > 0`), or reconcile apply error, `substate observe` immediately invalidates its `observer_heartbeats` row (`expires_at = 0`, `mode = "error"`), causing `substate plan` to fail safe back to full live refresh immediately rather than waiting for TTL expiry.
    - `substate observe-health` checks either the atomic JSON file (`--health-file`, with live wall-clock staleness enforcement) or the `GraphStore` `observer_heartbeats` table (`--db`), exiting `0` when healthy and `1` when unhealthy — designed for Amazon ECS Fargate `CMD` container health checks (`["CMD", "substate", "observe-health", ...]`) and Kubernetes `exec` probes without opening a port or requiring `curl`.
    - Optional `--health-listen <addr:port>` adds a zero-dependency HTTP server exposing `/healthz`, `/readyz` (`200`/`503` JSON), `/livez`, and `/metrics` (Prometheus text).
+5. **Mode 1 Continuous Drift Self-Healing (`src/engine/reconciler.zig`)**:
+   - Opt-in via `substate observe --reconcile`: reconciles `DRIFTED` resources back to their stored `desired_config_json` using per-node subgraph leases and crash-safe WAL intents.
+   - **Production Guardrails**: in-place `UPDATE` only by default (blocks `REPLACE` and out-of-band `CREATE` unless `--reconcile-allow-create`), scopeable by `--reconcile-prefix` / `--reconcile-type` / `--reconcile-max-per-sweep`, gracefully skips actively leased CI nodes (`SubgraphLocked`), enforces a per-node sliding-window `FlapTracker` circuit breaker (quarantines flapping nodes and surfaces `reconcile_quarantined` / `reconcile_blocked` metrics), and respects DB-backed auto-expiring break-glass pauses (`reconcile_pauses` via `substate observe-pause` / `observe-resume`).
 
 ---
 
@@ -259,6 +262,7 @@ substate/
 │   │   ├── scheduler.zig          # Adaptive per-(account, service) token-bucket scheduler
 │   │   ├── resilience.zig         # Idempotency fingerprints, staged rollout waves, Chaos Monkey
 │   │   ├── observer.zig           # CloudTrail/SQS drift consumer, sweeps, ReadSingleflight
+│   │   ├── reconciler.zig         # Mode 1 continuous drift self-healing, FlapTracker, break-glass pauses
 │   │   ├── health.zig             # Observer health state, CLI observe-health checks, optional HTTP /healthz & /metrics
 │   │   └── metrics.zig            # External-first SLI exporter (O_APPEND .jsonl & atomic .prom)
 │   ├── shim/client.zig            # Multiplexed Zig JSON-RPC client (stdio + Unix socket + timeouts)

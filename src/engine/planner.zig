@@ -1074,7 +1074,7 @@ fn isDataNode(node_id: []const u8, ir_map: *const std.StringHashMapUnmanaged(*co
 
 /// Exploits AWS provider v6 per-resource `region` attribute when config doesn't override it.
 /// Only injects `region` for resource types that accept a regional scope (omits global org resources).
-fn injectRegionIfNeeded(alloc: Allocator, config_json: []const u8, region: []const u8) ![]const u8 {
+pub fn injectRegionIfNeeded(alloc: Allocator, config_json: []const u8, region: []const u8) ![]const u8 {
     _ = region;
     return try alloc.dupe(u8, config_json);
 }

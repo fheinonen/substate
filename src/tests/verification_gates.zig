@@ -13,6 +13,7 @@ const executor = @import("../engine/executor.zig");
 const scheduler = @import("../engine/scheduler.zig");
 const resilience = @import("../engine/resilience.zig");
 const observer = @import("../engine/observer.zig");
+const reconciler = @import("../engine/reconciler.zig");
 const health = @import("../engine/health.zig");
 const tfstate = @import("../importer/tfstate.zig");
 
@@ -2820,6 +2821,178 @@ test "Post-lease TOCTOU guard rejects stale plans on concurrent apply, observer 
         executor.applyPlan(alloc, io, store, &pm_sub, &ir_sub, &plan_sub, .{ .run_id = "toctou-upstream-race" }),
     );
 }
+
+test "Mode 1 observer auto-reconcile self-heals drift while enforcing leases, break-glass pause, UPDATE-only default, and anti-flap quarantine" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = Io.Clock.real.now(io).nanoseconds;
+    const db_path = try std.fmt.allocPrint(alloc, "/tmp/substate-mode1-{d}.db", .{tag});
+    defer alloc.free(db_path);
+    defer Io.Dir.cwd().deleteFile(io, db_path) catch {};
+
+    const cloud_path = try std.fmt.allocPrint(alloc, "/tmp/substate-mode1-cloud-{d}.json", .{tag});
+    defer alloc.free(cloud_path);
+    defer Io.Dir.cwd().deleteFile(io, cloud_path) catch {};
+
+    const sqlite = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const shim = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer shim.deinit();
+
+    const ir_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "args": ["-protocol", "5"],
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{ "id": "sec/bucket", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "mode1-sec-bkt", "tags": {{ "env": "prod-sec" }} }} }},
+        \\    {{ "id": "app/bucket", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "mode1-app-bkt", "tags": {{ "env": "prod-app" }} }} }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_path });
+    defer alloc.free(ir_json);
+
+    var ir = try ir_mod.parseGraphIR(alloc, ir_json);
+    defer ir.deinit();
+    var pm = planner.ProviderManager.init(alloc, io, shim, &ir, null);
+    defer pm.deinit();
+
+    // 1. Initial apply provisions both buckets and stores `desired_config_json`.
+    var p0 = try planner.planGraph(alloc, io, store, &pm, &ir, .{});
+    defer p0.deinit();
+    const s0 = try executor.applyPlan(alloc, io, store, &pm, &ir, &p0, .{ .run_id = "mode1-init" });
+    try std.testing.expectEqual(@as(usize, 2), s0.created);
+
+    var tracker = reconciler.FlapTracker.init(alloc, io);
+    defer tracker.deinit();
+
+    // 2. Inject out-of-band tag drift on `sec/bucket` directly in cloud state.
+    {
+        const raw = try Io.Dir.cwd().readFileAlloc(io, cloud_path, alloc, .limited(1024 * 1024));
+        defer alloc.free(raw);
+        const hacked = try std.mem.replaceOwned(u8, alloc, raw, "\"prod-sec\"", "\"hacked\"");
+        defer alloc.free(hacked);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = cloud_path, .data = hacked });
+    }
+    const sw1 = try observer.runObserveSweep(alloc, io, store, &pm, .{ .observer_id = "m1-obs" });
+    try std.testing.expectEqual(@as(usize, 1), sw1.drifted);
+
+    // 2a. Active CI lease on `sec/bucket` -> reconciler MUST skip (`locked_skipped=1`) and NOT fight CI!
+    {
+        const seeds = [_][]const u8{"sec/bucket"};
+        var ci_lease = try store.acquireSubgraphLease(alloc, &seeds, "ci-deploy-active", executor.nowUnixSeconds(io), 60);
+        defer ci_lease.deinit(alloc);
+        defer store.releaseLease("ci-deploy-active") catch {};
+
+        const rec_locked = try reconciler.reconcileDriftedNodes(alloc, io, store, &pm, &tracker, .{
+            .cooldown_sec = 0,
+            .observer_id = "m1-obs",
+        });
+        try std.testing.expectEqual(@as(usize, 1), rec_locked.locked_skipped);
+        try std.testing.expectEqual(@as(usize, 0), rec_locked.remediated);
+    }
+
+    // 2b. Break-glass pause on `sec/` -> reconciler MUST skip (`paused_skipped=1`)!
+    try store.setReconcilePause("sec/", "INC-3AM", executor.nowUnixSeconds(io), 3600);
+    {
+        const rec_paused = try reconciler.reconcileDriftedNodes(alloc, io, store, &pm, &tracker, .{
+            .cooldown_sec = 0,
+            .observer_id = "m1-obs",
+        });
+        try std.testing.expectEqual(@as(usize, 1), rec_paused.paused_skipped);
+        try std.testing.expectEqual(@as(usize, 0), rec_paused.remediated);
+    }
+    try store.clearReconcilePause("sec/");
+
+    // 2c. Resume -> reconciler auto-heals `sec/bucket` back to env=prod-sec (`updated=1`)!
+    const rec_heal = try reconciler.reconcileDriftedNodes(alloc, io, store, &pm, &tracker, .{
+        .cooldown_sec = 0,
+        .max_attempts_per_window = 2,
+        .observer_id = "m1-obs",
+    });
+    try std.testing.expectEqual(@as(usize, 1), rec_heal.remediated);
+    try std.testing.expectEqual(@as(usize, 1), rec_heal.updated);
+    {
+        var n = (try store.getNode(alloc, "sec/bucket")).?;
+        defer n.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.CLEAN, n.status);
+        try std.testing.expect(std.mem.indexOf(u8, n.live_state_json.?, "prod-sec") != null);
+    }
+
+    // 3. Anti-flapping circuit breaker: 2nd drift heals (hits max_attempts=2 -> quarantined!),
+    //    3rd drift is quarantined (`quarantined=1, remediated=0`)!
+    for (0..2) |round| {
+        const raw = try Io.Dir.cwd().readFileAlloc(io, cloud_path, alloc, .limited(1024 * 1024));
+        defer alloc.free(raw);
+        const hacked = try std.mem.replaceOwned(u8, alloc, raw, "\"prod-sec\"", "\"flap\"");
+        defer alloc.free(hacked);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = cloud_path, .data = hacked });
+
+        _ = try observer.runObserveSweep(alloc, io, store, &pm, .{ .observer_id = "m1-obs" });
+        const rec = try reconciler.reconcileDriftedNodes(alloc, io, store, &pm, &tracker, .{
+            .cooldown_sec = 0,
+            .max_attempts_per_window = 2,
+            .observer_id = "m1-obs",
+        });
+        if (round == 0) {
+            try std.testing.expectEqual(@as(usize, 1), rec.remediated);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), rec.remediated);
+            try std.testing.expectEqual(@as(usize, 1), rec.quarantined);
+        }
+    }
+
+    // 4. Out-of-band DELETE -> blocked by default (`allow_create=false`), recreated when opted in!
+    {
+        const raw = try Io.Dir.cwd().readFileAlloc(io, cloud_path, alloc, .limited(1024 * 1024));
+        defer alloc.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer parsed.deinit();
+        var root_obj = &parsed.value.object;
+        var key_to_rm: ?[]const u8 = null;
+        var it = root_obj.iterator();
+        while (it.next()) |e| {
+            if (std.mem.indexOf(u8, e.key_ptr.*, "mode1-app-bkt") != null) {
+                key_to_rm = e.key_ptr.*;
+                break;
+            }
+        }
+        try std.testing.expect(key_to_rm != null);
+        _ = root_obj.orderedRemove(key_to_rm.?);
+        const stripped = try ir_mod.stringifyValue(alloc, parsed.value);
+        defer alloc.free(stripped);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = cloud_path, .data = stripped });
+    }
+    _ = try observer.runObserveSweep(alloc, io, store, &pm, .{ .observer_id = "m1-obs" });
+
+    // Default UPDATE-only blocks CREATE!
+    const rec_blk = try reconciler.reconcileDriftedNodes(alloc, io, store, &pm, &tracker, .{
+        .allow_create = false,
+        .cooldown_sec = 0,
+        .observer_id = "m1-obs",
+    });
+    try std.testing.expectEqual(@as(usize, 1), rec_blk.blocked_unsafe);
+    try std.testing.expectEqual(@as(usize, 0), rec_blk.remediated);
+
+    // Explicit `allow_create = true` recreates `app/bucket`!
+    const rec_crt = try reconciler.reconcileDriftedNodes(alloc, io, store, &pm, &tracker, .{
+        .allow_create = true,
+        .cooldown_sec = 0,
+        .observer_id = "m1-obs",
+    });
+    try std.testing.expectEqual(@as(usize, 1), rec_crt.remediated);
+    try std.testing.expectEqual(@as(usize, 1), rec_crt.created);
+    try std.testing.expectEqual(@as(usize, 2), try countCloudResources(alloc, io, cloud_path));
+}
+
 
 
 

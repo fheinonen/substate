@@ -179,6 +179,18 @@ pub const ObserverHeartbeatRecord = struct {
     }
 };
 
+pub const ReconcilePauseRecord = struct {
+    prefix: []const u8,
+    reason: []const u8,
+    created_at: i64 = 0,
+    expires_at: i64 = 0,
+
+    pub fn deinit(self: *ReconcilePauseRecord, alloc: Allocator) void {
+        alloc.free(self.prefix);
+        alloc.free(self.reason);
+    }
+};
+
 pub const StoreError = error{
     SubgraphLocked,
     FencingTokenMismatch,
@@ -310,6 +322,9 @@ pub const GraphStore = struct {
         ) StoreError!void,
         hasActiveObserver: *const fn (ptr: *anyopaque, now_sec: i64) StoreError!bool,
         listObserverHeartbeats: *const fn (ptr: *anyopaque, alloc: Allocator) StoreError![]ObserverHeartbeatRecord,
+        setReconcilePause: *const fn (ptr: *anyopaque, prefix: []const u8, reason: []const u8, now_sec: i64, ttl_sec: i64) StoreError!void,
+        clearReconcilePause: *const fn (ptr: *anyopaque, prefix: ?[]const u8) StoreError!void,
+        listActiveReconcilePauses: *const fn (ptr: *anyopaque, alloc: Allocator, now_sec: i64) StoreError![]ReconcilePauseRecord,
     };
 
     pub fn deinit(self: GraphStore) void {
@@ -510,5 +525,17 @@ pub const GraphStore = struct {
 
     pub fn listObserverHeartbeats(self: GraphStore, alloc: Allocator) StoreError![]ObserverHeartbeatRecord {
         return self.vtable.listObserverHeartbeats(self.ptr, alloc);
+    }
+
+    pub fn setReconcilePause(self: GraphStore, prefix: []const u8, reason: []const u8, now_sec: i64, ttl_sec: i64) StoreError!void {
+        return self.vtable.setReconcilePause(self.ptr, prefix, reason, now_sec, ttl_sec);
+    }
+
+    pub fn clearReconcilePause(self: GraphStore, prefix: ?[]const u8) StoreError!void {
+        return self.vtable.clearReconcilePause(self.ptr, prefix);
+    }
+
+    pub fn listActiveReconcilePauses(self: GraphStore, alloc: Allocator, now_sec: i64) StoreError![]ReconcilePauseRecord {
+        return self.vtable.listActiveReconcilePauses(self.ptr, alloc, now_sec);
     }
 };

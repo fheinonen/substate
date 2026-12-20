@@ -75,6 +75,13 @@ const schema_sql: [:0]const u8 =
     \\    expires_at BIGINT NOT NULL
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_observer_expires ON observer_heartbeats(expires_at);
+    \\CREATE TABLE IF NOT EXISTS reconcile_pauses (
+    \\    prefix TEXT PRIMARY KEY,
+    \\    reason TEXT NOT NULL DEFAULT '',
+    \\    created_at BIGINT NOT NULL,
+    \\    expires_at BIGINT NOT NULL
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_reconcile_pauses_exp ON reconcile_pauses(expires_at);
 ;
 
 const ParsedUrl = struct {
@@ -563,6 +570,9 @@ pub const PostgresStore = struct {
         .recordObserverHeartbeat = recordObserverHeartbeatImpl,
         .hasActiveObserver = hasActiveObserverImpl,
         .listObserverHeartbeats = listObserverHeartbeatsImpl,
+        .setReconcilePause = setReconcilePauseImpl,
+        .clearReconcilePause = clearReconcilePauseImpl,
+        .listActiveReconcilePauses = listActiveReconcilePausesImpl,
     };
 
     fn deinitImpl(ptr: *anyopaque) void {
@@ -1784,6 +1794,90 @@ pub const PostgresStore = struct {
                 .last_heartbeat_at = last_hb,
                 .last_sweep_at = last_sw,
                 .expires_at = exp,
+            });
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
+    fn setReconcilePauseImpl(
+        ptr: *anyopaque,
+        prefix: []const u8,
+        reason: []const u8,
+        now_sec: i64,
+        ttl_sec: i64,
+    ) gs.StoreError!void {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        var pc = self.acquirePooled() catch return error.DatabaseError;
+        defer pc.release();
+
+        const eff_now = self.adjustNow(now_sec);
+        var now_b: [32]u8 = undefined;
+        var exp_b: [32]u8 = undefined;
+        const p = [_]?[]const u8{
+            prefix,
+            reason,
+            fmtInt(&now_b, eff_now),
+            fmtInt(&exp_b, eff_now + @max(ttl_sec, 1)),
+        };
+        var res = pc.queryParamsRetry(
+            "INSERT INTO reconcile_pauses(prefix, reason, created_at, expires_at) VALUES($1, $2, $3::bigint, $4::bigint) " ++
+                "ON CONFLICT(prefix) DO UPDATE SET reason = EXCLUDED.reason, created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at",
+            &p,
+        ) catch return error.DatabaseError;
+        defer res.deinit();
+        if (!res.isOk()) return error.DatabaseError;
+    }
+
+    fn clearReconcilePauseImpl(ptr: *anyopaque, prefix: ?[]const u8) gs.StoreError!void {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        var pc = self.acquirePooled() catch return error.DatabaseError;
+        defer pc.release();
+
+        if (prefix) |pref| {
+            const p = [_]?[]const u8{pref};
+            var res = pc.queryParamsRetry("DELETE FROM reconcile_pauses WHERE prefix = $1", &p) catch return error.DatabaseError;
+            defer res.deinit();
+            if (!res.isOk()) return error.DatabaseError;
+        } else {
+            var res = pc.execSimpleRetry("DELETE FROM reconcile_pauses") catch return error.DatabaseError;
+            defer res.deinit();
+            if (!res.isOk()) return error.DatabaseError;
+        }
+    }
+
+    fn listActiveReconcilePausesImpl(ptr: *anyopaque, alloc: Allocator, now_sec: i64) gs.StoreError![]gs.ReconcilePauseRecord {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        var pc = self.acquirePooled() catch return error.DatabaseError;
+        defer pc.release();
+
+        const eff_now = self.adjustNow(now_sec);
+        var now_b: [32]u8 = undefined;
+        const p = [_]?[]const u8{fmtInt(&now_b, eff_now)};
+        var res = pc.queryParamsRetry(
+            "SELECT prefix, reason, created_at, expires_at FROM reconcile_pauses WHERE expires_at > $1::bigint ORDER BY prefix",
+            &p,
+        ) catch return error.DatabaseError;
+        defer res.deinit();
+        if (!res.isOk()) return error.DatabaseError;
+
+        var out: std.ArrayList(gs.ReconcilePauseRecord) = .empty;
+        errdefer {
+            for (out.items) |*r| r.deinit(alloc);
+            out.deinit(alloc);
+        }
+        for (0..res.numRows()) |r| {
+            if (res.numCols() < 4) continue;
+            const pref = try alloc.dupe(u8, res.getOpt(r, 0) orelse "");
+            errdefer alloc.free(pref);
+            const reason = try alloc.dupe(u8, res.getOpt(r, 1) orelse "");
+            errdefer alloc.free(reason);
+            const created = std.fmt.parseInt(i64, res.getOpt(r, 2) orelse "0", 10) catch 0;
+            const expires = std.fmt.parseInt(i64, res.getOpt(r, 3) orelse "0", 10) catch 0;
+            try out.append(alloc, .{
+                .prefix = pref,
+                .reason = reason,
+                .created_at = created,
+                .expires_at = expires,
             });
         }
         return try out.toOwnedSlice(alloc);
