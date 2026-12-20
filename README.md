@@ -52,6 +52,24 @@ export AWS_REGION=eu-north-1
 ./scripts/aws-emulator-e2e.sh
 ```
 
+### Pkl Authoring Layer & Auto-Generated AWS Schemas
+
+`substate` ships a pure declarative [Pkl](https://pkl-lang.org/) authoring layer (`pkl/substate/Core.pkl`, `pkl/substate/Stack.pkl`) plus offline, credential-free schema codegen directly from any OpenTofu/Terraform provider:
+
+```bash
+# Export strongly-typed Pkl classes directly from hashicorp/aws v6.75.0 (offline, zero credentials)
+PROVIDER_BIN=$(zig-out/bin/substate provider fetch hashicorp/aws 6.75.0)
+zig-out/bin/substate schema export-pkl "$PROVIDER_BIN" \
+  --resources aws_vpc,aws_subnet,aws_security_group,aws_ecs_cluster,aws_sqs_queue \
+  --out pkl/aws/Generated.pkl
+
+# Compile reusable Pkl modules (VpcNetwork + AppService) directly to Graph IR v1 JSON
+SUBSTATE_AWS_PROVIDER_BIN="$PROVIDER_BIN" pkl eval examples/pkl/landing-zone.pkl > landing-zone.ir.json
+
+# End-to-end Pkl + schema codegen + compile-time guardrails + AWS Emulator test ($0.00):
+./scripts/pkl-aws-emulator-e2e.sh
+```
+
 ### Importing Existing Terraform State & Shadow-Mode Parity
 
 ```bash

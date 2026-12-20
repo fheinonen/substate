@@ -1,0 +1,151 @@
+/// Reusable, typed AWS Workload Service module (ECS, ECR, KMS, DynamoDB, SQS, CW Logs, IAM, SSM).
+module substate.modules.AppService
+
+import "../substate/Core.pkl" as Core
+import "../aws/Generated.pkl" as Aws
+
+open class AppService {
+  prefix: String = "app"
+  serviceName: String
+  accountId: Core.AwsAccountId
+  region: Core.AwsRegion
+  providerKey: String
+  vpcId: Core.Ref
+  logRetentionDays: Int(isBetween(1, 3653)) = 7
+  sqsVisibilityTimeout: Int(isBetween(0, 43200)) = 30
+  /// Enforces long polling (1..20s) per cost guardrails.
+  sqsWaitTimeSeconds: Int(isBetween(1, 20)) = 20
+  kmsDeletionWindowDays: Int(isBetween(7, 30)) = 7
+  tags: Mapping<String, String> = new {}
+
+  hidden _region = region
+  hidden _tags = tags
+
+  hidden ecs: Aws.AwsEcsCluster = new {
+    id = "\(prefix)/ecs"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      name = "\(serviceName)-ecs"
+      tags = _tags
+    }
+  }
+
+  hidden ecr: Aws.AwsEcrRepository = new {
+    id = "\(prefix)/ecr"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      name = "\(serviceName)-repo"
+      force_delete = true
+      tags = _tags
+    }
+  }
+
+  hidden kms: Aws.AwsKmsKey = new {
+    id = "\(prefix)/kms"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      description = "\(serviceName) application encryption key"
+      deletion_window_in_days = kmsDeletionWindowDays
+      tags = _tags
+    }
+  }
+
+  hidden table: Aws.AwsDynamodbTable = new {
+    id = "\(prefix)/ddb"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      name = "\(serviceName)-state"
+      billing_mode = "PAY_PER_REQUEST"
+      hash_key = "pk"
+      attribute {
+        new {
+          name = "pk"
+          `type` = "S"
+        }
+      }
+      tags = _tags
+    }
+  }
+
+  hidden queue: Aws.AwsSqsQueue = new {
+    id = "\(prefix)/sqs"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      name = "\(serviceName)-events"
+      visibility_timeout_seconds = sqsVisibilityTimeout
+      receive_wait_time_seconds = sqsWaitTimeSeconds
+      tags = _tags
+    }
+  }
+
+  hidden logGroup: Aws.AwsCloudwatchLogGroup = new {
+    id = "\(prefix)/cwlog"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      name = "/substate/\(serviceName)"
+      retention_in_days = logRetentionDays
+      tags = _tags
+    }
+  }
+
+  hidden iamRole: Aws.AwsIamRole = new {
+    id = "\(prefix)/iam_role"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      name = "\(serviceName)-task-role"
+      assume_role_policy = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":{\"Service\":\"ecs-tasks.amazonaws.com\"},\"Action\":\"sts:AssumeRole\"}]}"
+      tags = _tags
+    }
+  }
+
+  hidden rolePolicy: Aws.AwsIamRolePolicy = new {
+    id = "\(prefix)/iam_policy"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      name = "\(serviceName)-least-priv"
+      role = iamRole.ref("id")
+      policy = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"dynamodb:GetItem\"],\"Resource\":\"*\"}]}"
+    }
+  }
+
+  hidden vpcRefParam: Aws.AwsSsmParameter = new {
+    id = "\(prefix)/ssm_vpc_ref"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      name = "/substate/\(serviceName)/vpc-id"
+      `type` = "String"
+      value = vpcId
+      tags = _tags
+    }
+  }
+
+  nodes: Listing<Core.ResourceNode> = new {
+    ecs
+    ecr
+    kms
+    table
+    queue
+    logGroup
+    iamRole
+    rolePolicy
+    vpcRefParam
+  }
+}

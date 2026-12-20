@@ -121,6 +121,11 @@ func (s *Server) handleRequest(ctx context.Context, req RPCRequest) {
 		if err = decodeParams(req.Params, &p); err == nil {
 			res, err = s.pool.Close(ctx, p)
 		}
+	case "provider.schema_pkl":
+		var p SchemaPklParams
+		if err = decodeParams(req.Params, &p); err == nil {
+			res, err = s.pool.SchemaPkl(ctx, p)
+		}
 	default:
 		s.writeResponse(RPCResponse{
 			ID:    req.ID,

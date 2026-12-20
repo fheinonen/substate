@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/zclconf/go-cty/cty"
@@ -246,5 +247,51 @@ func TestJSONRPCMultiplexedDispatch(t *testing.T) {
 	lines := bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n"))
 	if len(lines) != 2 {
 		t.Fatalf("expected 2 responses, got %d: %s", len(lines), out.String())
+	}
+}
+
+func TestSchemaPklGeneration(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "testprovider")
+	cmd := exec.Command("go", "build", "-o", bin, "./cmd/testprovider")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build testprovider: %v\n%s", err, string(out))
+	}
+
+	pool := NewProviderPool()
+	ctx := context.Background()
+	defer pool.CloseAll(ctx)
+
+	if _, err := pool.Open(ctx, OpenParams{
+		ProviderKey: "schema:test",
+		BinaryPath:  bin,
+		Args:        []string{"-protocol=6"},
+		SchemaOnly:  true,
+	}); err != nil {
+		t.Fatalf("Open(SchemaOnly): %v", err)
+	}
+
+	res, err := pool.SchemaPkl(ctx, SchemaPklParams{
+		ProviderKey: "schema:test",
+		Resources:   []string{"aws_vpc", "aws_subnet"},
+		CoreImport:  "../substate/Core.pkl",
+	})
+	if err != nil {
+		t.Fatalf("SchemaPkl: %v", err)
+	}
+	if res.ResourceCount != 2 {
+		t.Fatalf("expected ResourceCount=2, got %d", res.ResourceCount)
+	}
+	for _, want := range []string{
+		`import "../substate/Core.pkl" as Core`,
+		`open class AwsVpcConfig {`,
+		`open class AwsVpc extends Core.ResourceNode {`,
+		"`type`: \"aws_vpc\" = \"aws_vpc\"",
+		`open class AwsSubnet extends Core.ResourceNode {`,
+		`vpc_id: String|Core.Ref`,
+	} {
+		if !strings.Contains(res.Pkl, want) {
+			t.Fatalf("generated Pkl missing %q:\n%s", want, res.Pkl)
+		}
 	}
 }

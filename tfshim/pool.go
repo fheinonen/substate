@@ -112,6 +112,7 @@ type OpenParams struct {
 	Args        []string          `json:"args,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
 	Config      map[string]any    `json:"config,omitempty"`
+	SchemaOnly  bool              `json:"schema_only,omitempty"`
 }
 
 type OpenResult struct {
@@ -195,11 +196,11 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult
 	case tfplugin6.ProviderClient:
 		inst.ProtocolVersion = 6
 		inst.v6 = c
-		diags, err = inst.initV6(ctx, params.Config)
+		diags, err = inst.initV6(ctx, params.Config, params.SchemaOnly)
 	case tfplugin5.ProviderClient:
 		inst.ProtocolVersion = 5
 		inst.v5 = c
-		diags, err = inst.initV5(ctx, params.Config)
+		diags, err = inst.initV5(ctx, params.Config, params.SchemaOnly)
 	default:
 		client.Kill()
 		return nil, fmt.Errorf("unexpected provider client type %T", raw)
@@ -261,7 +262,7 @@ func (p *ProviderPool) evictIdleLRUIfNeeded(ctx context.Context) {
 	}
 }
 
-func (inst *ProviderInstance) initV5(ctx context.Context, cfg map[string]any) ([]Diagnostic, error) {
+func (inst *ProviderInstance) initV5(ctx context.Context, cfg map[string]any, schemaOnly bool) ([]Diagnostic, error) {
 	schemaResp, err := inst.v5.GetSchema(ctx, &tfplugin5.GetProviderSchema_Request{})
 	if err != nil {
 		return nil, fmt.Errorf("v5 GetSchema: %w", err)
@@ -302,6 +303,10 @@ func (inst *ProviderInstance) initV5(ctx context.Context, cfg map[string]any) ([
 		// Non-fatal if older provider returns error on identity schemas.
 	}
 
+	if schemaOnly {
+		return diags, nil
+	}
+
 	if cfg == nil {
 		cfg = map[string]any{}
 	}
@@ -338,7 +343,7 @@ func (inst *ProviderInstance) initV5(ctx context.Context, cfg map[string]any) ([
 	return diags, nil
 }
 
-func (inst *ProviderInstance) initV6(ctx context.Context, cfg map[string]any) ([]Diagnostic, error) {
+func (inst *ProviderInstance) initV6(ctx context.Context, cfg map[string]any, schemaOnly bool) ([]Diagnostic, error) {
 	schemaResp, err := inst.v6.GetProviderSchema(ctx, &tfplugin6.GetProviderSchema_Request{})
 	if err != nil {
 		return nil, fmt.Errorf("v6 GetProviderSchema: %w", err)
@@ -376,6 +381,10 @@ func (inst *ProviderInstance) initV6(ctx context.Context, cfg map[string]any) ([
 		}
 	} else if err != nil && status.Code(err) != codes.Unimplemented {
 		// Non-fatal for older providers without resource identity support.
+	}
+
+	if schemaOnly {
+		return diags, nil
 	}
 
 	if cfg == nil {

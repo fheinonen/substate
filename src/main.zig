@@ -19,6 +19,7 @@ const usage_text =
     \\  observe [ir.json]              Run continuous/one-shot drift observer sweep
     \\  ingest-event <event.json>      Mark nodes DRIFTED from an EventBridge/CloudTrail JSON event
     \\  provider fetch [ns/type] [ver] Fetch & verify provider binary from OpenTofu Registry
+    \\  schema export-pkl <bin>        Generate strongly-typed Pkl classes from provider schema
     \\  status                         Print nodes and status summary from the GraphStore
     \\
     \\Global Options:
@@ -41,6 +42,9 @@ const usage_text =
     \\  --aws-profile <name>           AWS CLI profile for SQS polling (default: $AWS_PROFILE)
     \\  --wait-sec <0..20>             SQS long-poll wait time in seconds (default: 20)
     \\  --drifted-only                 Only refresh DRIFTED/RECONCILE_NEEDED nodes during observe sweep
+    \\  --resources <r1,r2,...>        Comma-separated resource types for `schema export-pkl`
+    \\  --core-import <path>           Import path to Core.pkl for `schema export-pkl` (default: ../substate/Core.pkl)
+    \\  --out <path>                   Output file path for `schema export-pkl` (default: stdout)
     \\
 ;
 
@@ -62,6 +66,9 @@ const CliConfig = struct {
     aws_profile: ?[]const u8 = null,
     wait_sec: u8 = 20,
     drifted_only: bool = false,
+    resources_csv: ?[]const u8 = null,
+    core_import: []const u8 = "../substate/Core.pkl",
+    out_path: ?[]const u8 = null,
     protected_types: std.ArrayList([]const u8) = .empty,
     positionals: std.ArrayList([]const u8) = .empty,
 };
@@ -145,9 +152,55 @@ pub fn main(init: std.process.Init) !void {
             cfg.wait_sec = try std.fmt.parseInt(u8, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--drifted-only")) {
             cfg.drifted_only = true;
+        } else if (std.mem.eql(u8, arg, "--resources") and i + 1 < args.len) {
+            i += 1;
+            cfg.resources_csv = args[i];
+        } else if (std.mem.eql(u8, arg, "--core-import") and i + 1 < args.len) {
+            i += 1;
+            cfg.core_import = args[i];
+        } else if (std.mem.eql(u8, arg, "--out") and i + 1 < args.len) {
+            i += 1;
+            cfg.out_path = args[i];
         } else {
             try cfg.positionals.append(alloc, arg);
         }
+    }
+
+    if (std.mem.eql(u8, cmd, "schema")) {
+        if (cfg.positionals.items.len >= 2 and std.mem.eql(u8, cfg.positionals.items[0], "export-pkl")) {
+            const prov_bin = cfg.positionals.items[1];
+            var res_list: std.ArrayList([]const u8) = .empty;
+            if (cfg.resources_csv) |csv| {
+                var it = std.mem.splitScalar(u8, csv, ',');
+                while (it.next()) |tok| {
+                    const trimmed = std.mem.trim(u8, tok, " \t\r\n");
+                    if (trimmed.len > 0) try res_list.append(alloc, trimmed);
+                }
+            }
+            const shim_client = try substate.shim.Client.init(alloc, io, cfg.tfshim_bin);
+            defer shim_client.deinit();
+            var open_res = try shim_client.openProvider(.{
+                .provider_key = "schema:export",
+                .binary_path = prov_bin,
+                .schema_only = true,
+            });
+            defer open_res.deinit();
+            var exp = try shim_client.exportPklSchema(.{
+                .provider_key = "schema:export",
+                .resources = res_list.items,
+                .core_import = cfg.core_import,
+            });
+            defer exp.deinit();
+            if (cfg.out_path) |path| {
+                try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = exp.pkl });
+                try out.print("Exported {d} typed Pkl resource schemas to {s}\n", .{ exp.resource_count, path });
+            } else {
+                try out.writeAll(exp.pkl);
+            }
+            return;
+        }
+        try out.writeAll("Usage: substate schema export-pkl <provider-binary> [--resources a,b,...] [--core-import path] [--out file.pkl]\n");
+        return;
     }
 
     if (std.mem.eql(u8, cmd, "provider")) {

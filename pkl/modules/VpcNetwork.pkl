@@ -1,0 +1,178 @@
+/// Reusable, compile-time-validated Multi-AZ AWS VPC Network module for `substate`.
+module substate.modules.VpcNetwork
+
+import "../substate/Core.pkl" as Core
+import "../aws/Generated.pkl" as Aws
+
+open class VpcNetwork {
+  prefix: String = "net"
+  name: String
+  accountId: Core.AwsAccountId
+  region: Core.AwsRegion
+  providerKey: String
+  vpcCidr: Core.CidrBlock
+  subnetCidrs: Listing<Core.CidrBlock>(!isEmpty)
+  availabilityZones: Listing<String>(!isEmpty)
+  enableNatGateway: Boolean = true
+  httpsIngressCidr: Core.CidrBlock = vpcCidr
+  tags: Mapping<String, String> = new {}
+
+  hidden _name = name
+  hidden _region = region
+  hidden _tags = tags
+
+  // --- Resources ---
+
+  hidden vpc: Aws.AwsVpc = new {
+    id = "\(prefix)/vpc"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      cidr_block = vpcCidr
+      enable_dns_hostnames = true
+      enable_dns_support = true
+      tags = Core.mergeTags(_tags, new { ["Name"] = "\(_name)-vpc" })
+    }
+  }
+
+  hidden subnets: Listing<Aws.AwsSubnet> = new {
+    for (idx, cidr in subnetCidrs) {
+      new Aws.AwsSubnet {
+        id = "\(prefix)/subnet_\(idx)"
+        account_id = accountId
+        region = _region
+        provider_key = providerKey
+        config {
+          vpc_id = vpc.ref("id")
+          cidr_block = cidr
+          availability_zone = availabilityZones[idx % availabilityZones.length]
+          tags = Core.mergeTags(_tags, new { ["Name"] = "\(_name)-subnet-\(idx)" })
+        }
+      }
+    }
+  }
+
+  hidden igw: Aws.AwsInternetGateway = new {
+    id = "\(prefix)/igw"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      vpc_id = vpc.ref("id")
+      tags = Core.mergeTags(_tags, new { ["Name"] = "\(_name)-igw" })
+    }
+  }
+
+  hidden natEip: Aws.AwsEip = new {
+    id = "\(prefix)/eip"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      domain = "vpc"
+      tags = Core.mergeTags(_tags, new { ["Name"] = "\(_name)-nat-eip" })
+    }
+  }
+
+  hidden natGateway: Aws.AwsNatGateway = new {
+    id = "\(prefix)/nat"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    depends_on { igw.id }
+    config {
+      allocation_id = natEip.ref("id")
+      subnet_id = subnets[0].ref("id")
+      tags = Core.mergeTags(_tags, new { ["Name"] = "\(_name)-nat" })
+    }
+  }
+
+  hidden routeTable: Aws.AwsRouteTable = new {
+    id = "\(prefix)/rt"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      vpc_id = vpc.ref("id")
+      tags = Core.mergeTags(_tags, new { ["Name"] = "\(_name)-rt" })
+    }
+  }
+
+  hidden routeTableAssocs: Listing<Aws.AwsRouteTableAssociation> = new {
+    for (idx, subnet in subnets) {
+      new Aws.AwsRouteTableAssociation {
+        id = "\(prefix)/rta_\(idx)"
+        account_id = accountId
+        region = _region
+        provider_key = providerKey
+        config {
+          subnet_id = subnet.ref("id")
+          route_table_id = routeTable.ref("id")
+        }
+      }
+    }
+  }
+
+  hidden securityGroup: Aws.AwsSecurityGroup = new {
+    id = "\(prefix)/sg"
+    account_id = accountId
+    region = _region
+    provider_key = providerKey
+    config {
+      name = "\(_name)-sg"
+      description = "Strict HTTPS-only SG managed by substate Pkl"
+      vpc_id = vpc.ref("id")
+      ingress {
+        new {
+          description = "HTTPS internal"
+          from_port = 443
+          to_port = 443
+          protocol = "tcp"
+          cidr_blocks = new Listing { httpsIngressCidr }
+          ipv6_cidr_blocks = new Listing {}
+          prefix_list_ids = new Listing {}
+          security_groups = new Listing {}
+          self = false
+        }
+      }
+      egress {
+        new {
+          description = "All egress"
+          from_port = 0
+          to_port = 0
+          protocol = "-1"
+          cidr_blocks = new Listing { "0.0.0.0/0" }
+          ipv6_cidr_blocks = new Listing {}
+          prefix_list_ids = new Listing {}
+          security_groups = new Listing {}
+          self = false
+        }
+      }
+      tags = Core.mergeTags(_tags, new { ["Name"] = "\(_name)-sg" })
+    }
+  }
+
+  // --- Typed Module Outputs (for downstream modules) ---
+
+  hidden vpcId: Core.Ref = vpc.ref("id")
+  hidden securityGroupId: Core.Ref = securityGroup.ref("id")
+  hidden subnetIds: Listing<Core.Ref> = new {
+    for (s in subnets) { s.ref("id") }
+  }
+
+  // --- Flattened Graph IR Nodes ---
+
+  nodes: Listing<Core.ResourceNode> = new {
+    vpc
+    for (s in subnets) { s }
+    igw
+    when (enableNatGateway) {
+      natEip
+      natGateway
+    }
+    routeTable
+    for (a in routeTableAssocs) { a }
+    securityGroup
+  }
+}

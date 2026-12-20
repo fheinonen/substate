@@ -1,0 +1,67 @@
+/// Example multi-module AWS Landing Zone environment authored in Pkl for `substate`.
+/// Evaluate directly to Graph IR v1 JSON:
+///   SUBSTATE_AWS_PROVIDER_BIN=$(./zig-out/bin/substate provider fetch hashicorp/aws 6.75.0) \
+///     pkl eval examples/pkl/landing-zone.pkl > landing-zone.ir.json
+amends "../../pkl/substate/Stack.pkl"
+
+import "../../pkl/substate/Core.pkl" as Core
+import "../../pkl/modules/VpcNetwork.pkl" as VpcMod
+import "../../pkl/modules/AppService.pkl" as AppMod
+
+local envName: String = read?("env:SUBSTATE_ENV") ?? "dev"
+local targetAccountId: Core.AwsAccountId = read?("env:SUBSTATE_ACCOUNT_ID") ?? "000000000000"
+local targetRegion: Core.AwsRegion = read?("env:SUBSTATE_REGION") ?? "us-east-1"
+local providerBin: String = read("env:SUBSTATE_AWS_PROVIDER_BIN")
+local s3PathStyle: Boolean = (read?("env:SUBSTATE_S3_PATH_STYLE") ?? "true") == "true"
+
+local commonTags: Mapping<String, String> = new {
+  ["ManagedBy"] = "substate-pkl"
+  ["Environment"] = envName
+}
+
+local network = new VpcMod.VpcNetwork {
+  prefix = "net"
+  name = "lz-\(envName)"
+  accountId = targetAccountId
+  region = targetRegion
+  providerKey = "aws:main"
+  vpcCidr = "10.92.0.0/16"
+  subnetCidrs {
+    "10.92.1.0/24"
+    "10.92.2.0/24"
+  }
+  availabilityZones {
+    "\(targetRegion)a"
+    "\(targetRegion)b"
+  }
+  enableNatGateway = true
+  tags = commonTags
+}
+
+local ordersService = new AppMod.AppService {
+  prefix = "svc/orders"
+  serviceName = "orders-\(envName)"
+  accountId = targetAccountId
+  region = targetRegion
+  providerKey = "aws:main"
+  vpcId = network.vpcId
+  logRetentionDays = 7
+  sqsVisibilityTimeout = 30
+  sqsWaitTimeSeconds = 20
+  tags = commonTags
+}
+
+providers {
+  ["aws:main"] {
+    binary = providerBin
+    config {
+      ["region"] = targetRegion
+      ["s3_use_path_style"] = s3PathStyle
+    }
+  }
+}
+
+nodes = Core.flattenNodes(new {
+  network.nodes
+  ordersService.nodes
+})

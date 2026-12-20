@@ -15,6 +15,23 @@ pub const OpenProviderParams = struct {
     args: []const []const u8 = &.{},
     env_json: []const u8 = "{}",
     config_json: []const u8 = "{}",
+    schema_only: bool = false,
+};
+
+pub const SchemaPklParams = struct {
+    provider_key: []const u8,
+    resources: []const []const u8 = &.{},
+    core_import: []const u8 = "../substate/Core.pkl",
+};
+
+pub const SchemaPklResult = struct {
+    alloc: Allocator,
+    pkl: []const u8,
+    resource_count: usize,
+
+    pub fn deinit(self: *SchemaPklResult) void {
+        self.alloc.free(self.pkl);
+    }
 };
 
 pub const OpenProviderResult = struct {
@@ -341,7 +358,11 @@ pub const Client = struct {
             }
             try w.writeByte(']');
         }
-        try w.print(",\"env\":{s},\"config\":{s}}}", .{ params.env_json, params.config_json });
+        try w.print(",\"env\":{s},\"config\":{s}", .{ params.env_json, params.config_json });
+        if (params.schema_only) {
+            try w.writeAll(",\"schema_only\":true");
+        }
+        try w.writeByte('}');
 
         const resp_line = try self.callRaw("provider.open", buf.written());
         errdefer self.alloc.free(resp_line);
@@ -560,6 +581,52 @@ pub const Client = struct {
 
         const resp_line = try self.callRaw("provider.close", buf.written());
         defer self.alloc.free(resp_line);
+    }
+
+    pub fn exportPklSchema(self: *Client, params: SchemaPklParams) !SchemaPklResult {
+        var buf: std.Io.Writer.Allocating = .init(self.alloc);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try w.writeAll("{\"provider_key\":");
+        try writeJsonString(w, params.provider_key);
+        try w.writeAll(",\"core_import\":");
+        try writeJsonString(w, params.core_import);
+        if (params.resources.len > 0) {
+            try w.writeAll(",\"resources\":[");
+            for (params.resources, 0..) |r, idx| {
+                if (idx > 0) try w.writeByte(',');
+                try writeJsonString(w, r);
+            }
+            try w.writeByte(']');
+        }
+        try w.writeByte('}');
+
+        const resp_line = try self.callRaw("provider.schema_pkl", buf.written());
+        defer self.alloc.free(resp_line);
+
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const result_val = try parseRpcResult(arena.allocator(), resp_line);
+        const obj = switch (result_val) {
+            .object => |o| o,
+            else => return error.InvalidResponse,
+        };
+        const pkl_str = if (obj.get("pkl")) |v| switch (v) {
+            .string => |s| try self.alloc.dupe(u8, s),
+            else => return error.InvalidResponse,
+        } else return error.InvalidResponse;
+        errdefer self.alloc.free(pkl_str);
+
+        const count: usize = if (obj.get("resource_count")) |v| switch (v) {
+            .integer => |n| if (n >= 0) @intCast(n) else 0,
+            else => 0,
+        } else 0;
+
+        return .{
+            .alloc = self.alloc,
+            .pkl = pkl_str,
+            .resource_count = count,
+        };
     }
 };
 

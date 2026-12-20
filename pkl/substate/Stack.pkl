@@ -1,0 +1,16 @@
+/// Amendable Stack template that emits clean Graph IR v1 JSON directly via `pkl eval <file>.pkl`.
+open module substate.Stack
+
+import "Core.pkl" as Core
+
+fixed ir_version: Int = 1
+
+providers: Mapping<String, Core.ProviderSpec>
+
+nodes: Listing<Core.ResourceNode>
+
+output {
+  renderer = new JsonRenderer {
+    omitNullProperties = true
+  }
+}

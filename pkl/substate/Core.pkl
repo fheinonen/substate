@@ -1,0 +1,69 @@
+/// Core Graph IR v1 types, compile-time infra validators, and reference helpers for `substate`.
+module substate.Core
+
+/// Validated 12-digit AWS account identifier.
+typealias AwsAccountId = String(matches(Regex("^\\d{12}$")))
+
+/// Validated AWS region identifier (e.g. `eu-north-1`, `us-east-1`).
+typealias AwsRegion = String(matches(Regex("^[a-z]{2}-[a-z-]+-\\d$")))
+
+/// Validated IPv4 CIDR block (e.g. `10.92.0.0/16`).
+typealias CidrBlock = String(matches(Regex("^(\\d{1,3}\\.){3}\\d{1,3}/([0-9]|[12][0-9]|3[0-2])$")))
+
+/// Validated TCP/UDP port number.
+typealias Port = Int(isBetween(0, 65535))
+
+/// Graph IR v1 cross-resource attribute reference: `{"$ref": "<node_id>", "attr": "<path>"}`.
+class Ref {
+  `$ref`: String
+  attr: String
+}
+
+/// Helper constructor for cross-resource attribute references.
+function ref(nodeId: String, attrPath: String): Ref = new Ref {
+  `$ref` = nodeId
+  attr = attrPath
+}
+
+/// Provider process definition consumed by `substate` / `tfshim`.
+open class ProviderSpec {
+  binary: String
+  config: Mapping<String, Any>?
+  env: Mapping<String, String>?
+}
+
+/// Base class for all typed `substate` Graph IR resource nodes.
+open class ResourceNode {
+  id: String
+  account_id: AwsAccountId
+  region: AwsRegion
+  provider_key: String
+  `type`: String
+  depends_on: Listing<String>?
+  config: Any
+
+  /// Returns a typed `$ref` pointing to an attribute of this resource node.
+  function ref(attrPath: String): Ref = new Ref {
+    `$ref` = id
+    attr = attrPath
+  }
+}
+
+/// Flattens multiple module node listings into a single `Listing<ResourceNode>`.
+function flattenNodes(groups: Listing<Listing<ResourceNode>>): Listing<ResourceNode> = new Listing {
+  for (group in groups) {
+    for (node in group) {
+      node
+    }
+  }
+}
+
+/// Merges two tag maps (right overrides left).
+function mergeTags(base: Mapping<String, String>, extra: Mapping<String, String>): Mapping<String, String> = new Mapping {
+  for (k, v in base) {
+    [k] = v
+  }
+  for (k, v in extra) {
+    [k] = v
+  }
+}
