@@ -32,8 +32,11 @@ const usage_text =
     \\  --tfshim-socket <path>         Connect to warm `tfshim --listen` Unix socket (default: $SUBSTATE_TFSHIM_SOCKET)
     \\  --provider <path>              Default provider binary (default: $SUBSTATE_PROVIDER_BIN)
     \\  --shadow                       Strict read-only shadow mode (never acquires locks or mutates)
-    \\  --refresh                      Force refresh all nodes during plan
-    \\  --max-age <sec>                Staleness fail-safe: auto-refresh clean nodes older than <sec> (default: 86400 = 24h; 0 = disable)
+    \\  --refresh                      Force live refresh on all nodes during plan/apply
+    \\  --no-refresh                   Trust cached state without requiring an active `substate observe` heartbeat
+    \\  --refresh-mode <mode>          Plan refresh policy: auto (default: full refresh unless observer active), always, cached
+    \\  --data-refresh <mode>          Data source policy: impure (default: re-read external/http/local), all, cached
+    \\  --max-age <sec>                Per-node staleness ceiling in seconds (default: 86400 = 24h; 0 = disable)
     \\  --account <id>                 AWS account ID for import-tfstate / export-tfstate filter
     \\  --region <region>              Default AWS region (default: eu-north-1)
     \\  --prefix <str>                 Node ID prefix for import-tfstate / export-tfstate
@@ -98,6 +101,7 @@ const CliConfig = struct {
     provider_bin: ?[]const u8 = null,
     shadow_mode: bool = false,
     force_refresh: bool = false,
+    refresh_mode: substate.planner.RefreshMode = .auto,
     max_age_sec: i64 = substate.planner.DEFAULT_MAX_AGE_SEC,
     data_refresh: substate.planner.DataRefreshMode = .impure,
     account_id: []const u8 = "111122223333",
@@ -203,6 +207,14 @@ pub fn main(init: std.process.Init) !void {
             cfg.shadow_mode = true;
         } else if (std.mem.eql(u8, arg, "--refresh")) {
             cfg.force_refresh = true;
+            cfg.refresh_mode = .always;
+        } else if (std.mem.eql(u8, arg, "--no-refresh") or std.mem.eql(u8, arg, "--fast-path")) {
+            cfg.force_refresh = false;
+            cfg.refresh_mode = .cached;
+        } else if (std.mem.eql(u8, arg, "--refresh-mode") and i + 1 < args.len) {
+            i += 1;
+            cfg.refresh_mode = try substate.planner.RefreshMode.parse(args[i]);
+            cfg.force_refresh = (cfg.refresh_mode == .always);
         } else if (std.mem.eql(u8, arg, "--max-age") and i + 1 < args.len) {
             i += 1;
             cfg.max_age_sec = try std.fmt.parseInt(i64, args[i], 10);
@@ -548,6 +560,9 @@ pub fn main(init: std.process.Init) !void {
             const sweep = substate.observer.runObserveSweep(alloc, io, store, &providers, .{
                 .drifted_only = run_drifted_only,
                 .singleflight = &singleflight,
+                .observer_id = cfg.run_id orelse "substate-observe",
+                .heartbeat_ttl_sec = @max(cfg.interval_sec * 3, 180),
+                .sqs_enabled = cfg.sqs_queue_url != null,
             }) catch |err| {
                 if (cfg.metrics_out) |mpath| {
                     const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - sweep_start_ns, 1_000_000));
@@ -620,6 +635,7 @@ pub fn main(init: std.process.Init) !void {
         var plan = substate.planner.planGraph(alloc, io, store, &providers, graph_ir, .{
             .shadow_mode = cfg.shadow_mode,
             .force_refresh = cfg.force_refresh or std.mem.eql(u8, cmd, "refresh"),
+            .refresh_mode = if (std.mem.eql(u8, cmd, "refresh")) .always else cfg.refresh_mode,
             .max_age_sec = cfg.max_age_sec,
             .data_refresh = cfg.data_refresh,
             .policy = policy,
@@ -701,6 +717,7 @@ pub fn main(init: std.process.Init) !void {
         var plan = substate.planner.planGraph(alloc, io, store, &providers, graph_ir, .{
             .shadow_mode = cfg.shadow_mode,
             .force_refresh = cfg.force_refresh,
+            .refresh_mode = cfg.refresh_mode,
             .max_age_sec = cfg.max_age_sec,
             .data_refresh = cfg.data_refresh,
             .destroy_all = is_destroy,
@@ -868,8 +885,14 @@ fn openStore(alloc: Allocator, io: Io, db: []const u8) !substate.graph_store.Gra
 
 fn printPlan(alloc: Allocator, out: anytype, plan: *const substate.planner.GraphPlan, shadow_mode: bool) !void {
     const eval_ms = @divTrunc(plan.local_eval_ns, 1_000_000);
+    const mode_label: []const u8 = if (shadow_mode)
+        "shadow-readonly"
+    else if (plan.fast_path_enabled)
+        (if (plan.observer_active) "fast-path, observer active" else "fast-path, --no-refresh")
+    else
+        (if (plan.observer_active) "full-refresh, --refresh" else "full-refresh, no active observer");
     try out.print("Plan ({s}): {d} nodes, {d} mutations, {d} drifted, {d} refreshed ({d}ms)\n", .{
-        if (shadow_mode) "shadow-readonly" else "standard",
+        mode_label,
         plan.items.len,
         plan.mutationCount(),
         plan.driftCount(),

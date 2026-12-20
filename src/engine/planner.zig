@@ -121,6 +121,23 @@ pub const PlannedNode = struct {
     }
 };
 
+pub const RefreshMode = enum {
+    /// Safe default: use 0 ms local fast-path ONLY when an active `substate observe` heartbeat
+    /// exists in GraphStore (and node age <= max_age_sec); otherwise refresh all tracked nodes live.
+    auto,
+    /// Always refresh all tracked nodes live (`--refresh`).
+    always,
+    /// Explicitly trust cached state without requiring an active observer (`--no-refresh`).
+    cached,
+
+    pub fn parse(raw: []const u8) !RefreshMode {
+        if (std.mem.eql(u8, raw, "auto")) return .auto;
+        if (std.mem.eql(u8, raw, "always")) return .always;
+        if (std.mem.eql(u8, raw, "cached")) return .cached;
+        return error.InvalidRefreshMode;
+    }
+};
+
 pub const GraphPlan = struct {
     alloc: Allocator,
     items: []PlannedNode,
@@ -128,6 +145,8 @@ pub const GraphPlan = struct {
     touched_accounts: [][]const u8,
     existing_tracked_count: usize = 0,
     refreshed_count: usize,
+    observer_active: bool = false,
+    fast_path_enabled: bool = false,
     local_eval_ns: i64,
 
     pub fn deinit(self: *GraphPlan) void {
@@ -417,11 +436,15 @@ pub const DEFAULT_MAX_AGE_SEC: i64 = 86400; // 24 hours
 pub const PlanOptions = struct {
     shadow_mode: bool = false,
     force_refresh: bool = false,
+    /// Safe default `.auto`: refreshes tracked nodes live unless an active `substate observe`
+    /// heartbeat is present in GraphStore. Set `.cached` (`--no-refresh`) to explicitly trust
+    /// cached state without an observer, or `.always` (`--refresh`) to force full refresh.
+    refresh_mode: RefreshMode = .auto,
     refresh_dirty: bool = true,
     destroy_all: bool = false,
     /// Staleness fail-safe in seconds (default: 86400 = 24h; 0 = disabled). Clean nodes whose
     /// `last_observed_at` is older than `max_age_sec` are refreshed automatically via `resource.read`
-    /// (fail-safe if `substate observe` is not running or stops).
+    /// even when an observer heartbeat is active.
     max_age_sec: i64 = DEFAULT_MAX_AGE_SEC,
     /// Controls when read-only `data` sources are re-evaluated during `plan`:
     /// `.impure` (default) always re-runs unobservable external/script/HTTP/local data sources
@@ -445,8 +468,9 @@ pub fn isImpureDataSource(type_name: []const u8) bool {
 }
 
 /// Computes a topological DAG plan comparing the desired Graph IR against live state in `store`.
-/// Clean, unchanged nodes with no dirty upstream dependencies are evaluated locally without
-/// invoking `tfshim` (enabling <2s plans on 1,000+ node graphs).
+/// By default (`.auto`), clean unchanged nodes use the 0 ms local fast path ONLY when an active
+/// `substate observe` heartbeat is present in `store`; otherwise `planGraph` fails safe and
+/// refreshes tracked resources live via `resource.read`.
 pub fn planGraph(
     alloc: Allocator,
     io: Io,
@@ -457,6 +481,13 @@ pub fn planGraph(
 ) !GraphPlan {
     const start_ns = Io.Clock.awake.now(io).nanoseconds;
     const plan_now_sec: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+    const observer_active = try store.hasActiveObserver(plan_now_sec);
+    const effective_force_refresh = opts.force_refresh or switch (opts.refresh_mode) {
+        .always => true,
+        .cached => false,
+        .auto => providers != null and !observer_active,
+    };
+    const fast_path_enabled = !opts.shadow_mode and !effective_force_refresh;
 
     // 1. Load existing stored nodes and edges.
     const existing_nodes = try store.listNodes(alloc);
@@ -642,7 +673,7 @@ pub fn planGraph(
                     .cached => false,
                     .impure => isImpureDataSource(spec.type_name),
                 };
-                const needs_read = opts.force_refresh or opts.shadow_mode or policy_refresh or
+                const needs_read = effective_force_refresh or opts.shadow_mode or policy_refresh or
                     stored == null or stored.?.live_state_json == null or stored.?.status != .CLEAN or
                     !config_unchanged or is_stale or has_dirty_dep;
 
@@ -716,7 +747,7 @@ pub fn planGraph(
                 continue;
             }
 
-            const is_clean_local = !opts.force_refresh and !opts.shadow_mode and !has_dirty_dep and !is_stale and
+            const is_clean_local = !effective_force_refresh and !opts.shadow_mode and !has_dirty_dep and !is_stale and
                 stored != null and stored.?.status == .CLEAN and stored.?.live_state_json != null and config_unchanged;
 
             if (is_clean_local) {
@@ -759,9 +790,9 @@ pub fn planGraph(
 
             var drifted = (stored != null and stored.?.status == .DRIFTED);
 
-            // Refresh live state when requested (shadow mode, drifted, stale, or refresh_dirty).
+            // Refresh live state when requested (shadow mode, no active observer, drifted, stale, or refresh_dirty).
             const should_refresh = prior_state != null and providers != null and
-                (opts.shadow_mode or opts.force_refresh or is_stale or (opts.refresh_dirty and (drifted or !config_unchanged or stored.?.status == .RECONCILE_NEEDED)));
+                (opts.shadow_mode or effective_force_refresh or is_stale or (opts.refresh_dirty and (drifted or !config_unchanged or stored.?.status == .RECONCILE_NEEDED)));
 
             if (should_refresh) {
                 const pm = providers.?;
@@ -991,6 +1022,8 @@ pub fn planGraph(
         .touched_accounts = try touched_accounts.toOwnedSlice(alloc),
         .existing_tracked_count = existing_tracked,
         .refreshed_count = refreshed_count,
+        .observer_active = observer_active,
+        .fast_path_enabled = fast_path_enabled,
         .local_eval_ns = @intCast(end_ns - start_ns),
     };
     return plan;

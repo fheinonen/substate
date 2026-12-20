@@ -122,7 +122,7 @@ Key mechanics:
 
 ## 3. Unified `GraphStore` Schema & Concurrency Model
 
-Both SQLite (`src/store/sqlite.zig`) and PostgreSQL (`src/store/postgres.zig`) share the exact same 5-table relational schema behind `GraphStore` (`src/store/graph_store.zig`):
+Both SQLite (`src/store/sqlite.zig`) and PostgreSQL (`src/store/postgres.zig`) share the exact same 6-table relational schema behind `GraphStore` (`src/store/graph_store.zig`):
 
 | Table | Primary Key | Purpose |
 |---|---|---|
@@ -131,6 +131,7 @@ Both SQLite (`src/store/sqlite.zig`) and PostgreSQL (`src/store/postgres.zig`) s
 | `wal_intents` | `intent_id` | Crash-recovery Write-Ahead Log written *before* every `resource.apply` (`CREATE`, `UPDATE`, `DELETE`) with `planned_state_json`, `started_at`, and `completed_at`. |
 | `leases` | `node_id` | Active per-node locks (`run_id`, `fencing_token`, `expires_at`). |
 | `idempotency_keys` | `idempotency_key` | Stripe-style retry safety (`request_fingerprint` SHA-256, `status`, `run_id`, `response_json`, `expires_at`). |
+| `observer_heartbeats` | `observer_id` | Live `substate observe` liveness heartbeats (`mode`, `sqs_enabled`, `last_heartbeat_at`, `last_sweep_at`, `expires_at`) gating the local fast-path safely. |
 
 ### How Subgraph Locking Works (Zero Contention Across Disjoint Teams)
 
@@ -151,15 +152,18 @@ When a runner applies a plan with dirty nodes $D$:
 
 ## 4. Core Execution Flows
 
-### A. Local Fast-Path `plan` (`src/engine/planner.zig`)
+### A. Observer-Gated Fast-Path `plan` (`src/engine/planner.zig`)
 
-1. Loads tracked node records and syncs new/metadata-changed IR nodes and edges in one batched transaction (skipped in `--shadow` read-only mode).
-2. Topologically sorts the IR graph (`src/engine/dag.zig`).
-3. For each node in topological order:
-   - **Fast-path hit**: If `status == CLEAN`, `live_state_json != null`, `desired_config_json` matches the new config, no upstream node is dirty, `--refresh` is off, and `(now - last_observed_at) <= --max-age`, the node is marked `NOOP` locally with **zero provider RPCs**.
-   - **Dirty / Drifted / Stale path**: Resolves `$ref` values from upstream evaluated states, calls `resource.read` (if drifted/stale/forced), then calls `resource.plan` via `tfshim` to compute `CREATE` / `UPDATE` / `REPLACE` / `NOOP` and propagate `$unknown` downstream.
-4. Any tracked store node absent from the IR is scheduled as `DELETE`.
-5. Evaluates `BlastRadiusPolicy` (`--max-accounts`, `--max-mutations`, `--max-deletes`, `--max-replaces`, `--max-delete-ratio`, `--protect`, `--allow-prefix`) and optionally emits a deterministic SHA-256 plan receipt (`--plan-out`).
+1. Checks `store.hasActiveObserver(now)` against `observer_heartbeats`:
+   - **Safe default (`--refresh-mode auto`)**: If **no** active `substate observe` heartbeat is present (or the observer died past its TTL), `plan` fails safe and refreshes tracked resources live via `resource.read` (matching Terraform/OpenTofu safety). Pass `--no-refresh` to explicitly opt into cached fast-path without an observer.
+   - **Observer-backed fast path**: When an active `substate observe` heartbeat is present, clean unchanged nodes skip provider RPCs as long as `(now - last_observed_at) <= --max-age` (default 24h fail-safe). Impure `data` sources (`external`, `http`, `local_*`, `dns_*`, `shell_*`) still re-evaluate on every `plan` by default (`--data-refresh impure`) so external script changes are never hidden.
+2. Loads tracked node records and syncs new/metadata-changed IR nodes and edges in one batched transaction (skipped in `--shadow` read-only mode).
+3. Topologically sorts the IR graph (`src/engine/dag.zig`).
+4. For each node in topological order:
+   - **Fast-path hit**: If fast-path is active, `status == CLEAN`, `live_state_json != null`, `desired_config_json` matches the new config, no upstream node is dirty, and `(now - last_observed_at) <= --max-age`, the node is marked `NOOP` locally with **zero provider RPCs**.
+   - **Dirty / Drifted / Stale / Unobserved path**: Resolves `$ref`/`$concat` values from upstream evaluated states, calls `resource.read` (if drifted/stale/forced/no-observer), then calls `resource.plan` via `tfshim` to compute `CREATE` / `UPDATE` / `REPLACE` / `NOOP` and propagate `$unknown` downstream.
+5. Any tracked managed resource absent from the IR is scheduled as `DELETE` (persisted read-only `data` nodes are skipped).
+6. Evaluates `BlastRadiusPolicy` (`--max-accounts`, `--max-mutations`, `--max-deletes`, `--max-replaces`, `--max-delete-ratio`, `--protect`, `--allow-prefix`) and optionally emits a deterministic SHA-256 plan receipt (`--plan-out`) covering both mutating resources and `data` source outputs.
 
 ### B. Crash-Safe Fenced `apply` (`src/engine/executor.zig`)
 

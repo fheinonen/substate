@@ -13,6 +13,9 @@ pub const ObserveOptions = struct {
     max_concurrency: usize = 4,
     drifted_only: bool = false,
     singleflight: ?*ReadSingleflight = null,
+    observer_id: []const u8 = "substate-observe",
+    heartbeat_ttl_sec: i64 = 180,
+    sqs_enabled: bool = false,
 };
 
 pub const ObserveSummary = struct {
@@ -289,7 +292,20 @@ pub fn runObserveSweep(
     }.lessThan);
 
     const limit = @min(candidates.items.len, opts.max_batch);
-    if (limit == 0) return .{};
+    if (limit == 0) {
+        if (opts.heartbeat_ttl_sec > 0) {
+            const hb_now = executor.nowUnixSeconds(io);
+            try store.recordObserverHeartbeat(
+                opts.observer_id,
+                if (opts.drifted_only) "drifted_only" else "poll",
+                opts.sqs_enabled,
+                hb_now,
+                if (!opts.drifted_only) hb_now else 0,
+                opts.heartbeat_ttl_sec,
+            );
+        }
+        return .{};
+    }
 
     var sched = scheduler.AdaptiveScheduler.init(
         alloc,
@@ -434,6 +450,18 @@ pub fn runObserveSweep(
     }
 
     try sched.runBatch(tasks, SweepCtx.pollOne);
+
+    if (opts.heartbeat_ttl_sec > 0) {
+        const hb_now = executor.nowUnixSeconds(io);
+        try store.recordObserverHeartbeat(
+            opts.observer_id,
+            if (opts.drifted_only) "drifted_only" else "poll",
+            opts.sqs_enabled,
+            hb_now,
+            if (!opts.drifted_only) hb_now else 0,
+            opts.heartbeat_ttl_sec,
+        );
+    }
 
     return .{
         .polled = ctx.polled.load(.acquire),

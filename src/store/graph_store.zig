@@ -285,6 +285,16 @@ pub const GraphStore = struct {
         upsertWalIntentsBatch: *const fn (ptr: *anyopaque, intents: []const WalIntentRecord) StoreError!void,
         listIdempotencyKeys: *const fn (ptr: *anyopaque, alloc: Allocator) StoreError![]IdempotencyRecord,
         upsertIdempotencyKeysBatch: *const fn (ptr: *anyopaque, keys: []const IdempotencyRecord) StoreError!void,
+        recordObserverHeartbeat: *const fn (
+            ptr: *anyopaque,
+            observer_id: []const u8,
+            mode: []const u8,
+            sqs_enabled: bool,
+            now_sec: i64,
+            last_sweep_sec: i64,
+            ttl_sec: i64,
+        ) StoreError!void,
+        hasActiveObserver: *const fn (ptr: *anyopaque, now_sec: i64) StoreError!bool,
     };
 
     pub fn deinit(self: GraphStore) void {
@@ -465,5 +475,21 @@ pub const GraphStore = struct {
 
     pub fn upsertIdempotencyKeysBatch(self: GraphStore, keys: []const IdempotencyRecord) StoreError!void {
         return self.vtable.upsertIdempotencyKeysBatch(self.ptr, keys);
+    }
+
+    pub fn recordObserverHeartbeat(
+        self: GraphStore,
+        observer_id: []const u8,
+        mode: []const u8,
+        sqs_enabled: bool,
+        now_sec: i64,
+        last_sweep_sec: i64,
+        ttl_sec: i64,
+    ) StoreError!void {
+        return self.vtable.recordObserverHeartbeat(self.ptr, observer_id, mode, sqs_enabled, now_sec, last_sweep_sec, ttl_sec);
+    }
+
+    pub fn hasActiveObserver(self: GraphStore, now_sec: i64) StoreError!bool {
+        return self.vtable.hasActiveObserver(self.ptr, now_sec);
     }
 };

@@ -83,6 +83,15 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_idem_expires ON idempotency_keys(expires_at);
     \\CREATE INDEX IF NOT EXISTS idx_idem_status_exp ON idempotency_keys(status, expires_at);
+    \\CREATE TABLE IF NOT EXISTS observer_heartbeats (
+    \\    observer_id TEXT PRIMARY KEY,
+    \\    mode TEXT NOT NULL,
+    \\    sqs_enabled INTEGER NOT NULL DEFAULT 0,
+    \\    last_heartbeat_at INTEGER NOT NULL,
+    \\    last_sweep_at INTEGER NOT NULL DEFAULT 0,
+    \\    expires_at INTEGER NOT NULL
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_observer_expires ON observer_heartbeats(expires_at);
 ;
 
 const SQLITE_TRANSIENT: c.sqlite3_destructor_type = @ptrFromInt(std.math.maxInt(usize));
@@ -155,6 +164,8 @@ pub const SqliteStore = struct {
         .upsertWalIntentsBatch = upsertWalIntentsBatchImpl,
         .listIdempotencyKeys = listIdempotencyKeysImpl,
         .upsertIdempotencyKeysBatch = upsertIdempotencyKeysBatchImpl,
+        .recordObserverHeartbeat = recordObserverHeartbeatImpl,
+        .hasActiveObserver = hasActiveObserverImpl,
     };
 
     fn fromPtr(ptr: *anyopaque) *SqliteStore {
@@ -1165,6 +1176,54 @@ pub const SqliteStore = struct {
         defer self.mu.unlock(self.io);
 
         const stmt = try prepare(self.db, "SELECT 1 FROM leases WHERE expires_at > ?1 LIMIT 1;");
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_int64(stmt, 1, now_sec);
+        const rc = c.sqlite3_step(stmt);
+        if (rc == c.SQLITE_ROW) return true;
+        if (rc == c.SQLITE_DONE) return false;
+        return error.DatabaseError;
+    }
+
+    fn recordObserverHeartbeatImpl(
+        ptr: *anyopaque,
+        observer_id: []const u8,
+        mode: []const u8,
+        sqs_enabled: bool,
+        now_sec: i64,
+        last_sweep_sec: i64,
+        ttl_sec: i64,
+    ) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "INSERT INTO observer_heartbeats(observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at) " ++
+                "VALUES(?1, ?2, ?3, ?4, ?5, ?6) " ++
+                "ON CONFLICT(observer_id) DO UPDATE SET " ++
+                "mode = excluded.mode, " ++
+                "sqs_enabled = excluded.sqs_enabled, " ++
+                "last_heartbeat_at = excluded.last_heartbeat_at, " ++
+                "last_sweep_at = CASE WHEN excluded.last_sweep_at > 0 THEN excluded.last_sweep_at ELSE observer_heartbeats.last_sweep_at END, " ++
+                "expires_at = excluded.expires_at;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, observer_id);
+        try bindText(stmt, 2, mode);
+        _ = c.sqlite3_bind_int64(stmt, 3, if (sqs_enabled) 1 else 0);
+        _ = c.sqlite3_bind_int64(stmt, 4, now_sec);
+        _ = c.sqlite3_bind_int64(stmt, 5, last_sweep_sec);
+        _ = c.sqlite3_bind_int64(stmt, 6, now_sec + ttl_sec);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+    }
+
+    fn hasActiveObserverImpl(ptr: *anyopaque, now_sec: i64) StoreError!bool {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(self.db, "SELECT 1 FROM observer_heartbeats WHERE expires_at > ?1 LIMIT 1;");
         defer _ = c.sqlite3_finalize(stmt);
         _ = c.sqlite3_bind_int64(stmt, 1, now_sec);
         const rc = c.sqlite3_step(stmt);

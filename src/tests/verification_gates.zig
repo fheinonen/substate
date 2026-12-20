@@ -993,14 +993,32 @@ test "Verification Gate 6: Production Hardening (--max-age, RBAC, receipts) + Wa
             try Io.Dir.cwd().writeFile(io, .{ .sub_path = cloud_file, .data = drifted_cloud });
         }
 
-        // With large max_age (3600s), nodes are still fresh -> fast-path 0 refreshed!
+        // Safe default (no active `substate observe` heartbeat): plan MUST fail safe to full live
+        // refresh and immediately catch the out-of-band cloud drift on team-a/bucket/one!
+        {
+            var p_no_obs = try planner.planGraph(alloc, io, store, &pm2, &ir_v1, .{});
+            defer p_no_obs.deinit();
+            try std.testing.expect(!p_no_obs.observer_active);
+            try std.testing.expect(!p_no_obs.fast_path_enabled);
+            try std.testing.expectEqual(@as(usize, 2), p_no_obs.refreshed_count);
+            try std.testing.expectEqual(@as(usize, 1), p_no_obs.driftCount());
+            try std.testing.expectEqual(@as(usize, 1), p_no_obs.mutationCount());
+        }
+
+        // Register an active `substate observe` heartbeat -> fast-path automatically enables!
+        const obs_now = executor.nowUnixSeconds(io);
+        try store.recordObserverHeartbeat("test-observer", "poll", true, obs_now, obs_now, 300);
+
+        // With active observer + large max_age (3600s), nodes are fresh -> fast-path 0 refreshed!
         var p_fresh = try planner.planGraph(alloc, io, store, &pm2, &ir_v1, .{ .max_age_sec = 3600 });
         defer p_fresh.deinit();
+        try std.testing.expect(p_fresh.observer_active);
+        try std.testing.expect(p_fresh.fast_path_enabled);
         try std.testing.expectEqual(@as(usize, 0), p_fresh.refreshed_count);
         try std.testing.expectEqual(@as(usize, 0), p_fresh.mutationCount());
 
         // Backdate team-b/bucket/two (undrifted) to >24h ago -> default PlanOptions{} (24h max-age)
-        // MUST auto-refresh it, confirm zero drift, and bump last_observed_at so the next plan is 0-refresh!
+        // MUST auto-refresh it even with active observer, confirm zero drift, and bump last_observed_at!
         var node_b = (try store.getNode(alloc, "team-b/bucket/two")).?;
         defer node_b.deinit(alloc);
         const very_old_ts = executor.nowUnixSeconds(io) - (planner.DEFAULT_MAX_AGE_SEC + 60);
@@ -1038,6 +1056,18 @@ test "Verification Gate 6: Production Hardening (--max-age, RBAC, receipts) + Wa
         try std.testing.expectEqual(@as(usize, 1), p_stale.refreshed_count);
         try std.testing.expectEqual(@as(usize, 1), p_stale.driftCount());
         try std.testing.expectEqual(@as(usize, 1), p_stale.mutationCount());
+
+        // Expire the observer heartbeat (simulating a crashed/dead observe daemon) -> default plan
+        // MUST immediately fail safe back to full live refresh without waiting 24h!
+        try store.recordObserverHeartbeat("test-observer", "poll", true, obs_now - 600, obs_now - 600, 60);
+        {
+            var p_dead_obs = try planner.planGraph(alloc, io, store, &pm2, &ir_v1, .{});
+            defer p_dead_obs.deinit();
+            try std.testing.expect(!p_dead_obs.observer_active);
+            try std.testing.expect(!p_dead_obs.fast_path_enabled);
+            try std.testing.expectEqual(@as(usize, 2), p_dead_obs.refreshed_count);
+            try std.testing.expectEqual(@as(usize, 1), p_dead_obs.driftCount());
+        }
 
         // Pillar 1C: Old receipt from creation MUST be rejected with PlanDigestMismatch!
         try std.testing.expectError(error.PlanDigestMismatch, p_stale.verifyPlanReceipt(alloc, io, receipt_file));
@@ -2458,10 +2488,16 @@ test "Data source deferred read on $unknown, cached fast-path, config invalidati
     defer bucket1.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, bucket1.live_state_json.?, "echo:vpc-") != null);
 
+    // Register active observer heartbeat so managed resources take the fast-path while impure
+    // `external_echo` STILL re-evaluates on every plan under default `.impure` policy!
+    const obs_now = executor.nowUnixSeconds(io);
+    try store.recordObserverHeartbeat("data-test-observer", "poll", false, obs_now, obs_now, 300);
+
     // 3a. Second plan under default `.impure` policy re-evaluates impure `external_echo` (so script
     //     changes are never hidden), confirms output unchanged, and performs 0 managed resource mutations.
     var plan1_impure = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{});
     defer plan1_impure.deinit();
+    try std.testing.expect(plan1_impure.observer_active);
     try std.testing.expectEqual(@as(usize, 0), plan1_impure.mutationCount());
     try std.testing.expectEqual(@as(usize, 1), plan1_impure.refreshed_count);
     for (plan1_impure.items) |item| {

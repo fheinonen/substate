@@ -66,6 +66,15 @@ const schema_sql: [:0]const u8 =
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_idem_expires ON idempotency_keys(expires_at);
     \\CREATE INDEX IF NOT EXISTS idx_idem_status_exp ON idempotency_keys(status, expires_at);
+    \\CREATE TABLE IF NOT EXISTS observer_heartbeats (
+    \\    observer_id TEXT PRIMARY KEY,
+    \\    mode TEXT NOT NULL,
+    \\    sqs_enabled INTEGER NOT NULL DEFAULT 0,
+    \\    last_heartbeat_at BIGINT NOT NULL,
+    \\    last_sweep_at BIGINT NOT NULL DEFAULT 0,
+    \\    expires_at BIGINT NOT NULL
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_observer_expires ON observer_heartbeats(expires_at);
 ;
 
 const ParsedUrl = struct {
@@ -551,6 +560,8 @@ pub const PostgresStore = struct {
         .upsertWalIntentsBatch = upsertWalIntentsBatchImpl,
         .listIdempotencyKeys = listIdempotencyKeysImpl,
         .upsertIdempotencyKeysBatch = upsertIdempotencyKeysBatchImpl,
+        .recordObserverHeartbeat = recordObserverHeartbeatImpl,
+        .hasActiveObserver = hasActiveObserverImpl,
     };
 
     fn deinitImpl(ptr: *anyopaque) void {
@@ -1676,6 +1687,62 @@ pub const PostgresStore = struct {
         var now_b: [32]u8 = undefined;
         const p = [_]?[]const u8{fmtInt(&now_b, eff_now)};
         var res = pc.queryParamsRetry("SELECT 1 FROM leases WHERE expires_at > $1::bigint LIMIT 1", &p) catch return error.DatabaseError;
+        defer res.deinit();
+        if (!res.isOk()) return error.DatabaseError;
+        return res.numRows() > 0;
+    }
+
+    fn recordObserverHeartbeatImpl(
+        ptr: *anyopaque,
+        observer_id: []const u8,
+        mode: []const u8,
+        sqs_enabled: bool,
+        now_sec: i64,
+        last_sweep_sec: i64,
+        ttl_sec: i64,
+    ) gs.StoreError!void {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        var pc = self.acquirePooled() catch return error.DatabaseError;
+        defer pc.release();
+
+        const eff_now = self.adjustNow(now_sec);
+        const eff_sweep = if (last_sweep_sec > 0) self.adjustNow(last_sweep_sec) else 0;
+        var sqs_b: [32]u8 = undefined;
+        var now_b: [32]u8 = undefined;
+        var sweep_b: [32]u8 = undefined;
+        var exp_b: [32]u8 = undefined;
+        const p = [_]?[]const u8{
+            observer_id,
+            mode,
+            fmtInt(&sqs_b, if (sqs_enabled) 1 else 0),
+            fmtInt(&now_b, eff_now),
+            fmtInt(&sweep_b, eff_sweep),
+            fmtInt(&exp_b, eff_now + ttl_sec),
+        };
+        var res = pc.queryParamsRetry(
+            "INSERT INTO observer_heartbeats(observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at) " ++
+                "VALUES($1, $2, $3::integer, $4::bigint, $5::bigint, $6::bigint) " ++
+                "ON CONFLICT(observer_id) DO UPDATE SET " ++
+                "mode = EXCLUDED.mode, " ++
+                "sqs_enabled = EXCLUDED.sqs_enabled, " ++
+                "last_heartbeat_at = EXCLUDED.last_heartbeat_at, " ++
+                "last_sweep_at = CASE WHEN EXCLUDED.last_sweep_at > 0 THEN EXCLUDED.last_sweep_at ELSE observer_heartbeats.last_sweep_at END, " ++
+                "expires_at = EXCLUDED.expires_at",
+            &p,
+        ) catch return error.DatabaseError;
+        defer res.deinit();
+        if (!res.isOk()) return error.DatabaseError;
+    }
+
+    fn hasActiveObserverImpl(ptr: *anyopaque, now_sec: i64) gs.StoreError!bool {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        var pc = self.acquirePooled() catch return error.DatabaseError;
+        defer pc.release();
+
+        const eff_now = self.adjustNow(now_sec);
+        var now_b: [32]u8 = undefined;
+        const p = [_]?[]const u8{fmtInt(&now_b, eff_now)};
+        var res = pc.queryParamsRetry("SELECT 1 FROM observer_heartbeats WHERE expires_at > $1::bigint LIMIT 1", &p) catch return error.DatabaseError;
         defer res.deinit();
         if (!res.isOk()) return error.DatabaseError;
         return res.numRows() > 0;
