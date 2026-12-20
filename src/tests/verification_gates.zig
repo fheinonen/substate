@@ -2659,6 +2659,169 @@ test "Observer health immediately flips unhealthy when runObserveSweep cannot ob
     }
 }
 
+test "Post-lease TOCTOU guard rejects stale plans on concurrent apply, observer drift, and upstream mutation" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = Io.Clock.real.now(io).nanoseconds;
+    const db_path = try std.fmt.allocPrint(alloc, "/tmp/substate-toctou-{d}.db", .{tag});
+    defer alloc.free(db_path);
+    defer Io.Dir.cwd().deleteFile(io, db_path) catch {};
+
+    const cloud_path = try std.fmt.allocPrint(alloc, "/tmp/substate-toctou-cloud-{d}.json", .{tag});
+    defer alloc.free(cloud_path);
+    defer Io.Dir.cwd().deleteFile(io, cloud_path) catch {};
+
+    const sqlite = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const shim = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer shim.deinit();
+
+    // Seed baseline: shared bucket (v1), unrelated bucket (v1), and base VPC.
+    const ir_base_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "args": ["-protocol", "5"],
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{ "id": "shared/bucket", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "toctou-shared", "tags": {{ "v": "1" }} }} }},
+        \\    {{ "id": "other/bucket", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "toctou-other", "tags": {{ "v": "1" }} }} }},
+        \\    {{ "id": "net/vpc", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_vpc", "config": {{ "cidr_block": "10.50.0.0/16", "tags": {{ "v": "1" }} }} }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_path });
+    defer alloc.free(ir_base_json);
+
+    var ir_base = try ir_mod.parseGraphIR(alloc, ir_base_json);
+    defer ir_base.deinit();
+    var pm_base = planner.ProviderManager.init(alloc, io, shim, &ir_base, null);
+    defer pm_base.deinit();
+
+    var p_init = try planner.planGraph(alloc, io, store, &pm_base, &ir_base, .{});
+    defer p_init.deinit();
+    const s_init = try executor.applyPlan(alloc, io, store, &pm_base, &ir_base, &p_init, .{ .run_id = "toctou-init" });
+    try std.testing.expectEqual(@as(usize, 3), s_init.created);
+
+    // 1. Concurrent overlapping runners on `shared/bucket`:
+    //    Runner A plans v1->v2 and Runner B plans v1->v3 BEFORE either acquires the lease.
+    const ir_a_json = try std.mem.replaceOwned(u8, alloc, ir_base_json, "\"toctou-shared\", \"tags\": { \"v\": \"1\" }", "\"toctou-shared\", \"tags\": { \"v\": \"2-runner-a\" }");
+    defer alloc.free(ir_a_json);
+    const ir_b_json = try std.mem.replaceOwned(u8, alloc, ir_base_json, "\"toctou-shared\", \"tags\": { \"v\": \"1\" }", "\"toctou-shared\", \"tags\": { \"v\": \"3-runner-b\" }");
+    defer alloc.free(ir_b_json);
+
+    var ir_a = try ir_mod.parseGraphIR(alloc, ir_a_json);
+    defer ir_a.deinit();
+    var ir_b = try ir_mod.parseGraphIR(alloc, ir_b_json);
+    defer ir_b.deinit();
+
+    var pm_a = planner.ProviderManager.init(alloc, io, shim, &ir_a, null);
+    defer pm_a.deinit();
+    var pm_b = planner.ProviderManager.init(alloc, io, shim, &ir_b, null);
+    defer pm_b.deinit();
+
+    var plan_a = try planner.planGraph(alloc, io, store, &pm_a, &ir_a, .{});
+    defer plan_a.deinit();
+    var plan_b = try planner.planGraph(alloc, io, store, &pm_b, &ir_b, .{});
+    defer plan_b.deinit();
+
+    // Runner A wins the lease and commits v2-runner-a.
+    const sum_a = try executor.applyPlan(alloc, io, store, &pm_a, &ir_a, &plan_a, .{ .run_id = "toctou-runner-a" });
+    try std.testing.expectEqual(@as(usize, 1), sum_a.updated);
+
+    // Runner B tries to apply its stale v1->v3 plan -> MUST abort with error.StalePlanConflict
+    // and release its lease cleanly without overwriting Runner A's state!
+    try std.testing.expectError(
+        error.StalePlanConflict,
+        executor.applyPlan(alloc, io, store, &pm_b, &ir_b, &plan_b, .{ .run_id = "toctou-runner-b" }),
+    );
+    try std.testing.expect(!(try store.hasActiveLeases(executor.nowUnixSeconds(io))));
+    {
+        var shared = (try store.getNode(alloc, "shared/bucket")).?;
+        defer shared.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, shared.live_state_json.?, "2-runner-a") != null);
+    }
+
+    // 2. Observer drift race: plan succeeds on clean v2-runner-a, then observer marks node DRIFTED
+    //    before applyPlan acquires the lease -> MUST reject with error.StalePlanConflict!
+    var plan_b2 = try planner.planGraph(alloc, io, store, &pm_b, &ir_b, .{});
+    defer plan_b2.deinit();
+    try store.markNodeStatus("shared/bucket", .DRIFTED, executor.nowUnixSeconds(io));
+    try std.testing.expectError(
+        error.StalePlanConflict,
+        executor.applyPlan(alloc, io, store, &pm_b, &ir_b, &plan_b2, .{ .run_id = "toctou-drift-race" }),
+    );
+    try store.markNodeStatus("shared/bucket", .CLEAN, executor.nowUnixSeconds(io));
+
+    // 3. Disjoint runner non-interference: Runner C plans an update on `other/bucket` while
+    //    Runner B commits an update on `shared/bucket` -> Runner C MUST still succeed!
+    const ir_c_json = try std.mem.replaceOwned(u8, alloc, ir_a_json, "\"toctou-other\", \"tags\": { \"v\": \"1\" }", "\"toctou-other\", \"tags\": { \"v\": \"2-runner-c\" }");
+    defer alloc.free(ir_c_json);
+    var ir_c = try ir_mod.parseGraphIR(alloc, ir_c_json);
+    defer ir_c.deinit();
+    var pm_c = planner.ProviderManager.init(alloc, io, shim, &ir_c, null);
+    defer pm_c.deinit();
+
+    var plan_c = try planner.planGraph(alloc, io, store, &pm_c, &ir_c, .{ .refresh_mode = .cached });
+    defer plan_c.deinit();
+    try std.testing.expectEqual(@as(usize, 1), plan_c.mutationCount());
+
+    // Mutate `shared/bucket` concurrently (unrelated to `other/bucket`).
+    var plan_b3 = try planner.planGraph(alloc, io, store, &pm_b, &ir_b, .{});
+    defer plan_b3.deinit();
+    const sum_b3 = try executor.applyPlan(alloc, io, store, &pm_b, &ir_b, &plan_b3, .{ .run_id = "toctou-shared-b3" });
+    try std.testing.expectEqual(@as(usize, 1), sum_b3.updated);
+
+    // Disjoint Runner C applies cleanly!
+    const sum_c = try executor.applyPlan(alloc, io, store, &pm_c, &ir_c, &plan_c, .{ .run_id = "toctou-disjoint-c" });
+    try std.testing.expectEqual(@as(usize, 1), sum_c.updated);
+
+    // 4. Upstream $ref dependency race: `net/subnet` is CREATE referencing `net/vpc.id` (NOOP).
+    //    Another runner updates `net/vpc` before `net/subnet`'s apply acquires the lease ->
+    //    MUST reject with error.StalePlanConflict!
+    const ir_sub_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "args": ["-protocol", "5"],
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{ "id": "shared/bucket", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "toctou-shared", "tags": {{ "v": "3-runner-b" }} }} }},
+        \\    {{ "id": "other/bucket", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "toctou-other", "tags": {{ "v": "2-runner-c" }} }} }},
+        \\    {{ "id": "net/vpc", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_vpc", "config": {{ "cidr_block": "10.50.0.0/16", "tags": {{ "v": "1" }} }} }},
+        \\    {{ "id": "net/subnet", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_subnet", "config": {{ "vpc_id": {{ "$ref": "net/vpc", "attr": "id" }}, "cidr_block": "10.50.1.0/24" }} }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_path });
+    defer alloc.free(ir_sub_json);
+    var ir_sub = try ir_mod.parseGraphIR(alloc, ir_sub_json);
+    defer ir_sub.deinit();
+    var pm_sub = planner.ProviderManager.init(alloc, io, shim, &ir_sub, null);
+    defer pm_sub.deinit();
+
+    var plan_sub = try planner.planGraph(alloc, io, store, &pm_sub, &ir_sub, .{ .refresh_mode = .cached });
+    defer plan_sub.deinit();
+    try std.testing.expectEqual(@as(usize, 1), plan_sub.mutationCount());
+
+    // Upstream `net/vpc` changes in DB before `plan_sub` acquires the lease.
+    try store.markNodeStatus("net/vpc", .DRIFTED, executor.nowUnixSeconds(io));
+    try std.testing.expectError(
+        error.StalePlanConflict,
+        executor.applyPlan(alloc, io, store, &pm_sub, &ir_sub, &plan_sub, .{ .run_id = "toctou-upstream-race" }),
+    );
+}
+
+
 
 
 

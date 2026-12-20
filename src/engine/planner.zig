@@ -103,6 +103,9 @@ pub const PlannedNode = struct {
     planned_private_b64: ?[]const u8 = null,
     planned_identity_json: ?[]const u8 = null,
     requires_replace: []const []const u8 = &.{},
+    /// SHA-256 fingerprint of this node's persisted DB state observed during `planGraph`,
+    /// verified post-lease inside `applyPlan` to eliminate plan->lease TOCTOU races.
+    expected_state_hash: ?[32]u8 = null,
 
     pub fn deinit(self: *PlannedNode, alloc: Allocator) void {
         alloc.free(self.node_id);
@@ -120,6 +123,35 @@ pub const PlannedNode = struct {
         if (self.requires_replace.len > 0) alloc.free(self.requires_replace);
     }
 };
+
+fn hashOptField(h: *std.crypto.hash.sha2.Sha256, val: ?[]const u8) void {
+    if (val) |bytes| {
+        h.update("1:");
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, bytes.len, .little);
+        h.update(&len_buf);
+        h.update(bytes);
+    } else {
+        h.update("0:");
+    }
+}
+
+/// Computes a deterministic SHA-256 fingerprint of a node's persisted state fields
+/// (`status`, `live_state_json`, `desired_config_json`, `private_state_blob`, `identity_json`).
+/// Deliberately excludes `fencing_token` (bumped by `acquireSubgraphLease`) and `last_observed_at`
+/// (bumped on clean refresh). A `null` record hashes identically to a freshly-synced empty skeleton row.
+pub fn computeNodeStateHash(rec: ?*const gs.NodeRecord) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    const status_str = if (rec) |r| r.status.toString() else gs.NodeStatus.CLEAN.toString();
+    hashOptField(&h, status_str);
+    hashOptField(&h, if (rec) |r| r.live_state_json else null);
+    hashOptField(&h, if (rec) |r| r.desired_config_json else null);
+    hashOptField(&h, if (rec) |r| r.private_state_blob else null);
+    hashOptField(&h, if (rec) |r| r.identity_json else null);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return digest;
+}
 
 pub const RefreshMode = enum {
     /// Safe default: use 0 ms local fast-path ONLY when an active `substate observe` heartbeat
@@ -743,6 +775,7 @@ pub fn planGraph(
                     .raw_config_json = try alloc.dupe(u8, spec.config_json),
                     .resolved_config_json = resolved_data_cfg,
                     .planned_state_json = data_state,
+                    .expected_state_hash = computeNodeStateHash(stored),
                 });
                 continue;
             }
@@ -765,6 +798,7 @@ pub fn planGraph(
                     .prior_state_json = try alloc.dupe(u8, live),
                     .raw_config_json = try alloc.dupe(u8, spec.config_json),
                     .planned_state_json = try alloc.dupe(u8, live),
+                    .expected_state_hash = computeNodeStateHash(stored),
                 });
                 continue;
             }
@@ -945,6 +979,7 @@ pub fn planGraph(
                 .planned_private_b64 = planned_priv,
                 .planned_identity_json = planned_id,
                 .requires_replace = requires_replace,
+                .expected_state_hash = computeNodeStateHash(stored),
             });
         }
     }
@@ -995,6 +1030,7 @@ pub fn planGraph(
                 .prior_state_json = try alloc.dupe(u8, st.live_state_json.?),
                 .planned_private_b64 = if (st.private_state_blob) |pb| try alloc.dupe(u8, pb) else null,
                 .planned_identity_json = if (st.identity_json) |ij| try alloc.dupe(u8, ij) else null,
+                .expected_state_hash = computeNodeStateHash(st),
             });
         }
     }

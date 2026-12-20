@@ -351,11 +351,147 @@ pub const HeartbeatCtx = struct {
     }
 };
 
+fn sealNoopCandidates(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    noop_candidates: []const *const planner.PlannedNode,
+    noop_candidate_ids: []const []const u8,
+) !void {
+    if (noop_candidate_ids.len == 0) return;
+    const stored_nodes = try store.getNodesByIds(alloc, noop_candidate_ids);
+    defer {
+        for (stored_nodes) |*n| n.deinit(alloc);
+        alloc.free(stored_nodes);
+    }
+    var stored_by_id: std.StringHashMapUnmanaged(*const gs.NodeRecord) = .{};
+    defer stored_by_id.deinit(alloc);
+    for (stored_nodes) |*n| try stored_by_id.put(alloc, n.node_id, n);
+
+    var noop_to_seal: std.ArrayList(gs.NodeRecord) = .empty;
+    defer noop_to_seal.deinit(alloc);
+    const seal_now = nowUnixSeconds(io);
+
+    for (noop_candidates) |item| {
+        const target_live = if (item.kind == .data) item.planned_state_json.? else item.prior_state_json.?;
+        const needs_seal = if (stored_by_id.get(item.node_id)) |st|
+            st.status != .IN_FLIGHT and
+                (st.desired_config_json == null or
+                    !std.mem.eql(u8, st.desired_config_json.?, item.raw_config_json.?) or
+                    st.live_state_json == null or
+                    !std.mem.eql(u8, st.live_state_json.?, target_live) or
+                    st.status != .CLEAN)
+        else
+            item.kind == .data;
+        if (needs_seal) {
+            try noop_to_seal.append(alloc, .{
+                .node_id = item.node_id,
+                .account_id = item.account_id,
+                .region = item.region,
+                .provider_key = item.provider_key,
+                .type_name = item.type_name,
+                .schema_version = item.schema_version,
+                .desired_config_json = item.raw_config_json,
+                .live_state_json = target_live,
+                .status = .CLEAN,
+                .last_observed_at = seal_now,
+            });
+        }
+    }
+    if (noop_to_seal.items.len > 0) {
+        try store.upsertNodesBatch(noop_to_seal.items);
+    }
+}
+
+/// Verifies inside the leased critical section that no mutating node or transitive upstream
+/// dependency changed in `GraphStore` between `planGraph` and `acquireSubgraphLease`.
+/// Returns `error.StalePlanConflict` if another runner applied, reconciled, imported, or
+/// observed drift on any checked node after the plan was computed.
+fn verifyPlanStatePostLease(
+    alloc: Allocator,
+    store: gs.GraphStore,
+    graph_ir: *const ir_mod.GraphIR,
+    plan: *const planner.GraphPlan,
+    mutating_ids: []const []const u8,
+) !void {
+    if (mutating_ids.len == 0) return;
+
+    var plan_by_id: std.StringHashMapUnmanaged(*const planner.PlannedNode) = .{};
+    defer plan_by_id.deinit(alloc);
+    for (plan.items) |*item| {
+        try plan_by_id.put(alloc, item.node_id, item);
+    }
+
+    // Build reverse dependency adjacency list (to_node_id -> upstream from_node_ids).
+    var upstream_adj: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .{};
+    defer {
+        var it = upstream_adj.valueIterator();
+        while (it.next()) |list| list.deinit(alloc);
+        upstream_adj.deinit(alloc);
+    }
+    for (graph_ir.edges) |e| {
+        const gop = try upstream_adj.getOrPut(alloc, e.to_node_id);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(alloc, e.from_node_id);
+    }
+
+    var visited: std.StringHashMapUnmanaged(void) = .{};
+    defer visited.deinit(alloc);
+    var queue: std.ArrayList([]const u8) = .empty;
+    defer queue.deinit(alloc);
+    var check_ids: std.ArrayList([]const u8) = .empty;
+    defer check_ids.deinit(alloc);
+
+    for (mutating_ids) |mid| {
+        const gop = try visited.getOrPut(alloc, mid);
+        if (!gop.found_existing) try queue.append(alloc, mid);
+    }
+
+    var qi: usize = 0;
+    while (qi < queue.items.len) : (qi += 1) {
+        const nid = queue.items[qi];
+        if (plan_by_id.get(nid)) |pitem| {
+            if (pitem.expected_state_hash != null) {
+                try check_ids.append(alloc, nid);
+            }
+        }
+        if (upstream_adj.get(nid)) |deps| {
+            for (deps.items) |dep| {
+                const gop = try visited.getOrPut(alloc, dep);
+                if (!gop.found_existing) try queue.append(alloc, dep);
+            }
+        }
+    }
+
+    if (check_ids.items.len == 0) return;
+
+    const current_nodes = try store.getNodesByIds(alloc, check_ids.items);
+    defer {
+        for (current_nodes) |*n| n.deinit(alloc);
+        alloc.free(current_nodes);
+    }
+    var current_by_id: std.StringHashMapUnmanaged(*const gs.NodeRecord) = .{};
+    defer current_by_id.deinit(alloc);
+    for (current_nodes) |*n| try current_by_id.put(alloc, n.node_id, n);
+
+    for (check_ids.items) |nid| {
+        const expected = plan_by_id.get(nid).?.expected_state_hash.?;
+        const cur = current_by_id.get(nid);
+        if (cur != null and cur.?.status == .IN_FLIGHT) {
+            return error.StalePlanConflict;
+        }
+        const actual = planner.computeNodeStateHash(cur);
+        if (!std.mem.eql(u8, &actual, &expected)) {
+            return error.StalePlanConflict;
+        }
+    }
+}
+
 /// Executes a GraphPlan using:
 /// 1. Stripe idempotency key verification / cached replay (short IN_PROGRESS lease TTL + heartbeated renewal)
 /// 2. Automatic fenced startup reconciliation of expired `IN_FLIGHT` / `RECONCILE_NEEDED` nodes
 /// 3. Policy guardrail verification (including Cloudflare shrinking-graph delete-ratio guardrail)
-/// 4. Atomic subgraph lease acquisition + background TTL heartbeat with fail-closed lease-loss cancellation
+/// 4. Atomic subgraph lease acquisition + post-lease TOCTOU state verification + TTL heartbeat
 /// 5. DAG-aware Cloudflare staged rollout waves & canary circuit breaker
 /// 6. Parallel DAG wave execution via AdaptiveScheduler with Netflix Chaos Monkey fault injection
 pub fn applyPlan(
@@ -451,51 +587,8 @@ pub fn applyPlan(
         }
     }
 
-    if (noop_candidate_ids.items.len > 0) {
-        const stored_nodes = try store.getNodesByIds(alloc, noop_candidate_ids.items);
-        defer {
-            for (stored_nodes) |*n| n.deinit(alloc);
-            alloc.free(stored_nodes);
-        }
-        var stored_by_id: std.StringHashMapUnmanaged(*const gs.NodeRecord) = .{};
-        defer stored_by_id.deinit(alloc);
-        for (stored_nodes) |*n| try stored_by_id.put(alloc, n.node_id, n);
-
-        var noop_to_seal: std.ArrayList(gs.NodeRecord) = .empty;
-        defer noop_to_seal.deinit(alloc);
-        const seal_now = nowUnixSeconds(io);
-
-        for (noop_candidates.items) |item| {
-            const target_live = if (item.kind == .data) item.planned_state_json.? else item.prior_state_json.?;
-            const needs_seal = if (stored_by_id.get(item.node_id)) |st|
-                st.status != .IN_FLIGHT and
-                    (st.desired_config_json == null or
-                        !std.mem.eql(u8, st.desired_config_json.?, item.raw_config_json.?) or
-                        st.live_state_json == null or
-                        !std.mem.eql(u8, st.live_state_json.?, target_live) or
-                        st.status != .CLEAN)
-            else
-                item.kind == .data;
-            if (needs_seal) {
-                try noop_to_seal.append(alloc, .{
-                    .node_id = item.node_id,
-                    .account_id = item.account_id,
-                    .region = item.region,
-                    .provider_key = item.provider_key,
-                    .type_name = item.type_name,
-                    .schema_version = item.schema_version,
-                    .desired_config_json = item.raw_config_json,
-                    .live_state_json = target_live,
-                    .status = .CLEAN,
-                    .last_observed_at = seal_now,
-                });
-            }
-        }
-        if (noop_to_seal.items.len > 0) {
-            try store.upsertNodesBatch(noop_to_seal.items);
-        }
-    }
     if (mutating_ids.items.len == 0) {
+        try sealNoopCandidates(alloc, io, store, noop_candidates.items, noop_candidate_ids.items);
         if (idem_acquired) {
             if (opts.idempotency_key) |ikey| {
                 const sjson = try summary.toJson(alloc);
@@ -516,6 +609,16 @@ pub fn applyPlan(
     );
     defer lease.deinit(alloc);
     defer store.releaseLease(opts.run_id) catch {};
+
+    // Optimistic concurrency / TOCTOU guard inside the exclusive leased critical section:
+    // Re-read every mutating node and its transitive upstream dependencies from GraphStore and
+    // verify none changed since `planGraph` ran (catching concurrent applies, observer drift,
+    // reconciliations, or imports that raced between `planGraph` and `acquireSubgraphLease`).
+    try verifyPlanStatePostLease(alloc, store, graph_ir, plan, mutating_ids.items);
+
+    // Seal baseline desired_config_json / live_state_json for verified NOOP and data nodes
+    // only after lease acquisition and post-lease conflict verification succeed.
+    try sealNoopCandidates(alloc, io, store, noop_candidates.items, noop_candidate_ids.items);
 
     summary.fencing_token = lease.fencing_token;
 
