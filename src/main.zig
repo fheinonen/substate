@@ -20,15 +20,13 @@ const usage_text =
     \\  ingest-event <event.json>      Mark nodes DRIFTED from an EventBridge/CloudTrail JSON event
     \\  provider fetch [ns/type] [ver] Fetch & verify provider binary from OpenTofu Registry
     \\  schema export-pkl <bin>        Generate strongly-typed Pkl classes from provider schema
-    \\  slo status                     Evaluate Google SRE rolling-window SLO & error budget
-    \\  migrate backfill --from A --to B   Online zero-downtime backfill from GraphStore A to B
-    \\  migrate verify --from A --to B     Verify bit-for-bit SHA-256 node & edge parity between A and B
+    \\  migrate --from A --to B        Copy nodes/edges from GraphStore A to B and verify SHA-256 parity
+    \\  migrate verify --from A --to B Verify bit-for-bit SHA-256 node & edge parity between A and B
     \\  status                         Print nodes and status summary from the GraphStore
     \\
     \\Global Options:
-    \\  --db <dsn[,dsn2,...]>          GraphStore: SQLite path, postgres:// URL, or comma-separated shards
-    \\  --db-shadow <dsn>              Discord-style live dual-write + shadow-read verification target store
-    \\  --from <dsn> / --to <dsn>      Source & destination DSNs for `substate migrate backfill|verify`
+    \\  --db <path|url>                GraphStore path (SQLite) or postgres:// / postgresql:// URL (default: substate.db)
+    \\  --from <dsn> / --to <dsn>      Source & destination DSNs for `substate migrate`
     \\  --tfshim <path>                Path to tfshim binary (default: $SUBSTATE_TFSHIM_BIN or zig-out/bin/tfshim)
     \\  --tfshim-socket <path>         Connect to warm `tfshim --listen` Unix socket (default: $SUBSTATE_TFSHIM_SOCKET)
     \\  --provider <path>              Default provider binary (default: $SUBSTATE_PROVIDER_BIN)
@@ -51,10 +49,6 @@ const usage_text =
     \\  --idempotency-ttl <sec>        Idempotency key retention TTL in seconds (default: 86400)
     \\  --rollout <mode>               Cloudflare staged rollout: all|canary|by-region|by-account|by-env
     \\  --canary-count <n>             Wave 0 canary node count for `--rollout canary` (default: 1)
-    \\  --slo-target <pct>             Google SRE SLO target success % (default: 99.0)
-    \\  --slo-window <sec>             Rolling SLO window in seconds (default: 604800 = 7d)
-    \\  --enforce-error-budget         Freeze non-reliability changes when error budget is exhausted
-    \\  --reliability-only             Allow only drifted-node remediation during an error-budget freeze
     \\  --chaos-seed <u64>             Netflix Chaos Monkey deterministic PRNG seed
     \\  --chaos-rpc-fail-rate <0..100> Inject retryable transient RPC failures at given % rate
     \\  --chaos-crash-rate <0..100>    Inject simulated mid-apply post-WAL crashes at given % rate
@@ -77,7 +71,6 @@ const usage_text =
 
 const CliConfig = struct {
     db: []const u8 = "substate.db",
-    db_shadow: ?[]const u8 = null,
     from_dsn: ?[]const u8 = null,
     to_dsn: ?[]const u8 = null,
     tfshim_bin: []const u8 = "zig-out/bin/tfshim",
@@ -100,10 +93,6 @@ const CliConfig = struct {
     idempotency_ttl: i64 = 86400,
     rollout_mode: substate.resilience.RolloutMode = .all,
     canary_count: usize = 1,
-    slo_target: f64 = 99.0,
-    slo_window: i64 = 7 * 24 * 3600,
-    enforce_error_budget: bool = false,
-    reliability_only: bool = false,
     chaos_seed: u64 = 0xC4A0_5111_BEEF_CAFE,
     chaos_rpc_fail_rate: u8 = 0,
     chaos_crash_rate: u8 = 0,
@@ -147,9 +136,6 @@ pub fn main(init: std.process.Init) !void {
     }
     if (init.environ_map.get("SUBSTATE_PROVIDER_BIN")) |v| cfg.provider_bin = v;
     if (init.environ_map.get("SUBSTATE_DB")) |v| cfg.db = v;
-    if (init.environ_map.get("SUBSTATE_DB_SHADOW")) |v| {
-        if (v.len > 0) cfg.db_shadow = v;
-    }
     if (init.environ_map.get("SUBSTATE_SQS_QUEUE_URL")) |v| cfg.sqs_queue_url = v;
     if (init.environ_map.get("AWS_PROFILE")) |v| cfg.aws_profile = v;
     if (init.environ_map.get("AWS_REGION")) |v| cfg.region = v;
@@ -161,9 +147,6 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--db") and i + 1 < args.len) {
             i += 1;
             cfg.db = args[i];
-        } else if (std.mem.eql(u8, arg, "--db-shadow") and i + 1 < args.len) {
-            i += 1;
-            cfg.db_shadow = args[i];
         } else if (std.mem.eql(u8, arg, "--from") and i + 1 < args.len) {
             i += 1;
             cfg.from_dsn = args[i];
@@ -234,16 +217,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--canary-count") and i + 1 < args.len) {
             i += 1;
             cfg.canary_count = try std.fmt.parseInt(usize, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--slo-target") and i + 1 < args.len) {
-            i += 1;
-            cfg.slo_target = try std.fmt.parseFloat(f64, args[i]);
-        } else if (std.mem.eql(u8, arg, "--slo-window") and i + 1 < args.len) {
-            i += 1;
-            cfg.slo_window = try std.fmt.parseInt(i64, args[i], 10);
-        } else if (std.mem.eql(u8, arg, "--enforce-error-budget")) {
-            cfg.enforce_error_budget = true;
-        } else if (std.mem.eql(u8, arg, "--reliability-only")) {
-            cfg.reliability_only = true;
         } else if (std.mem.eql(u8, arg, "--chaos-seed") and i + 1 < args.len) {
             i += 1;
             cfg.chaos_seed = try std.fmt.parseInt(u64, args[i], 10);
@@ -357,29 +330,20 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    // Discord-style zero-downtime live migration commands (backfill & SHA-256 parity verify).
+    // One-shot GraphStore migration (e.g. SQLite -> Postgres) with automatic SHA-256 parity check.
     if (std.mem.eql(u8, cmd, "migrate")) {
-        if (cfg.positionals.items.len < 1 or cfg.from_dsn == null or cfg.to_dsn == null) {
-            try out.writeAll("Usage: substate migrate <backfill|verify> --from <src-dsn> --to <dst-dsn>\n");
+        if (cfg.from_dsn == null or cfg.to_dsn == null) {
+            try out.writeAll("Usage: substate migrate [verify] --from <src-dsn> --to <dst-dsn>\n");
             return error.MissingArgument;
         }
-        const subcmd = cfg.positionals.items[0];
         const src_store = try openStore(alloc, io, cfg.from_dsn.?);
         defer src_store.deinit();
         const dst_store = try openStore(alloc, io, cfg.to_dsn.?);
         defer dst_store.deinit();
 
-        if (std.mem.eql(u8, subcmd, "backfill")) {
-            const rep = try substate.dual_write_store.backfillStore(alloc, src_store, dst_store);
-            try out.print("Backfill complete: nodes={d} edges={d} history={d}\n", .{
-                rep.nodes_copied,
-                rep.edges_copied,
-                rep.history_copied,
-            });
-            return;
-        }
-        if (std.mem.eql(u8, subcmd, "verify")) {
-            const par = try substate.dual_write_store.verifyStoreParity(alloc, src_store, dst_store);
+        const is_verify_only = cfg.positionals.items.len >= 1 and std.mem.eql(u8, cfg.positionals.items[0], "verify");
+        if (is_verify_only) {
+            const par = try substate.migrate_store.verifyStoreParity(alloc, src_store, dst_store);
             try out.print(
                 "Parity check ({s}): src_nodes={d} dst_nodes={d} src_edges={d} dst_edges={d} missing={d} extra={d} mismatched={d}\n  src_sha256={s}\n  dst_sha256={s}\n",
                 .{
@@ -398,43 +362,18 @@ pub fn main(init: std.process.Init) !void {
             if (!par.in_sync) return error.StoreParityMismatch;
             return;
         }
-        try out.writeAll("Usage: substate migrate <backfill|verify> --from <src-dsn> --to <dst-dsn>\n");
-        return error.UnknownCommand;
-    }
 
-    // Open GraphStore (supports SQLite, Postgres, comma-separated ShardedGraphStore, and --db-shadow DualWriteGraphStore).
-    const store = try openStoreWithShadow(alloc, io, cfg.db, cfg.db_shadow);
-    defer store.deinit();
-
-    // Google SRE rolling-window SLO & error budget status.
-    if (std.mem.eql(u8, cmd, "slo")) {
-        const now_sec = substate.executor.nowUnixSeconds(io);
-        const hist = try store.listRunHistorySince(alloc, now_sec - cfg.slo_window);
-        defer {
-            for (hist) |*r| r.deinit(alloc);
-            alloc.free(hist);
-        }
-        const rep = substate.resilience.evaluateErrorBudget(hist, .{
-            .target_pct = cfg.slo_target,
-            .window_sec = cfg.slo_window,
-        });
+        const rep = try substate.migrate_store.migrateStore(alloc, src_store, dst_store);
         try out.print(
-            "SLO Error Budget (window={d}s, target={d:.2}%): runs={d} ops={d} failed={d} drifted={d} success={d:.2}% remaining_budget={d:.2}% burn_rate={d:.2}x state={s}\n",
-            .{
-                cfg.slo_window,
-                rep.slo_target_pct,
-                rep.total_runs,
-                rep.total_ops,
-                rep.failed_ops,
-                rep.drifted_ops,
-                rep.observed_success_pct,
-                rep.remaining_budget_pct,
-                rep.burn_rate,
-                if (rep.exhausted) "EXHAUSTED (FREEZE)" else "HEALTHY",
-            },
+            "Migration complete (IN_SYNC): nodes={d} edges={d} sha256={s}\n",
+            .{ rep.nodes_copied, rep.edges_copied, rep.parity.dst_sha256 },
         );
         return;
     }
+
+    // Open GraphStore (PostgreSQL if DSN starts with postgres:// or postgresql://, else SQLite3).
+    const store = try openStore(alloc, io, cfg.db);
+    defer store.deinit();
 
     if (std.mem.eql(u8, cmd, "status")) {
         const nodes = try store.listNodes(alloc);
@@ -621,12 +560,6 @@ pub fn main(init: std.process.Init) !void {
                 .mode = cfg.rollout_mode,
                 .canary_count = cfg.canary_count,
             },
-            .slo = .{
-                .target_pct = cfg.slo_target,
-                .window_sec = cfg.slo_window,
-                .enforce = cfg.enforce_error_budget,
-                .reliability_only = cfg.reliability_only,
-            },
             .chaos = .{
                 .enabled = chaos_enabled,
                 .seed = cfg.chaos_seed,
@@ -680,7 +613,7 @@ pub fn main(init: std.process.Init) !void {
     return error.UnknownCommand;
 }
 
-fn openSingleStore(alloc: Allocator, io: Io, db: []const u8) !substate.graph_store.GraphStore {
+fn openStore(alloc: Allocator, io: Io, db: []const u8) !substate.graph_store.GraphStore {
     const trimmed = std.mem.trim(u8, db, " \t\r\n");
     if (std.mem.startsWith(u8, trimmed, "postgres://") or std.mem.startsWith(u8, trimmed, "postgresql://")) {
         const pg = try substate.postgres_store.PostgresStore.init(alloc, io, trimmed);
@@ -688,43 +621,6 @@ fn openSingleStore(alloc: Allocator, io: Io, db: []const u8) !substate.graph_sto
     }
     const sqlite = try substate.sqlite_store.SqliteStore.open(alloc, io, trimmed);
     return sqlite.graphStore();
-}
-
-fn openStore(alloc: Allocator, io: Io, db: []const u8) !substate.graph_store.GraphStore {
-    if (std.mem.indexOfScalar(u8, db, ',') != null) {
-        var shards: std.ArrayList(substate.graph_store.GraphStore) = .empty;
-        errdefer {
-            for (shards.items) |s| s.deinit();
-            shards.deinit(alloc);
-        }
-        var it = std.mem.splitScalar(u8, db, ',');
-        while (it.next()) |part| {
-            const trimmed = std.mem.trim(u8, part, " \t\r\n");
-            if (trimmed.len == 0) continue;
-            try shards.append(alloc, try openSingleStore(alloc, io, trimmed));
-        }
-        const sh = try substate.sharded_store.ShardedGraphStore.init(alloc, io, shards.items);
-        shards.deinit(alloc);
-        return sh.graphStore();
-    }
-    return try openSingleStore(alloc, io, db);
-}
-
-fn openStoreWithShadow(
-    alloc: Allocator,
-    io: Io,
-    primary_dsn: []const u8,
-    shadow_dsn: ?[]const u8,
-) !substate.graph_store.GraphStore {
-    const primary = try openStore(alloc, io, primary_dsn);
-    errdefer primary.deinit();
-    if (shadow_dsn) |s_dsn| {
-        const shadow = try openStore(alloc, io, s_dsn);
-        errdefer shadow.deinit();
-        const dw = try substate.dual_write_store.DualWriteGraphStore.init(alloc, primary, shadow, true, true);
-        return dw.graphStore();
-    }
-    return primary;
 }
 
 fn printPlan(out: anytype, plan: *const substate.planner.GraphPlan, shadow_mode: bool) !void {

@@ -61,19 +61,6 @@ const schema_sql =
     \\    expires_at BIGINT NOT NULL
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_idem_expires ON idempotency_keys(expires_at);
-    \\CREATE TABLE IF NOT EXISTS run_history (
-    \\    run_id TEXT PRIMARY KEY,
-    \\    idempotency_key TEXT,
-    \\    command TEXT NOT NULL,
-    \\    started_at BIGINT NOT NULL,
-    \\    finished_at BIGINT NOT NULL,
-    \\    total_ops BIGINT NOT NULL,
-    \\    failed_ops BIGINT NOT NULL,
-    \\    drifted_ops BIGINT NOT NULL DEFAULT 0,
-    \\    status TEXT NOT NULL,
-    \\    summary_json TEXT
-    \\);
-    \\CREATE INDEX IF NOT EXISTS idx_run_history_finished ON run_history(finished_at);
 ;
 
 const ConnParams = struct {
@@ -636,8 +623,6 @@ pub const PostgresStore = struct {
         .updateObservedState = updateObservedStateImpl,
         .beginIdempotencyKey = beginIdempotencyKeyImpl,
         .completeIdempotencyKey = completeIdempotencyKeyImpl,
-        .recordRunHistory = recordRunHistoryImpl,
-        .listRunHistorySince = listRunHistorySinceImpl,
     };
 
     fn deinitImpl(ptr: *anyopaque) void {
@@ -1615,88 +1600,6 @@ pub const PostgresStore = struct {
         ) catch return error.DatabaseError;
         defer res.deinit();
         if (res.sqlstate != null) return error.DatabaseError;
-    }
-
-    fn recordRunHistoryImpl(ptr: *anyopaque, rec: gs.RunHistoryRecord) gs.StoreError!void {
-        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-
-        var b1: [32]u8 = undefined;
-        var b2: [32]u8 = undefined;
-        var b3: [32]u8 = undefined;
-        var b4: [32]u8 = undefined;
-        var b5: [32]u8 = undefined;
-        const p = [_]?[]const u8{
-            rec.run_id,
-            rec.idempotency_key,
-            rec.command,
-            fmtInt(&b1, rec.started_at),
-            fmtInt(&b2, rec.finished_at),
-            fmtInt(&b3, rec.total_ops),
-            fmtInt(&b4, rec.failed_ops),
-            fmtInt(&b5, rec.drifted_ops),
-            rec.status,
-            rec.summary_json,
-        };
-        var res = self.conn.queryParams(
-            "INSERT INTO run_history (run_id, idempotency_key, command, started_at, finished_at, total_ops, failed_ops, drifted_ops, status, summary_json) " ++
-                "VALUES ($1, $2, $3, $4::bigint, $5::bigint, $6::bigint, $7::bigint, $8::bigint, $9, $10) " ++
-                "ON CONFLICT(run_id) DO UPDATE SET finished_at = EXCLUDED.finished_at, total_ops = EXCLUDED.total_ops, " ++
-                "failed_ops = EXCLUDED.failed_ops, drifted_ops = EXCLUDED.drifted_ops, status = EXCLUDED.status, summary_json = EXCLUDED.summary_json",
-            &p,
-        ) catch return error.DatabaseError;
-        defer res.deinit();
-        if (res.sqlstate != null) return error.DatabaseError;
-    }
-
-    fn listRunHistorySinceImpl(ptr: *anyopaque, alloc: Allocator, since_sec: i64) gs.StoreError![]gs.RunHistoryRecord {
-        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
-        self.mu.lockUncancelable(self.io);
-        defer self.mu.unlock(self.io);
-
-        var sb: [32]u8 = undefined;
-        const p = [_]?[]const u8{fmtInt(&sb, since_sec)};
-        var res = self.conn.queryParams(
-            "SELECT run_id, idempotency_key, command, started_at, finished_at, total_ops, failed_ops, drifted_ops, status, summary_json " ++
-                "FROM run_history WHERE finished_at >= $1::bigint ORDER BY finished_at ASC",
-            &p,
-        ) catch return error.DatabaseError;
-        defer res.deinit();
-        if (res.sqlstate != null) return error.DatabaseError;
-
-        var out: std.ArrayList(gs.RunHistoryRecord) = .empty;
-        errdefer {
-            for (out.items) |*r| r.deinit(alloc);
-            out.deinit(alloc);
-        }
-        for (res.rows) |row| {
-            if (row.len < 10) return error.DatabaseError;
-            const rid = try alloc.dupe(u8, row[0] orelse "");
-            errdefer alloc.free(rid);
-            const ikey = if (row[1]) |s| try alloc.dupe(u8, s) else null;
-            errdefer if (ikey) |s| alloc.free(s);
-            const cmd = try alloc.dupe(u8, row[2] orelse "");
-            errdefer alloc.free(cmd);
-            const st = try alloc.dupe(u8, row[8] orelse "");
-            errdefer alloc.free(st);
-            const sjson = if (row[9]) |s| try alloc.dupe(u8, s) else null;
-            errdefer if (sjson) |s| alloc.free(s);
-
-            try out.append(alloc, .{
-                .run_id = rid,
-                .idempotency_key = ikey,
-                .command = cmd,
-                .started_at = std.fmt.parseInt(i64, row[3] orelse "0", 10) catch 0,
-                .finished_at = std.fmt.parseInt(i64, row[4] orelse "0", 10) catch 0,
-                .total_ops = std.fmt.parseInt(i64, row[5] orelse "0", 10) catch 0,
-                .failed_ops = std.fmt.parseInt(i64, row[6] orelse "0", 10) catch 0,
-                .drifted_ops = std.fmt.parseInt(i64, row[7] orelse "0", 10) catch 0,
-                .status = st,
-                .summary_json = sjson,
-            });
-        }
-        return try out.toOwnedSlice(alloc);
     }
 };
 

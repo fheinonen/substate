@@ -21,10 +21,6 @@ pub const ApplyOptions = struct {
     idempotency_ttl_sec: i64 = 86400,
     /// Cloudflare-style staged rollout waves & canary circuit breaker.
     rollout: resilience.RolloutConfig = .{},
-    /// Google SRE rolling-window SLO / error-budget enforcement.
-    slo: resilience.SloConfig = .{},
-    /// Record an immutable row into `run_history` for SLO/error-budget tracking.
-    record_history: bool = true,
     /// Netflix Chaos Monkey fault injection & exponential-backoff retry engine.
     chaos: resilience.ChaosConfig = .{},
     /// Optional test/chaos hook invoked right after `beginApplyIntent` (IN_FLIGHT) and BEFORE `resource.apply`.
@@ -311,30 +307,6 @@ pub fn applyPlan(
     };
 
     try plan.enforcePolicy(opts.policy);
-
-    // 2. Google SRE Error Budget Gate:
-    //    If `--enforce-error-budget` is active and rolling-window budget is exhausted (<= 0%),
-    //    block non-reliability feature changes while permitting `--reliability-only` drift remediation!
-    if (opts.slo.enforce) {
-        const since = run_started_at - opts.slo.window_sec;
-        const hist = try store.listRunHistorySince(alloc, since);
-        defer {
-            for (hist) |*r| r.deinit(alloc);
-            alloc.free(hist);
-        }
-        const rep = resilience.evaluateErrorBudget(hist, opts.slo);
-        if (rep.exhausted) {
-            if (!opts.slo.reliability_only) {
-                return error.ErrorBudgetExhausted;
-            }
-            // In reliability-only mode during budget freeze, only drifted nodes may mutate.
-            for (plan.items) |item| {
-                if (item.action.isMutation() and !item.drifted) {
-                    return error.ErrorBudgetExhausted;
-                }
-            }
-        }
-    }
 
     var summary = ApplySummary{};
     summary.reconciled = try reconcileInFlight(alloc, io, store, providers);
@@ -869,35 +841,6 @@ pub fn applyPlan(
     summary.deleted = exec_ctx.deleted.load(.acquire);
     summary.chaos = chaos_monkey.stats();
 
-    const failed_total = exec_ctx.failed_ops.load(.acquire);
-    const finished_at = nowUnixSeconds(io);
-
-    // Record immutable Google SRE run_history row (even on failure/circuit-breaker trip).
-    if (opts.record_history) {
-        const sjson = summary.toJson(alloc) catch null;
-        defer if (sjson) |s| alloc.free(s);
-        const status_str: []const u8 = if (halted_by_breaker)
-            "HALTED_CANARY"
-        else if (first_err != null)
-            "FAILED"
-        else if (opts.slo.reliability_only)
-            "RELIABILITY_ONLY"
-        else
-            "SUCCESS";
-        store.recordRunHistory(.{
-            .run_id = opts.run_id,
-            .idempotency_key = opts.idempotency_key,
-            .command = "apply",
-            .started_at = run_started_at,
-            .finished_at = finished_at,
-            .total_ops = @intCast(mutating_ids.items.len),
-            .failed_ops = @intCast(if (first_err != null and failed_total == 0) 1 else failed_total),
-            .drifted_ops = @intCast(plan.driftCount()),
-            .status = status_str,
-            .summary_json = sjson,
-        }) catch {};
-    }
-
     if (halted_by_breaker) return error.CircuitBreakerTripped;
     if (first_err) |err| return err;
 
@@ -906,7 +849,7 @@ pub fn applyPlan(
         if (opts.idempotency_key) |ikey| {
             const sjson = try summary.toJson(alloc);
             defer alloc.free(sjson);
-            try store.completeIdempotencyKey(ikey, opts.run_id, "COMPLETED", "COMPLETED", sjson, finished_at);
+            try store.completeIdempotencyKey(ikey, opts.run_id, "COMPLETED", "COMPLETED", sjson, nowUnixSeconds(io));
         }
     }
 

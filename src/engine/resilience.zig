@@ -1,7 +1,6 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const gs = @import("../store/graph_store.zig");
 const planner = @import("planner.zig");
 
 /// ============================================================================
@@ -238,62 +237,7 @@ pub fn buildRolloutWaves(
 }
 
 /// ============================================================================
-/// 3. Google SRE Book Error Budgets & Rolling-Window SLO Tracker
-/// ============================================================================
-pub const SloConfig = struct {
-    /// Target operation success percentage (e.g., 99.0 = 1% error budget, 99.9 = 0.1%).
-    target_pct: f64 = 99.0,
-    /// Rolling observation window in seconds (default 7 days = 604800s).
-    window_sec: i64 = 7 * 24 * 3600,
-    /// Minimum operations before enforcing budget exhaustion (prevents cold-start false trips).
-    min_ops: i64 = 5,
-    /// If true, blocks non-reliability mutations when error budget is exhausted.
-    enforce: bool = false,
-    /// If true, marks this run as reliability/remediation work (always allowed even when budget is 0%).
-    reliability_only: bool = false,
-};
-
-pub const ErrorBudgetReport = struct {
-    total_runs: usize = 0,
-    total_ops: i64 = 0,
-    failed_ops: i64 = 0,
-    drifted_ops: i64 = 0,
-    slo_target_pct: f64 = 99.0,
-    observed_success_pct: f64 = 100.0,
-    allowed_failed_ops: f64 = 0.0,
-    remaining_budget_pct: f64 = 100.0,
-    burn_rate: f64 = 0.0,
-    exhausted: bool = false,
-};
-
-pub fn evaluateErrorBudget(records: []const gs.RunHistoryRecord, cfg: SloConfig) ErrorBudgetReport {
-    var rep = ErrorBudgetReport{
-        .total_runs = records.len,
-        .slo_target_pct = cfg.target_pct,
-    };
-    for (records) |r| {
-        rep.total_ops += r.total_ops;
-        rep.failed_ops += r.failed_ops;
-        rep.drifted_ops += r.drifted_ops;
-    }
-
-    if (rep.total_ops <= 0) return rep;
-
-    const total_f: f64 = @floatFromInt(rep.total_ops);
-    const failed_f: f64 = @floatFromInt(rep.failed_ops);
-    const error_ratio = failed_f / total_f;
-    const allowed_error_ratio = @max((100.0 - cfg.target_pct) / 100.0, 1e-9);
-
-    rep.observed_success_pct = (1.0 - error_ratio) * 100.0;
-    rep.allowed_failed_ops = total_f * allowed_error_ratio;
-    rep.burn_rate = error_ratio / allowed_error_ratio;
-    rep.remaining_budget_pct = (1.0 - rep.burn_rate) * 100.0;
-    rep.exhausted = (rep.total_ops >= cfg.min_ops) and (rep.remaining_budget_pct <= 0.0);
-    return rep;
-}
-
-/// ============================================================================
-/// 4. Netflix Chaos Monkey & Exponential-Backoff Retry Engine
+/// 3. Netflix Chaos Monkey & Exponential-Backoff Retry Engine
 /// ============================================================================
 pub const ChaosConfig = struct {
     enabled: bool = false,
@@ -396,29 +340,10 @@ pub const ChaosMonkey = struct {
     }
 };
 
-test "resilience: error budget calculation & rollout wave partitioning" {
-    const alloc = std.testing.allocator;
-
-    // Google SRE Error Budget: 100 ops with 2 failures against 99.0% SLO -> 2x burn rate -> exhausted!
-    const recs = [_]gs.RunHistoryRecord{
-        .{ .run_id = "r1", .command = "apply", .started_at = 100, .finished_at = 110, .total_ops = 50, .failed_ops = 0, .status = "SUCCESS" },
-        .{ .run_id = "r2", .command = "apply", .started_at = 200, .finished_at = 210, .total_ops = 50, .failed_ops = 2, .status = "FAILED" },
-    };
-    const rep = evaluateErrorBudget(&recs, .{ .target_pct = 99.0, .min_ops = 5 });
-    try std.testing.expect(rep.exhausted);
-    try std.testing.expect(rep.burn_rate > 1.9);
-    try std.testing.expect(rep.remaining_budget_pct < 0.0);
-
-    // Against 95.0% SLO (5 allowed failures), 2 failures -> 60% budget remaining -> NOT exhausted!
-    const rep_ok = evaluateErrorBudget(&recs, .{ .target_pct = 95.0, .min_ops = 5 });
-    try std.testing.expect(!rep_ok.exhausted);
-    try std.testing.expect(rep_ok.remaining_budget_pct > 55.0);
-
-    // Stripe fingerprint determinism
+test "resilience: Stripe request fingerprint determinism" {
     const fp1 = computeRequestFingerprint("apply", "{\"nodes\":[]}", "policy");
     const fp2 = computeRequestFingerprint("apply", "{\"nodes\":[]}", "policy");
     const fp3 = computeRequestFingerprint("apply", "{\"nodes\":[1]}", "policy");
     try std.testing.expectEqualStrings(&fp1, &fp2);
     try std.testing.expect(!std.mem.eql(u8, &fp1, &fp3));
-    _ = alloc;
 }
