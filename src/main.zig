@@ -36,7 +36,7 @@ const usage_text =
     \\  --no-refresh                   Trust cached state without requiring an active `substate observe` heartbeat
     \\  --refresh-mode <mode>          Plan refresh policy: auto (default: full refresh unless observer active), always, cached
     \\  --data-refresh <mode>          Data source policy: impure (default: re-read external/http/local), all, cached
-    \\  --max-age <sec>                Per-node staleness ceiling in seconds (default: 86400 = 24h; 0 = disable)
+    \\  --max-age <sec>                Per-node staleness ceiling in seconds (default: 3600 = 1h; 0 = disable)
     \\  --account <id>                 AWS account ID for import-tfstate / export-tfstate filter
     \\  --region <region>              Default AWS region (default: eu-north-1)
     \\  --prefix <str>                 Node ID prefix for import-tfstate / export-tfstate

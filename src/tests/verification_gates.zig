@@ -1017,7 +1017,7 @@ test "Verification Gate 6: Production Hardening (--max-age, RBAC, receipts) + Wa
         try std.testing.expectEqual(@as(usize, 0), p_fresh.refreshed_count);
         try std.testing.expectEqual(@as(usize, 0), p_fresh.mutationCount());
 
-        // Backdate team-b/bucket/two (undrifted) to >24h ago -> default PlanOptions{} (24h max-age)
+        // Backdate team-b/bucket/two (undrifted) to >1h ago -> default PlanOptions{} (1h max-age)
         // MUST auto-refresh it even with active observer, confirm zero drift, and bump last_observed_at!
         var node_b = (try store.getNode(alloc, "team-b/bucket/two")).?;
         defer node_b.deinit(alloc);

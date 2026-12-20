@@ -156,7 +156,7 @@ When a runner applies a plan with dirty nodes $D$:
 
 1. Checks `store.hasActiveObserver(now)` against `observer_heartbeats`:
    - **Safe default (`--refresh-mode auto`)**: If **no** active `substate observe` heartbeat is present (or the observer died past its TTL), `plan` fails safe and refreshes tracked resources live via `resource.read` (matching Terraform/OpenTofu safety). Pass `--no-refresh` to explicitly opt into cached fast-path without an observer.
-   - **Observer-backed fast path**: When an active `substate observe` heartbeat is present, clean unchanged nodes skip provider RPCs as long as `(now - last_observed_at) <= --max-age` (default 24h fail-safe). Impure `data` sources (`external`, `http`, `local_*`, `dns_*`, `shell_*`) still re-evaluate on every `plan` by default (`--data-refresh impure`) so external script changes are never hidden.
+   - **Observer-backed fast path**: When an active `substate observe` heartbeat is present, clean unchanged nodes skip provider RPCs as long as `(now - last_observed_at) <= --max-age` (default 1h fail-safe). Impure `data` sources (`external`, `http`, `local_*`, `dns_*`, `shell_*`) still re-evaluate on every `plan` by default (`--data-refresh impure`) so external script changes are never hidden.
 2. Loads tracked node records and syncs new/metadata-changed IR nodes and edges in one batched transaction (skipped in `--shadow` read-only mode).
 3. Topologically sorts the IR graph (`src/engine/dag.zig`).
 4. For each node in topological order:

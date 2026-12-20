@@ -431,7 +431,7 @@ pub const ProviderManager = struct {
     }
 };
 
-pub const DEFAULT_MAX_AGE_SEC: i64 = 86400; // 24 hours
+pub const DEFAULT_MAX_AGE_SEC: i64 = 3600; // 1 hour
 
 pub const PlanOptions = struct {
     shadow_mode: bool = false,
@@ -442,7 +442,7 @@ pub const PlanOptions = struct {
     refresh_mode: RefreshMode = .auto,
     refresh_dirty: bool = true,
     destroy_all: bool = false,
-    /// Staleness fail-safe in seconds (default: 86400 = 24h; 0 = disabled). Clean nodes whose
+    /// Staleness fail-safe in seconds (default: 3600 = 1h; 0 = disabled). Clean nodes whose
     /// `last_observed_at` is older than `max_age_sec` are refreshed automatically via `resource.read`
     /// even when an observer heartbeat is active.
     max_age_sec: i64 = DEFAULT_MAX_AGE_SEC,
