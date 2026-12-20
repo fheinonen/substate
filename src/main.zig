@@ -99,6 +99,7 @@ const CliConfig = struct {
     shadow_mode: bool = false,
     force_refresh: bool = false,
     max_age_sec: i64 = 0,
+    data_refresh: substate.planner.DataRefreshMode = .impure,
     account_id: []const u8 = "111122223333",
     account_filter: ?[]const u8 = null,
     region: []const u8 = "eu-north-1",
@@ -317,6 +318,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--provider-map") and i + 1 < args.len) {
             i += 1;
             try cfg.provider_maps.append(alloc, args[i]);
+        } else if (std.mem.eql(u8, arg, "--data-refresh") and i + 1 < args.len) {
+            i += 1;
+            cfg.data_refresh = try substate.planner.DataRefreshMode.parse(args[i]);
         } else {
             try cfg.positionals.append(alloc, arg);
         }
@@ -617,6 +621,7 @@ pub fn main(init: std.process.Init) !void {
             .shadow_mode = cfg.shadow_mode,
             .force_refresh = cfg.force_refresh or std.mem.eql(u8, cmd, "refresh"),
             .max_age_sec = cfg.max_age_sec,
+            .data_refresh = cfg.data_refresh,
             .policy = policy,
         }) catch |err| {
             if (cfg.metrics_out) |mpath| {
@@ -633,7 +638,7 @@ pub fn main(init: std.process.Init) !void {
             return err;
         };
         defer plan.deinit();
-        try printPlan(out, &plan, cfg.shadow_mode);
+        try printPlan(alloc, out, &plan, cfg.shadow_mode);
         plan.enforcePolicy(policy) catch |err| {
             if (cfg.metrics_out) |mpath| {
                 const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - start_ns, 1_000_000));
@@ -697,6 +702,7 @@ pub fn main(init: std.process.Init) !void {
             .shadow_mode = cfg.shadow_mode,
             .force_refresh = cfg.force_refresh,
             .max_age_sec = cfg.max_age_sec,
+            .data_refresh = cfg.data_refresh,
             .destroy_all = is_destroy,
             .policy = policy,
         }) catch |err| {
@@ -860,7 +866,7 @@ fn openStore(alloc: Allocator, io: Io, db: []const u8) !substate.graph_store.Gra
     return sqlite.graphStore();
 }
 
-fn printPlan(out: anytype, plan: *const substate.planner.GraphPlan, shadow_mode: bool) !void {
+fn printPlan(alloc: Allocator, out: anytype, plan: *const substate.planner.GraphPlan, shadow_mode: bool) !void {
     const eval_ms = @divTrunc(plan.local_eval_ns, 1_000_000);
     try out.print("Plan ({s}): {d} nodes, {d} mutations, {d} drifted, {d} refreshed ({d}ms)\n", .{
         if (shadow_mode) "shadow-readonly" else "standard",
@@ -872,13 +878,27 @@ fn printPlan(out: anytype, plan: *const substate.planner.GraphPlan, shadow_mode:
     });
     for (plan.items) |item| {
         if (item.action == .NOOP and !item.drifted) continue;
-        try out.print("  {s: <9} {s} ({s}, acct={s}, region={s}){s}\n", .{
+        const data_tag: []const u8 = if (item.kind == .data) switch (item.data_status) {
+            .changed => " [re-read: CHANGED]",
+            .unchanged => " [re-read: unchanged]",
+            .deferred => " [DEFERRED until apply]",
+            .cached => " [cached]",
+            .none => "",
+        } else "";
+        const unknown_tag: []const u8 = if (item.kind == .resource and item.action.isMutation() and
+            item.resolved_config_json != null and substate.graph_ir.containsUnknown(alloc, item.resolved_config_json.?))
+            " (known after apply)"
+        else
+            "";
+        try out.print("  {s: <9} {s} ({s}, acct={s}, region={s}){s}{s}{s}\n", .{
             item.action.toString(),
             item.node_id,
             item.type_name,
             item.account_id,
             item.region,
             if (item.drifted) " [DRIFTED]" else "",
+            data_tag,
+            unknown_tag,
         });
     }
 }

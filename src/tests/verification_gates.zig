@@ -2437,14 +2437,37 @@ test "Data source deferred read on $unknown, cached fast-path, config invalidati
     defer bucket1.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, bucket1.live_state_json.?, "echo:vpc-") != null);
 
-    // 3. Second plan on identical v1 hits 0-refresh local fast-path cache!
-    var plan1_cached = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{});
+    // 3a. Second plan under default `.impure` policy re-evaluates impure `external_echo` (so script
+    //     changes are never hidden), confirms output unchanged, and performs 0 managed resource mutations.
+    var plan1_impure = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{});
+    defer plan1_impure.deinit();
+    try std.testing.expectEqual(@as(usize, 0), plan1_impure.mutationCount());
+    try std.testing.expectEqual(@as(usize, 1), plan1_impure.refreshed_count);
+    for (plan1_impure.items) |item| {
+        if (std.mem.eql(u8, item.node_id, "data.external_echo.lookup")) {
+            try std.testing.expectEqual(planner.DataReadStatus.unchanged, item.data_status);
+        }
+    }
+
+    // 3b. Opt-in `--data-refresh=cached` skips re-reading the impure data source (0 refreshed).
+    var plan1_cached = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{ .data_refresh = .cached });
     defer plan1_cached.deinit();
     try std.testing.expectEqual(@as(usize, 0), plan1_cached.mutationCount());
     try std.testing.expectEqual(@as(usize, 0), plan1_cached.refreshed_count);
+    for (plan1_cached.items) |item| {
+        if (std.mem.eql(u8, item.node_id, "data.external_echo.lookup")) {
+            try std.testing.expectEqual(planner.DataReadStatus.cached, item.data_status);
+        }
+    }
 
-    // 4. v2: Change data.external_echo.lookup config input -> triggers re-read, output change marks
-    //    dirty_upstream, and downstream CLEAN aws_s3_bucket.out automatically plans UPDATE!
+    const receipt_path = try std.fmt.allocPrint(alloc, "/tmp/substate-data-receipt-{d}.json", .{Io.Clock.awake.now(io).nanoseconds});
+    defer alloc.free(receipt_path);
+    defer Io.Dir.cwd().deleteFile(io, receipt_path) catch {};
+    _ = try plan1_impure.writePlanReceipt(alloc, io, receipt_path);
+
+    // 4. v2: Change data.external_echo.lookup config input -> triggers re-read (.changed),
+    //    rejects stale plan receipt (PlanDigestMismatch), marks dirty_upstream, and downstream
+    //    CLEAN aws_s3_bucket.out automatically plans UPDATE!
     const ir_v2_json = try std.fmt.allocPrint(alloc,
         \\{{
         \\  "ir_version": 1,
@@ -2500,6 +2523,12 @@ test "Data source deferred read on $unknown, cached fast-path, config invalidati
     defer plan2.deinit();
     try std.testing.expectEqual(@as(usize, 1), plan2.refreshed_count);
     try std.testing.expectEqual(@as(usize, 1), plan2.mutationCount());
+    for (plan2.items) |item| {
+        if (std.mem.eql(u8, item.node_id, "data.external_echo.lookup")) {
+            try std.testing.expectEqual(planner.DataReadStatus.changed, item.data_status);
+        }
+    }
+    try std.testing.expectError(error.PlanDigestMismatch, plan2.verifyPlanReceipt(alloc, io, receipt_path));
 
     const sum2 = try executor.applyPlan(alloc, io, store, &pm2, &ir2, &plan2, .{ .run_id = "data-v2" });
     try std.testing.expectEqual(@as(usize, 1), sum2.updated);

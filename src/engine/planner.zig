@@ -59,6 +59,31 @@ pub const PlanAction = enum {
     }
 };
 
+pub const DataRefreshMode = enum {
+    /// Re-evaluate impure/unobservable data sources (`external`, `http`, `local_*`, `dns_*`, `shell_*`, etc.)
+    /// on every plan so script/API changes are never silently hidden, while caching observable cloud data sources.
+    impure,
+    /// Re-evaluate all `data` sources on every plan.
+    all,
+    /// Only re-evaluate `data` sources on config change, upstream dirtiness, `--max-age`, or `--refresh`.
+    cached,
+
+    pub fn parse(raw: []const u8) !DataRefreshMode {
+        if (std.mem.eql(u8, raw, "impure")) return .impure;
+        if (std.mem.eql(u8, raw, "all")) return .all;
+        if (std.mem.eql(u8, raw, "cached")) return .cached;
+        return error.InvalidDataRefreshMode;
+    }
+};
+
+pub const DataReadStatus = enum {
+    none,
+    cached,
+    unchanged,
+    changed,
+    deferred,
+};
+
 pub const PlannedNode = struct {
     node_id: []const u8,
     account_id: []const u8,
@@ -69,6 +94,7 @@ pub const PlannedNode = struct {
     action: PlanAction,
     drifted: bool = false,
     deferred_data: bool = false,
+    data_status: DataReadStatus = .none,
     schema_version: i64 = 0,
     prior_state_json: ?[]const u8 = null,
     raw_config_json: ?[]const u8 = null,
@@ -145,15 +171,15 @@ pub const GraphPlan = struct {
         return c;
     }
 
-    /// Computes a deterministic SHA-256 hex digest over all mutating actions and their
-    /// planned states, suitable for TOCTOU-safe `plan --plan-out` -> `apply --plan-in` verification.
+    /// Computes a deterministic SHA-256 hex digest over all mutating actions, data source outputs,
+    /// and their planned states, suitable for TOCTOU-safe `plan --plan-out` -> `apply --plan-in` verification.
     pub fn computeDigestHex(self: *const GraphPlan, alloc: Allocator) ![64]u8 {
-        var muts: std.ArrayList(*const PlannedNode) = .empty;
-        defer muts.deinit(alloc);
+        var included: std.ArrayList(*const PlannedNode) = .empty;
+        defer included.deinit(alloc);
         for (self.items) |*item| {
-            if (item.action.isMutation()) try muts.append(alloc, item);
+            if (item.action.isMutation() or item.kind == .data) try included.append(alloc, item);
         }
-        std.mem.sort(*const PlannedNode, muts.items, {}, struct {
+        std.mem.sort(*const PlannedNode, included.items, {}, struct {
             fn lessThan(_: void, a: *const PlannedNode, b: *const PlannedNode) bool {
                 return std.mem.order(u8, a.node_id, b.node_id) == .lt;
             }
@@ -161,7 +187,7 @@ pub const GraphPlan = struct {
 
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update("substate-plan-v1\n");
-        for (muts.items) |item| {
+        for (included.items) |item| {
             hasher.update(item.node_id);
             hasher.update("|");
             hasher.update(item.action.toString());
@@ -178,6 +204,11 @@ pub const GraphPlan = struct {
             hasher.update("|");
             if (item.prior_state_json) |ps| hasher.update(ps);
             hasher.update("|");
+            if (item.kind == .data) {
+                hasher.update(if (item.deferred_data) "deferred|" else "evaluated|");
+                if (item.planned_state_json) |ds| hasher.update(ds);
+                hasher.update("|");
+            }
             if (item.requires_replace.len > 0) {
                 const rr_sorted = try alloc.dupe([]const u8, item.requires_replace);
                 defer alloc.free(rr_sorted);
@@ -389,8 +420,26 @@ pub const PlanOptions = struct {
     /// Staleness fail-safe in seconds (0 = disabled). Clean nodes whose `last_observed_at`
     /// is older than `max_age_sec` are refreshed automatically (fail-safe if observe daemon stops).
     max_age_sec: i64 = 0,
+    /// Controls when read-only `data` sources are re-evaluated during `plan`:
+    /// `.impure` (default) always re-runs unobservable external/script/HTTP/local data sources
+    /// while fast-path caching observable cloud data sources.
+    data_refresh: DataRefreshMode = .impure,
     policy: BlastRadiusPolicy = .{},
 };
+
+/// Returns true for impure / unobservable data sources (arbitrary scripts, HTTP calls, local files,
+/// DNS lookups, etc.) that cannot be observed via CloudTrail/EventBridge and therefore must be
+/// re-evaluated during `plan` so downstream plan impact is never hidden behind a stale cache.
+pub fn isImpureDataSource(type_name: []const u8) bool {
+    if (std.mem.eql(u8, type_name, "external") or std.mem.startsWith(u8, type_name, "external_")) return true;
+    if (std.mem.eql(u8, type_name, "http") or std.mem.startsWith(u8, type_name, "http_")) return true;
+    if (std.mem.startsWith(u8, type_name, "local_")) return true;
+    if (std.mem.startsWith(u8, type_name, "dns_")) return true;
+    if (std.mem.startsWith(u8, type_name, "shell_")) return true;
+    if (std.mem.eql(u8, type_name, "null_data_source")) return true;
+    if (std.mem.eql(u8, type_name, "archive_file")) return true;
+    return false;
+}
 
 /// Computes a topological DAG plan comparing the desired Graph IR against live state in `store`.
 /// Clean, unchanged nodes with no dirty upstream dependencies are evaluated locally without
@@ -576,19 +625,28 @@ pub fn planGraph(
                 (stored.?.last_observed_at <= 0 or (plan_now_sec - stored.?.last_observed_at) > opts.max_age_sec);
 
             // Data source evaluation:
-            // - Uses cached live_state_json on clean fast-path (0 ms, 0 provider/script invocations).
-            // - Re-reads on config change, staleness (--max-age), DRIFTED status, upstream dirtiness,
-            //   --refresh, --shadow, or missing prior state.
-            // - Defers data.read until apply when resolved config contains $unknown (upstream uncreated).
-            // - Marks dirty_upstream whenever output changes (or is deferred) so downstream resources re-plan.
+            // - Impure/unobservable data sources (`external`, `http`, `local_*`, `dns_*`, `shell_*`)
+            //   always re-evaluate on `plan` under `.impure` (default) so external script changes
+            //   always surface their exact downstream plan impact.
+            // - Observable cloud data sources (`aws_*`, `google_*`, `azurerm_*`) use the 0 ms cache
+            //   unless config changed, `--max-age` expired, `DRIFTED`, upstream dirty, `--refresh`,
+            //   `--shadow`, or `--data-refresh=all`.
+            // - Defers `data.read` until `apply` when resolved config contains `$unknown`.
+            // - Marks `dirty_upstream` whenever output changes (or is deferred) so downstream resources re-plan.
             if (spec.kind == .data) {
-                const needs_read = opts.force_refresh or opts.shadow_mode or stored == null or
-                    stored.?.live_state_json == null or stored.?.status != .CLEAN or
+                const policy_refresh = switch (opts.data_refresh) {
+                    .all => true,
+                    .cached => false,
+                    .impure => isImpureDataSource(spec.type_name),
+                };
+                const needs_read = opts.force_refresh or opts.shadow_mode or policy_refresh or
+                    stored == null or stored.?.live_state_json == null or stored.?.status != .CLEAN or
                     !config_unchanged or is_stale or has_dirty_dep;
 
                 var data_state: ?[]const u8 = null;
                 var resolved_data_cfg: ?[]const u8 = null;
                 var deferred_data = false;
+                var data_status: DataReadStatus = .cached;
 
                 if (providers) |pm| {
                     if (needs_read) {
@@ -596,6 +654,7 @@ pub fn planGraph(
                         if (ir_mod.containsUnknown(alloc, rcfg)) {
                             // Upstream attribute is unknown during plan -> defer data.read until apply!
                             deferred_data = true;
+                            data_status = .deferred;
                             resolved_data_cfg = rcfg;
                             try eval_states.put(alloc, nid, try alloc.dupe(u8, "{\"$unknown\":true}"));
                             try dirty_upstream.put(alloc, nid, {});
@@ -615,18 +674,24 @@ pub fn planGraph(
                             const output_changed = stored == null or stored.?.live_state_json == null or
                                 !ir_mod.jsonEqual(alloc, stored.?.live_state_json.?, data_state.?);
                             if (output_changed) {
+                                data_status = .changed;
                                 try dirty_upstream.put(alloc, nid, {});
+                            } else {
+                                data_status = .unchanged;
                             }
                             try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state.?));
                         }
                     } else {
+                        data_status = .cached;
                         data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
                         try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state.?));
                     }
                 } else if (stored != null and stored.?.live_state_json != null) {
+                    data_status = .cached;
                     data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
                     try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state.?));
                 } else {
+                    data_status = .cached;
                     data_state = try alloc.dupe(u8, "{}");
                     try eval_states.put(alloc, nid, try alloc.dupe(u8, "{}"));
                 }
@@ -640,6 +705,7 @@ pub fn planGraph(
                     .kind = .data,
                     .action = .DATA_READ,
                     .deferred_data = deferred_data,
+                    .data_status = data_status,
                     .raw_config_json = try alloc.dupe(u8, spec.config_json),
                     .resolved_config_json = resolved_data_cfg,
                     .planned_state_json = data_state,
