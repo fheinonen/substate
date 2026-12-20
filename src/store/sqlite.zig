@@ -1,0 +1,893 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const c = @import("sqlite3");
+const gs = @import("graph_store.zig");
+
+const GraphStore = gs.GraphStore;
+const NodeRecord = gs.NodeRecord;
+const EdgeRecord = gs.EdgeRecord;
+const InFlightRecord = gs.InFlightRecord;
+const LeaseResult = gs.LeaseResult;
+const NodeStatus = gs.NodeStatus;
+const WalOperation = gs.WalOperation;
+const StoreError = gs.StoreError;
+
+/// Exact 4-table DDL shared identically across SQLite (Phases 1-3) and Postgres (Phase 4).
+pub const SCHEMA_SQL: [:0]const u8 =
+    \\PRAGMA journal_mode = WAL;
+    \\PRAGMA synchronous = FULL;
+    \\PRAGMA foreign_keys = OFF;
+    \\PRAGMA busy_timeout = 5000;
+    \\
+    \\CREATE TABLE IF NOT EXISTS nodes (
+    \\    node_id TEXT PRIMARY KEY,
+    \\    account_id TEXT NOT NULL,
+    \\    region TEXT NOT NULL,
+    \\    provider_key TEXT NOT NULL,
+    \\    type_name TEXT NOT NULL,
+    \\    schema_version INTEGER NOT NULL DEFAULT 0,
+    \\    desired_config_json TEXT,
+    \\    live_state_json TEXT,
+    \\    private_state_blob BLOB,
+    \\    identity_json TEXT,
+    \\    status TEXT NOT NULL DEFAULT 'CLEAN',
+    \\    fencing_token INTEGER NOT NULL DEFAULT 0,
+    \\    last_observed_at INTEGER NOT NULL DEFAULT 0
+    \\);
+    \\
+    \\CREATE TABLE IF NOT EXISTS edges (
+    \\    from_node_id TEXT NOT NULL,
+    \\    to_node_id TEXT NOT NULL,
+    \\    edge_kind TEXT NOT NULL,
+    \\    ref_path TEXT NOT NULL DEFAULT '',
+    \\    PRIMARY KEY (from_node_id, to_node_id, edge_kind, ref_path)
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_edges_from ON edges(from_node_id);
+    \\CREATE INDEX IF NOT EXISTS idx_edges_to ON edges(to_node_id);
+    \\
+    \\CREATE TABLE IF NOT EXISTS wal_intents (
+    \\    intent_id TEXT PRIMARY KEY,
+    \\    run_id TEXT NOT NULL,
+    \\    node_id TEXT NOT NULL,
+    \\    operation TEXT NOT NULL,
+    \\    planned_state_json TEXT,
+    \\    started_at INTEGER NOT NULL,
+    \\    completed_at INTEGER
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_wal_node_open ON wal_intents(node_id, completed_at);
+    \\
+    \\CREATE TABLE IF NOT EXISTS leases (
+    \\    node_id TEXT PRIMARY KEY,
+    \\    run_id TEXT NOT NULL,
+    \\    fencing_token INTEGER NOT NULL,
+    \\    expires_at INTEGER NOT NULL
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_leases_run ON leases(run_id);
+;
+
+const SQLITE_TRANSIENT: c.sqlite3_destructor_type = @ptrFromInt(std.math.maxInt(usize));
+
+pub const SqliteStore = struct {
+    alloc: Allocator,
+    db: *c.sqlite3,
+    io: std.Io,
+    mu: std.Io.Mutex = .init,
+
+    pub fn open(alloc: Allocator, io: std.Io, path: []const u8) !*SqliteStore {
+        const zpath = try alloc.allocSentinel(u8, path.len, 0);
+        defer alloc.free(zpath);
+        @memcpy(zpath, path);
+
+        var db_ptr: ?*c.sqlite3 = null;
+        const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_FULLMUTEX;
+        const rc = c.sqlite3_open_v2(zpath.ptr, &db_ptr, flags, null);
+        if (rc != c.SQLITE_OK or db_ptr == null) {
+            if (db_ptr) |d| _ = c.sqlite3_close(d);
+            return error.DatabaseError;
+        }
+        const db = db_ptr.?;
+        errdefer _ = c.sqlite3_close(db);
+
+        try execSimple(db, SCHEMA_SQL);
+
+        const self = try alloc.create(SqliteStore);
+        self.* = .{
+            .alloc = alloc,
+            .db = db,
+            .io = io,
+        };
+        return self;
+    }
+
+    pub fn graphStore(self: *SqliteStore) GraphStore {
+        return .{
+            .ptr = self,
+            .vtable = &vtable,
+        };
+    }
+
+    const vtable = GraphStore.VTable{
+        .deinit = deinitImpl,
+        .upsertNode = upsertNodeImpl,
+        .getNode = getNodeImpl,
+        .listNodes = listNodesImpl,
+        .replaceEdgesForNode = replaceEdgesForNodeImpl,
+        .listEdges = listEdgesImpl,
+        .computeSubgraph = computeSubgraphImpl,
+        .acquireSubgraphLease = acquireSubgraphLeaseImpl,
+        .renewLease = renewLeaseImpl,
+        .releaseLease = releaseLeaseImpl,
+        .beginApplyIntent = beginApplyIntentImpl,
+        .commitApplyIntent = commitApplyIntentImpl,
+        .listExpiredInFlight = listExpiredInFlightImpl,
+        .reconcileNodeState = reconcileNodeStateImpl,
+        .markNodeStatus = markNodeStatusImpl,
+        .updateObservedState = updateObservedStateImpl,
+    };
+
+    fn fromPtr(ptr: *anyopaque) *SqliteStore {
+        return @ptrCast(@alignCast(ptr));
+    }
+
+    fn deinitImpl(ptr: *anyopaque) void {
+        const self = fromPtr(ptr);
+        _ = c.sqlite3_close(self.db);
+        self.alloc.destroy(self);
+    }
+
+    fn execSimple(db: *c.sqlite3, sql: [:0]const u8) StoreError!void {
+        var errmsg: [*c]u8 = null;
+        const rc = c.sqlite3_exec(db, sql.ptr, null, null, &errmsg);
+        if (errmsg != null) {
+            c.sqlite3_free(errmsg);
+        }
+        if (rc != c.SQLITE_OK) return error.DatabaseError;
+    }
+
+    fn prepare(db: *c.sqlite3, sql: []const u8) StoreError!*c.sqlite3_stmt {
+        var stmt: ?*c.sqlite3_stmt = null;
+        const rc = c.sqlite3_prepare_v2(db, sql.ptr, @intCast(sql.len), &stmt, null);
+        if (rc != c.SQLITE_OK or stmt == null) {
+            return error.DatabaseError;
+        }
+        return stmt.?;
+    }
+
+    fn bindText(stmt: *c.sqlite3_stmt, idx: c_int, val: ?[]const u8) StoreError!void {
+        const rc = if (val) |s|
+            c.sqlite3_bind_text(stmt, idx, s.ptr, @intCast(s.len), SQLITE_TRANSIENT)
+        else
+            c.sqlite3_bind_null(stmt, idx);
+        if (rc != c.SQLITE_OK) return error.DatabaseError;
+    }
+
+    fn bindBlob(stmt: *c.sqlite3_stmt, idx: c_int, val: ?[]const u8) StoreError!void {
+        const rc = if (val) |s|
+            c.sqlite3_bind_blob(stmt, idx, s.ptr, @intCast(s.len), SQLITE_TRANSIENT)
+        else
+            c.sqlite3_bind_null(stmt, idx);
+        if (rc != c.SQLITE_OK) return error.DatabaseError;
+    }
+
+    fn colText(alloc: Allocator, stmt: *c.sqlite3_stmt, col: c_int) StoreError![]const u8 {
+        const ptr = c.sqlite3_column_text(stmt, col);
+        const len: usize = @intCast(c.sqlite3_column_bytes(stmt, col));
+        if (ptr == null or len == 0) return alloc.dupe(u8, "");
+        return alloc.dupe(u8, ptr[0..len]);
+    }
+
+    fn colOptText(alloc: Allocator, stmt: *c.sqlite3_stmt, col: c_int) StoreError!?[]const u8 {
+        if (c.sqlite3_column_type(stmt, col) == c.SQLITE_NULL) return null;
+        return try colText(alloc, stmt, col);
+    }
+
+    fn colOptBlob(alloc: Allocator, stmt: *c.sqlite3_stmt, col: c_int) StoreError!?[]const u8 {
+        if (c.sqlite3_column_type(stmt, col) == c.SQLITE_NULL) return null;
+        const ptr: ?[*]const u8 = @ptrCast(c.sqlite3_column_blob(stmt, col));
+        const len: usize = @intCast(c.sqlite3_column_bytes(stmt, col));
+        if (ptr == null or len == 0) return null;
+        return try alloc.dupe(u8, ptr.?[0..len]);
+    }
+
+    fn readNodeRow(alloc: Allocator, stmt: *c.sqlite3_stmt, offset: c_int) StoreError!NodeRecord {
+        const node_id = try colText(alloc, stmt, offset + 0);
+        errdefer alloc.free(node_id);
+        const account_id = try colText(alloc, stmt, offset + 1);
+        errdefer alloc.free(account_id);
+        const region = try colText(alloc, stmt, offset + 2);
+        errdefer alloc.free(region);
+        const provider_key = try colText(alloc, stmt, offset + 3);
+        errdefer alloc.free(provider_key);
+        const type_name = try colText(alloc, stmt, offset + 4);
+        errdefer alloc.free(type_name);
+        const schema_version = c.sqlite3_column_int64(stmt, offset + 5);
+        const desired_config_json = try colOptText(alloc, stmt, offset + 6);
+        errdefer if (desired_config_json) |s| alloc.free(s);
+        const live_state_json = try colOptText(alloc, stmt, offset + 7);
+        errdefer if (live_state_json) |s| alloc.free(s);
+        const private_state_blob = try colOptBlob(alloc, stmt, offset + 8);
+        errdefer if (private_state_blob) |s| alloc.free(s);
+        const identity_json = try colOptText(alloc, stmt, offset + 9);
+        errdefer if (identity_json) |s| alloc.free(s);
+        const status_str = try colText(alloc, stmt, offset + 10);
+        defer alloc.free(status_str);
+        const fencing_token = c.sqlite3_column_int64(stmt, offset + 11);
+        const last_observed_at = c.sqlite3_column_int64(stmt, offset + 12);
+
+        return .{
+            .node_id = node_id,
+            .account_id = account_id,
+            .region = region,
+            .provider_key = provider_key,
+            .type_name = type_name,
+            .schema_version = schema_version,
+            .desired_config_json = desired_config_json,
+            .live_state_json = live_state_json,
+            .private_state_blob = private_state_blob,
+            .identity_json = identity_json,
+            .status = NodeStatus.fromString(status_str),
+            .fencing_token = fencing_token,
+            .last_observed_at = last_observed_at,
+        };
+    }
+
+    fn upsertNodeImpl(ptr: *anyopaque, node: NodeRecord) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const sql =
+            \\INSERT INTO nodes (
+            \\  node_id, account_id, region, provider_key, type_name, schema_version,
+            \\  desired_config_json, live_state_json, private_state_blob, identity_json,
+            \\  status, fencing_token, last_observed_at
+            \\) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+            \\ON CONFLICT(node_id) DO UPDATE SET
+            \\  account_id = excluded.account_id,
+            \\  region = excluded.region,
+            \\  provider_key = excluded.provider_key,
+            \\  type_name = excluded.type_name,
+            \\  schema_version = CASE WHEN excluded.schema_version > 0 THEN excluded.schema_version ELSE nodes.schema_version END,
+            \\  desired_config_json = COALESCE(excluded.desired_config_json, nodes.desired_config_json),
+            \\  live_state_json = COALESCE(excluded.live_state_json, nodes.live_state_json),
+            \\  private_state_blob = COALESCE(excluded.private_state_blob, nodes.private_state_blob),
+            \\  identity_json = COALESCE(excluded.identity_json, nodes.identity_json),
+            \\  status = CASE WHEN nodes.status = 'IN_FLIGHT' THEN nodes.status ELSE excluded.status END,
+            \\  last_observed_at = CASE WHEN excluded.last_observed_at > 0 THEN excluded.last_observed_at ELSE nodes.last_observed_at END;
+        ;
+        const stmt = try prepare(self.db, sql);
+        defer _ = c.sqlite3_finalize(stmt);
+
+        try bindText(stmt, 1, node.node_id);
+        try bindText(stmt, 2, node.account_id);
+        try bindText(stmt, 3, node.region);
+        try bindText(stmt, 4, node.provider_key);
+        try bindText(stmt, 5, node.type_name);
+        _ = c.sqlite3_bind_int64(stmt, 6, node.schema_version);
+        try bindText(stmt, 7, node.desired_config_json);
+        try bindText(stmt, 8, node.live_state_json);
+        try bindBlob(stmt, 9, node.private_state_blob);
+        try bindText(stmt, 10, node.identity_json);
+        try bindText(stmt, 11, node.status.toString());
+        _ = c.sqlite3_bind_int64(stmt, 12, node.fencing_token);
+        _ = c.sqlite3_bind_int64(stmt, 13, node.last_observed_at);
+
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+    }
+
+    fn getNodeImpl(ptr: *anyopaque, alloc: Allocator, node_id: []const u8) StoreError!?NodeRecord {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const sql =
+            \\SELECT node_id, account_id, region, provider_key, type_name, schema_version,
+            \\       desired_config_json, live_state_json, private_state_blob, identity_json,
+            \\       status, fencing_token, last_observed_at
+            \\FROM nodes WHERE node_id = ?1;
+        ;
+        const stmt = try prepare(self.db, sql);
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, node_id);
+
+        const rc = c.sqlite3_step(stmt);
+        if (rc == c.SQLITE_DONE) return null;
+        if (rc != c.SQLITE_ROW) return error.DatabaseError;
+        return try readNodeRow(alloc, stmt, 0);
+    }
+
+    fn listNodesImpl(ptr: *anyopaque, alloc: Allocator) StoreError![]NodeRecord {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const sql =
+            \\SELECT node_id, account_id, region, provider_key, type_name, schema_version,
+            \\       desired_config_json, live_state_json, private_state_blob, identity_json,
+            \\       status, fencing_token, last_observed_at
+            \\FROM nodes ORDER BY node_id;
+        ;
+        const stmt = try prepare(self.db, sql);
+        defer _ = c.sqlite3_finalize(stmt);
+
+        var list: std.ArrayList(NodeRecord) = .empty;
+        errdefer {
+            for (list.items) |*item| item.deinit(alloc);
+            list.deinit(alloc);
+        }
+
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+            try list.append(alloc, try readNodeRow(alloc, stmt, 0));
+        }
+        return try list.toOwnedSlice(alloc);
+    }
+
+    fn replaceEdgesForNodeImpl(ptr: *anyopaque, to_node_id: []const u8, edges: []const EdgeRecord) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        try execSimple(self.db, "BEGIN IMMEDIATE;");
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        {
+            const del_stmt = try prepare(self.db, "DELETE FROM edges WHERE to_node_id = ?1;");
+            defer _ = c.sqlite3_finalize(del_stmt);
+            try bindText(del_stmt, 1, to_node_id);
+            if (c.sqlite3_step(del_stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+
+        const ins_stmt = try prepare(self.db, "INSERT OR REPLACE INTO edges (from_node_id, to_node_id, edge_kind, ref_path) VALUES (?1, ?2, ?3, ?4);");
+        defer _ = c.sqlite3_finalize(ins_stmt);
+
+        for (edges) |e| {
+            _ = c.sqlite3_reset(ins_stmt);
+            try bindText(ins_stmt, 1, e.from_node_id);
+            try bindText(ins_stmt, 2, e.to_node_id);
+            try bindText(ins_stmt, 3, e.edge_kind);
+            try bindText(ins_stmt, 4, e.ref_path);
+            if (c.sqlite3_step(ins_stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+
+        try execSimple(self.db, "COMMIT;");
+    }
+
+    fn listEdgesImpl(ptr: *anyopaque, alloc: Allocator) StoreError![]EdgeRecord {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(self.db, "SELECT from_node_id, to_node_id, edge_kind, ref_path FROM edges ORDER BY from_node_id, to_node_id;");
+        defer _ = c.sqlite3_finalize(stmt);
+
+        var list: std.ArrayList(EdgeRecord) = .empty;
+        errdefer {
+            for (list.items) |*e| e.deinit(alloc);
+            list.deinit(alloc);
+        }
+
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+            const from_id = try colText(alloc, stmt, 0);
+            errdefer alloc.free(from_id);
+            const to_id = try colText(alloc, stmt, 1);
+            errdefer alloc.free(to_id);
+            const kind = try colText(alloc, stmt, 2);
+            errdefer alloc.free(kind);
+            const ref_path = try colText(alloc, stmt, 3);
+            try list.append(alloc, .{
+                .from_node_id = from_id,
+                .to_node_id = to_id,
+                .edge_kind = kind,
+                .ref_path = ref_path,
+            });
+        }
+        return try list.toOwnedSlice(alloc);
+    }
+
+    /// Computes dirty seed nodes PLUS all transitive downstream dependents in a SINGLE
+    /// SQL recursive CTE query (Contract A).
+    fn computeSubgraphUnlocked(self: *SqliteStore, alloc: Allocator, seed_node_ids: []const []const u8) StoreError![][]const u8 {
+        if (seed_node_ids.len == 0) {
+            return try alloc.alloc([]const u8, 0);
+        }
+
+        var sql_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer sql_buf.deinit();
+        const w = &sql_buf.writer;
+        w.writeAll("WITH RECURSIVE sub(node_id) AS (VALUES ") catch return error.OutOfMemory;
+        for (seed_node_ids, 0..) |_, i| {
+            if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+            w.print("(?{d})", .{i + 1}) catch return error.OutOfMemory;
+        }
+        w.writeAll(
+            \\ UNION
+            \\ SELECT e.to_node_id FROM edges e INNER JOIN sub s ON e.from_node_id = s.node_id
+            \\) SELECT DISTINCT node_id FROM sub ORDER BY node_id;
+        ) catch return error.OutOfMemory;
+
+        const stmt = try prepare(self.db, sql_buf.written());
+        defer _ = c.sqlite3_finalize(stmt);
+
+        for (seed_node_ids, 0..) |id, i| {
+            try bindText(stmt, @intCast(i + 1), id);
+        }
+
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (out.items) |s| alloc.free(s);
+            out.deinit(alloc);
+        }
+
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+            try out.append(alloc, try colText(alloc, stmt, 0));
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
+    fn computeSubgraphImpl(ptr: *anyopaque, alloc: Allocator, seed_node_ids: []const []const u8) StoreError![][]const u8 {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        return self.computeSubgraphUnlocked(alloc, seed_node_ids);
+    }
+
+    /// Acquires leases atomically across the entire dirty subgraph + transitive dependents
+    /// inside ONE `BEGIN IMMEDIATE` transaction with monotonic fencing tokens.
+    fn acquireSubgraphLeaseImpl(
+        ptr: *anyopaque,
+        alloc: Allocator,
+        seed_node_ids: []const []const u8,
+        run_id: []const u8,
+        now_sec: i64,
+        ttl_sec: i64,
+    ) StoreError!LeaseResult {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        try execSimple(self.db, "BEGIN IMMEDIATE;");
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        const subgraph = try self.computeSubgraphUnlocked(alloc, seed_node_ids);
+        errdefer {
+            for (subgraph) |s| alloc.free(s);
+            alloc.free(subgraph);
+        }
+
+        const expires_at = now_sec + ttl_sec;
+        var max_token: i64 = 0;
+
+        // 1. Prune expired leases & check for active conflicting leases across the subgraph.
+        const check_stmt = try prepare(self.db, "SELECT run_id, fencing_token, expires_at FROM leases WHERE node_id = ?1;");
+        defer _ = c.sqlite3_finalize(check_stmt);
+        const node_tok_stmt = try prepare(self.db, "SELECT fencing_token FROM nodes WHERE node_id = ?1;");
+        defer _ = c.sqlite3_finalize(node_tok_stmt);
+
+        for (subgraph) |nid| {
+            _ = c.sqlite3_reset(check_stmt);
+            try bindText(check_stmt, 1, nid);
+            if (c.sqlite3_step(check_stmt) == c.SQLITE_ROW) {
+                const holder = try colText(alloc, check_stmt, 0);
+                defer alloc.free(holder);
+                const tok = c.sqlite3_column_int64(check_stmt, 1);
+                const exp = c.sqlite3_column_int64(check_stmt, 2);
+                if (tok > max_token) max_token = tok;
+                if (exp > now_sec and !std.mem.eql(u8, holder, run_id)) {
+                    return error.SubgraphLocked;
+                }
+            }
+
+            _ = c.sqlite3_reset(node_tok_stmt);
+            try bindText(node_tok_stmt, 1, nid);
+            if (c.sqlite3_step(node_tok_stmt) == c.SQLITE_ROW) {
+                const ntok = c.sqlite3_column_int64(node_tok_stmt, 0);
+                if (ntok > max_token) max_token = ntok;
+            }
+        }
+
+        const new_token = max_token + 1;
+
+        // 2. Atomically acquire leases and bump nodes.fencing_token for every node in subgraph.
+        const lease_stmt = try prepare(
+            self.db,
+            "INSERT INTO leases (node_id, run_id, fencing_token, expires_at) VALUES (?1, ?2, ?3, ?4) " ++
+                "ON CONFLICT(node_id) DO UPDATE SET run_id = excluded.run_id, fencing_token = excluded.fencing_token, expires_at = excluded.expires_at;",
+        );
+        defer _ = c.sqlite3_finalize(lease_stmt);
+
+        const bump_stmt = try prepare(self.db, "UPDATE nodes SET fencing_token = ?1 WHERE node_id = ?2;");
+        defer _ = c.sqlite3_finalize(bump_stmt);
+
+        for (subgraph) |nid| {
+            _ = c.sqlite3_reset(lease_stmt);
+            try bindText(lease_stmt, 1, nid);
+            try bindText(lease_stmt, 2, run_id);
+            _ = c.sqlite3_bind_int64(lease_stmt, 3, new_token);
+            _ = c.sqlite3_bind_int64(lease_stmt, 4, expires_at);
+            if (c.sqlite3_step(lease_stmt) != c.SQLITE_DONE) return error.DatabaseError;
+
+            _ = c.sqlite3_reset(bump_stmt);
+            _ = c.sqlite3_bind_int64(bump_stmt, 1, new_token);
+            try bindText(bump_stmt, 2, nid);
+            if (c.sqlite3_step(bump_stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+
+        try execSimple(self.db, "COMMIT;");
+        return .{
+            .fencing_token = new_token,
+            .locked_node_ids = subgraph,
+            .expires_at = expires_at,
+        };
+    }
+
+    fn renewLeaseImpl(ptr: *anyopaque, run_id: []const u8, fencing_token: i64, now_sec: i64, ttl_sec: i64) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "UPDATE leases SET expires_at = ?1 WHERE run_id = ?2 AND fencing_token = ?3 AND expires_at > ?4;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+
+        _ = c.sqlite3_bind_int64(stmt, 1, now_sec + ttl_sec);
+        try bindText(stmt, 2, run_id);
+        _ = c.sqlite3_bind_int64(stmt, 3, fencing_token);
+        _ = c.sqlite3_bind_int64(stmt, 4, now_sec);
+
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        if (c.sqlite3_changes(self.db) == 0) return error.LeaseExpiredOrMissing;
+    }
+
+    fn releaseLeaseImpl(ptr: *anyopaque, run_id: []const u8) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(self.db, "DELETE FROM leases WHERE run_id = ?1;");
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, run_id);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+    }
+
+    /// Crash-Safe Step 1: Verify active lease & fencing_token match, insert wal_intents row,
+    /// and set nodes.status = 'IN_FLIGHT' atomically BEFORE calling tfshim resource.apply.
+    fn beginApplyIntentImpl(
+        ptr: *anyopaque,
+        intent_id: []const u8,
+        run_id: []const u8,
+        node_id: []const u8,
+        fencing_token: i64,
+        operation: WalOperation,
+        planned_state_json: ?[]const u8,
+        now_sec: i64,
+    ) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        try execSimple(self.db, "BEGIN IMMEDIATE;");
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        // Verify lease is still active and fencing_token matches.
+        {
+            const chk = try prepare(
+                self.db,
+                "SELECT 1 FROM leases WHERE node_id = ?1 AND run_id = ?2 AND fencing_token = ?3 AND expires_at > ?4;",
+            );
+            defer _ = c.sqlite3_finalize(chk);
+            try bindText(chk, 1, node_id);
+            try bindText(chk, 2, run_id);
+            _ = c.sqlite3_bind_int64(chk, 3, fencing_token);
+            _ = c.sqlite3_bind_int64(chk, 4, now_sec);
+            if (c.sqlite3_step(chk) != c.SQLITE_ROW) {
+                return error.LeaseExpiredOrMissing;
+            }
+        }
+
+        // Update node status = 'IN_FLIGHT' guarded by fencing_token.
+        {
+            const upd = try prepare(
+                self.db,
+                "UPDATE nodes SET status = 'IN_FLIGHT' WHERE node_id = ?1 AND fencing_token = ?2;",
+            );
+            defer _ = c.sqlite3_finalize(upd);
+            try bindText(upd, 1, node_id);
+            _ = c.sqlite3_bind_int64(upd, 2, fencing_token);
+            if (c.sqlite3_step(upd) != c.SQLITE_DONE) return error.DatabaseError;
+            if (c.sqlite3_changes(self.db) == 0) return error.FencingTokenMismatch;
+        }
+
+        // Insert WAL intent row.
+        {
+            const ins = try prepare(
+                self.db,
+                "INSERT INTO wal_intents (intent_id, run_id, node_id, operation, planned_state_json, started_at, completed_at) " ++
+                    "VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL);",
+            );
+            defer _ = c.sqlite3_finalize(ins);
+            try bindText(ins, 1, intent_id);
+            try bindText(ins, 2, run_id);
+            try bindText(ins, 3, node_id);
+            try bindText(ins, 4, operation.toString());
+            try bindText(ins, 5, planned_state_json);
+            _ = c.sqlite3_bind_int64(ins, 6, now_sec);
+            if (c.sqlite3_step(ins) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+
+        try execSimple(self.db, "COMMIT;");
+    }
+
+    /// Crash-Safe Step 3: In ONE DB transaction guarded by `WHERE fencing_token = $token`,
+    /// write live_state_json, private_state_blob, identity_json, set status = 'CLEAN',
+    /// and mark the WAL intent completed. Rejects zombie writers with FencingTokenMismatch.
+    fn commitApplyIntentImpl(
+        ptr: *anyopaque,
+        intent_id: []const u8,
+        node_id: []const u8,
+        fencing_token: i64,
+        applied_config_json: ?[]const u8,
+        new_state_json: ?[]const u8,
+        private_state_blob: ?[]const u8,
+        identity_json: ?[]const u8,
+        schema_version: i64,
+        now_sec: i64,
+    ) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        try execSimple(self.db, "BEGIN IMMEDIATE;");
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        {
+            const upd = try prepare(
+                self.db,
+                "UPDATE nodes SET desired_config_json = ?1, live_state_json = ?2, private_state_blob = ?3, identity_json = ?4, " ++
+                    "schema_version = CASE WHEN ?5 > 0 THEN ?5 ELSE schema_version END, " ++
+                    "status = 'CLEAN', last_observed_at = ?6 " ++
+                    "WHERE node_id = ?7 AND fencing_token = ?8;",
+            );
+            defer _ = c.sqlite3_finalize(upd);
+            try bindText(upd, 1, applied_config_json);
+            try bindText(upd, 2, new_state_json);
+            try bindBlob(upd, 3, private_state_blob);
+            try bindText(upd, 4, identity_json);
+            _ = c.sqlite3_bind_int64(upd, 5, schema_version);
+            _ = c.sqlite3_bind_int64(upd, 6, now_sec);
+            try bindText(upd, 7, node_id);
+            _ = c.sqlite3_bind_int64(upd, 8, fencing_token);
+
+            if (c.sqlite3_step(upd) != c.SQLITE_DONE) return error.DatabaseError;
+            if (c.sqlite3_changes(self.db) == 0) return error.FencingTokenMismatch;
+        }
+
+        {
+            const wal = try prepare(self.db, "UPDATE wal_intents SET completed_at = ?1 WHERE intent_id = ?2;");
+            defer _ = c.sqlite3_finalize(wal);
+            _ = c.sqlite3_bind_int64(wal, 1, now_sec);
+            try bindText(wal, 2, intent_id);
+            if (c.sqlite3_step(wal) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+
+        try execSimple(self.db, "COMMIT;");
+    }
+
+    fn listExpiredInFlightImpl(ptr: *anyopaque, alloc: Allocator, now_sec: i64) StoreError![]InFlightRecord {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const sql =
+            \\SELECT n.node_id, n.account_id, n.region, n.provider_key, n.type_name, n.schema_version,
+            \\       n.desired_config_json, n.live_state_json, n.private_state_blob, n.identity_json,
+            \\       n.status, n.fencing_token, n.last_observed_at,
+            \\       w.intent_id, w.run_id, w.operation, w.planned_state_json, COALESCE(w.started_at, 0)
+            \\FROM nodes n
+            \\LEFT JOIN leases l ON l.node_id = n.node_id
+            \\LEFT JOIN wal_intents w ON w.intent_id = (
+            \\    SELECT w2.intent_id FROM wal_intents w2
+            \\    WHERE w2.node_id = n.node_id AND w2.completed_at IS NULL
+            \\    ORDER BY w2.started_at DESC LIMIT 1
+            \\)
+            \\WHERE n.status IN ('IN_FLIGHT', 'RECONCILE_NEEDED')
+            \\  AND (l.node_id IS NULL OR l.expires_at <= ?1)
+            \\ORDER BY n.node_id;
+        ;
+        const stmt = try prepare(self.db, sql);
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_int64(stmt, 1, now_sec);
+
+        var out: std.ArrayList(InFlightRecord) = .empty;
+        errdefer {
+            for (out.items) |*item| item.deinit(alloc);
+            out.deinit(alloc);
+        }
+
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+
+            var node = try readNodeRow(alloc, stmt, 0);
+            errdefer node.deinit(alloc);
+            const intent_id = try colOptText(alloc, stmt, 13);
+            errdefer if (intent_id) |s| alloc.free(s);
+            const run_id = try colOptText(alloc, stmt, 14);
+            errdefer if (run_id) |s| alloc.free(s);
+            const op_str = try colOptText(alloc, stmt, 15);
+            defer if (op_str) |s| alloc.free(s);
+            const planned_state_json = try colOptText(alloc, stmt, 16);
+            errdefer if (planned_state_json) |s| alloc.free(s);
+            const started_at = c.sqlite3_column_int64(stmt, 17);
+
+            try out.append(alloc, .{
+                .node = node,
+                .intent_id = intent_id,
+                .run_id = run_id,
+                .operation = if (op_str) |s| WalOperation.fromString(s) else .CREATE,
+                .planned_state_json = planned_state_json,
+                .started_at = started_at,
+            });
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
+    fn reconcileNodeStateImpl(
+        ptr: *anyopaque,
+        node_id: []const u8,
+        intent_id: ?[]const u8,
+        live_state_json: ?[]const u8,
+        private_state_blob: ?[]const u8,
+        identity_json: ?[]const u8,
+        status: NodeStatus,
+        now_sec: i64,
+    ) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        try execSimple(self.db, "BEGIN IMMEDIATE;");
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        {
+            const upd = try prepare(
+                self.db,
+                "UPDATE nodes SET live_state_json = ?1, private_state_blob = ?2, identity_json = ?3, " ++
+                    "status = ?4, last_observed_at = ?5 WHERE node_id = ?6;",
+            );
+            defer _ = c.sqlite3_finalize(upd);
+            try bindText(upd, 1, live_state_json);
+            try bindBlob(upd, 2, private_state_blob);
+            try bindText(upd, 3, identity_json);
+            try bindText(upd, 4, status.toString());
+            _ = c.sqlite3_bind_int64(upd, 5, now_sec);
+            try bindText(upd, 6, node_id);
+            if (c.sqlite3_step(upd) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+
+        if (intent_id) |iid| {
+            const wal = try prepare(self.db, "UPDATE wal_intents SET completed_at = ?1 WHERE intent_id = ?2;");
+            defer _ = c.sqlite3_finalize(wal);
+            _ = c.sqlite3_bind_int64(wal, 1, now_sec);
+            try bindText(wal, 2, iid);
+            if (c.sqlite3_step(wal) != c.SQLITE_DONE) return error.DatabaseError;
+        } else {
+            const wal = try prepare(self.db, "UPDATE wal_intents SET completed_at = ?1 WHERE node_id = ?2 AND completed_at IS NULL;");
+            defer _ = c.sqlite3_finalize(wal);
+            _ = c.sqlite3_bind_int64(wal, 1, now_sec);
+            try bindText(wal, 2, node_id);
+            if (c.sqlite3_step(wal) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+
+        // Clear any expired lease for the reconciled node.
+        {
+            const del = try prepare(self.db, "DELETE FROM leases WHERE node_id = ?1 AND expires_at <= ?2;");
+            defer _ = c.sqlite3_finalize(del);
+            try bindText(del, 1, node_id);
+            _ = c.sqlite3_bind_int64(del, 2, now_sec);
+            if (c.sqlite3_step(del) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+
+        try execSimple(self.db, "COMMIT;");
+    }
+
+    fn markNodeStatusImpl(ptr: *anyopaque, node_id: []const u8, status: NodeStatus, now_sec: i64) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(self.db, "UPDATE nodes SET status = ?1, last_observed_at = ?2 WHERE node_id = ?3;");
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, status.toString());
+        _ = c.sqlite3_bind_int64(stmt, 2, now_sec);
+        try bindText(stmt, 3, node_id);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+    }
+
+    fn updateObservedStateImpl(
+        ptr: *anyopaque,
+        node_id: []const u8,
+        live_state_json: ?[]const u8,
+        private_state_blob: ?[]const u8,
+        identity_json: ?[]const u8,
+        status: NodeStatus,
+        now_sec: i64,
+    ) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "UPDATE nodes SET live_state_json = ?1, private_state_blob = COALESCE(?2, private_state_blob), " ++
+                "identity_json = COALESCE(?3, identity_json), status = ?4, last_observed_at = ?5 WHERE node_id = ?6;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, live_state_json);
+        try bindBlob(stmt, 2, private_state_blob);
+        try bindText(stmt, 3, identity_json);
+        try bindText(stmt, 4, status.toString());
+        _ = c.sqlite3_bind_int64(stmt, 5, now_sec);
+        try bindText(stmt, 6, node_id);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+    }
+};
+
+test "sqlite GraphStore recursive CTE subgraph locking and fencing tokens" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const sqlite = try SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    // Build A -> B -> C and disjoint D.
+    for ([_][]const u8{ "A", "B", "C", "D" }) |id| {
+        try store.upsertNode(.{
+            .node_id = id,
+            .account_id = if (std.mem.eql(u8, id, "D")) "222233334444" else "111122223333",
+            .region = "eu-north-1",
+            .provider_key = "aws:test",
+            .type_name = "aws_s3_bucket",
+            .desired_config_json = "{}",
+        });
+    }
+    try store.replaceEdgesForNode("B", &.{.{ .from_node_id = "A", .to_node_id = "B", .edge_kind = "REF_ATTR", .ref_path = "id" }});
+    try store.replaceEdgesForNode("C", &.{.{ .from_node_id = "B", .to_node_id = "C", .edge_kind = "REF_ATTR", .ref_path = "id" }});
+
+    // Runner 1 locks seed ["A"] -> locks transitive subgraph {A, B, C}.
+    var lease1 = try store.acquireSubgraphLease(alloc, &.{"A"}, "run-1", 1000, 30);
+    defer lease1.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 3), lease1.locked_node_ids.len);
+    try std.testing.expectEqual(@as(i64, 1), lease1.fencing_token);
+
+    // Runner 2 can concurrently lock disjoint node D with zero lock wait!
+    var lease2 = try store.acquireSubgraphLease(alloc, &.{"D"}, "run-2", 1000, 30);
+    defer lease2.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), lease2.locked_node_ids.len);
+
+    // Runner 3 attempting to lock C collides with Runner 1's active subgraph lease!
+    try std.testing.expectError(error.SubgraphLocked, store.acquireSubgraphLease(alloc, &.{"C"}, "run-3", 1010, 30));
+
+    // After lease expires (t = 1031), Runner 3 acquires with fencing_token = 2.
+    var lease3 = try store.acquireSubgraphLease(alloc, &.{"A"}, "run-3", 1031, 30);
+    defer lease3.deinit(alloc);
+    try std.testing.expectEqual(@as(i64, 2), lease3.fencing_token);
+
+    // Zombie Runner 1 attempting to commit with stale token 1 MUST be rejected!
+    try std.testing.expectError(
+        error.FencingTokenMismatch,
+        store.commitApplyIntent("intent-stale", "A", lease1.fencing_token, "{}", "{\"id\":\"stale\"}", null, null, 1, 1032),
+    );
+}

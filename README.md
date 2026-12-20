@@ -1,2 +1,69 @@
 # substate
-subgraph-level state locking for iac
+
+Subgraph-level state locking, crash-safe WAL execution, and multi-account IaC orchestration built in **Zig 0.17.1** + **Go 1.26 (`tfshim`)** for **x86_64 Linux** using **SQLite3** and **OpenTofu Registry** providers (`terraform-provider-aws v6.75.0`).
+
+## Architecture
+
+| Component | Target | Implementation |
+|---|---|---|
+| **Zig Core** | Zig `0.17.1` (`x86_64-linux`) | Uses `std.Io` and `main(init: std.process.Init)`. SQLite3 C amalgamation (`vendor/sqlite/`) is bound via `b.addTranslateC` as a regular Zig module (`@import("sqlite3")`) with zero `@cImport`. |
+| **Go `tfshim`** | Go `1.26+` + `terraform-plugin-go v0.31.0` | Multiplexed stdio JSON-RPC 2.0 server (`tfshim/main.go`, `pool.go`, `codec.go`) supporting both `tfprotov5` and `tfprotov6`, schema-guided JSON ↔ cty/MessagePack encoding, `$unknown` sentinels, `Private` bytes, and optional `Identity` payloads. |
+| **AWS Provider** | `terraform-provider-aws v6.75.0` | Fetched and SHA256-verified from the OpenTofu Registry (`registry.opentofu.org`). Keeps one provider process per AWS account by leveraging v6 per-resource `region`. |
+| **Graph Store** | SQLite3 (`GraphStore` interface) | Backend-agnostic `GraphStore` interface (`src/store/graph_store.zig`) implemented on SQLite3 WAL (`src/store/sqlite.zig`) with the 4-table schema (`nodes`, `edges`, `wal_intents`, `leases`), recursive CTE subgraph locking, and monotonic fencing tokens. |
+| **Authoring IR** | Graph IR v1 JSON | Decoupled typed JSON manifest (`src/ir/graph_ir.zig`) with `{"$ref": "<node_id>", "attr": "<path>"}` dependency resolution and `$unknown` propagation. |
+
+## Quick Start
+
+```bash
+# Build substate + tfshim + testprovider and run all Zig, Go, and Verification Gate tests
+zig build test --summary all
+
+# Run the local multi-account vertical slice (dual-protocol testprovider)
+zig-out/bin/substate plan examples/vertical-slice.json --db sandbox.db
+zig-out/bin/substate apply examples/vertical-slice.json --db sandbox.db
+zig-out/bin/substate status --db sandbox.db
+zig-out/bin/substate destroy examples/vertical-slice.json --db sandbox.db
+```
+
+### Live AWS Sandbox (`hashicorp/aws v6.75.0` via OpenTofu Registry)
+
+```bash
+# Fetch and SHA256-verify terraform-provider-aws v6.75.0 (linux_amd64) from registry.opentofu.org
+zig-out/bin/substate provider fetch hashicorp/aws 6.75.0
+
+# Export short-lived STS credentials (and optional SUBSTATE_AWS_ROLE_ARN for cross-account assume_role)
+export AWS_ACCESS_KEY_ID=...
+export AWS_SECRET_ACCESS_KEY=...
+export AWS_SESSION_TOKEN=...
+export AWS_REGION=eu-north-1
+
+# Run full live create -> refresh -> tag update -> destroy vertical slice
+./scripts/aws-sandbox-e2e.sh
+```
+
+### Importing Existing Terraform State & Shadow-Mode Parity
+
+```bash
+# Import multiple fragmented .tfstate v4 files into one unified SQLite graph
+zig-out/bin/substate import-tfstate org.tfstate net.tfstate --account 111122223333 --db unified.db
+
+# Run strict read-only shadow-mode plan (never locks or mutates)
+zig-out/bin/substate plan landing-zone.ir.json --db unified.db --shadow
+```
+
+### Continuous Drift Observer
+
+```bash
+# Mark drifted nodes from an EventBridge/CloudTrail event and run prioritized observe sweep
+zig-out/bin/substate ingest-event cloudtrail-event.json --db unified.db
+zig-out/bin/substate observe landing-zone.ir.json --db unified.db --once
+```
+
+## Verification Gates (`zig build test`)
+
+All four verification gates run automatically in `zig build test` (`src/tests/verification_gates.zig`):
+
+1. **Chaos Kill Test**: Sends `SIGKILL` to `substate` mid-apply on a 10-resource VPC dependency chain and kills `tfshim` between cloud apply and DB commit; verifies automatic `IN_FLIGHT` reconciliation and zero duplicate/orphaned resources.
+2. **Zombie Writer Test**: Expires Runner A's lease mid-apply, lets Runner B acquire the subgraph and commit, then confirms Runner A's stale commit is rejected by the monotonic fencing token.
+3. **Zero-Diff Parity Test**: Imports 204 live resources from fragmented `.tfstate` files across both Protocol v5 and Protocol v6 providers, asserts zero unintended diffs in `--shadow` mode, and catches an injected AWS Console tag mutation.
+4. **Throttle Resilience Test**: Fans out 50 concurrent operations across 10 accounts with one `(account, service)` bucket throttled and asserts unrelated accounts complete without stalling.

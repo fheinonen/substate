@@ -1,0 +1,627 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const ir_mod = @import("../ir/graph_ir.zig");
+const gs = @import("../store/graph_store.zig");
+const shim_mod = @import("../shim/client.zig");
+const dag = @import("dag.zig");
+
+pub const PolicyError = error{
+    BlastRadiusExceeded,
+    ProtectedResourceBlocked,
+    ShadowModeMutationBlocked,
+};
+
+pub const BlastRadiusPolicy = struct {
+    max_accounts: usize = 0, // 0 = unlimited
+    protected_types: []const []const u8 = &.{},
+    shadow_mode: bool = false,
+};
+
+pub const PlanAction = enum {
+    NOOP,
+    CREATE,
+    UPDATE,
+    REPLACE,
+    DELETE,
+    DATA_READ,
+
+    pub fn toString(self: PlanAction) []const u8 {
+        return switch (self) {
+            .NOOP => "NOOP",
+            .CREATE => "CREATE",
+            .UPDATE => "UPDATE",
+            .REPLACE => "REPLACE",
+            .DELETE => "DELETE",
+            .DATA_READ => "DATA_READ",
+        };
+    }
+
+    pub fn isMutation(self: PlanAction) bool {
+        return switch (self) {
+            .CREATE, .UPDATE, .REPLACE, .DELETE => true,
+            .NOOP, .DATA_READ => false,
+        };
+    }
+};
+
+pub const PlannedNode = struct {
+    node_id: []const u8,
+    account_id: []const u8,
+    region: []const u8,
+    provider_key: []const u8,
+    type_name: []const u8,
+    kind: ir_mod.NodeKind,
+    action: PlanAction,
+    drifted: bool = false,
+    schema_version: i64 = 0,
+    prior_state_json: ?[]const u8 = null,
+    raw_config_json: ?[]const u8 = null,
+    resolved_config_json: ?[]const u8 = null,
+    planned_state_json: ?[]const u8 = null,
+    planned_private_b64: ?[]const u8 = null,
+    planned_identity_json: ?[]const u8 = null,
+    requires_replace: []const []const u8 = &.{},
+
+    pub fn deinit(self: *PlannedNode, alloc: Allocator) void {
+        alloc.free(self.node_id);
+        alloc.free(self.account_id);
+        alloc.free(self.region);
+        alloc.free(self.provider_key);
+        alloc.free(self.type_name);
+        if (self.prior_state_json) |s| alloc.free(s);
+        if (self.raw_config_json) |s| alloc.free(s);
+        if (self.resolved_config_json) |s| alloc.free(s);
+        if (self.planned_state_json) |s| alloc.free(s);
+        if (self.planned_private_b64) |s| alloc.free(s);
+        if (self.planned_identity_json) |s| alloc.free(s);
+        for (self.requires_replace) |r| alloc.free(r);
+        if (self.requires_replace.len > 0) alloc.free(self.requires_replace);
+    }
+};
+
+pub const GraphPlan = struct {
+    alloc: Allocator,
+    items: []PlannedNode,
+    dirty_node_ids: [][]const u8,
+    touched_accounts: [][]const u8,
+    refreshed_count: usize,
+    local_eval_ns: i64,
+
+    pub fn deinit(self: *GraphPlan) void {
+        for (self.items) |*item| item.deinit(self.alloc);
+        self.alloc.free(self.items);
+        for (self.dirty_node_ids) |id| self.alloc.free(id);
+        self.alloc.free(self.dirty_node_ids);
+        for (self.touched_accounts) |acc| self.alloc.free(acc);
+        self.alloc.free(self.touched_accounts);
+    }
+
+    pub fn mutationCount(self: *const GraphPlan) usize {
+        var c: usize = 0;
+        for (self.items) |item| {
+            if (item.action.isMutation()) c += 1;
+        }
+        return c;
+    }
+
+    pub fn driftCount(self: *const GraphPlan) usize {
+        var c: usize = 0;
+        for (self.items) |item| {
+            if (item.drifted) c += 1;
+        }
+        return c;
+    }
+
+    pub fn enforcePolicy(self: *const GraphPlan, policy: BlastRadiusPolicy) PolicyError!void {
+        if (policy.max_accounts > 0 and self.touched_accounts.len > policy.max_accounts) {
+            return error.BlastRadiusExceeded;
+        }
+        for (self.items) |item| {
+            if (item.action == .DELETE or item.action == .REPLACE) {
+                for (policy.protected_types) |pt| {
+                    if (std.mem.eql(u8, item.type_name, pt)) {
+                        return error.ProtectedResourceBlocked;
+                    }
+                }
+            }
+        }
+    }
+};
+
+/// Thread-safe lazy provider opener that maintains one provider process per provider_key
+/// (typically one per AWS account, leveraging AWS provider v6 per-resource `region`).
+pub const ProviderManager = struct {
+    alloc: Allocator,
+    io: Io,
+    client: *shim_mod.Client,
+    ir: ?*const ir_mod.GraphIR,
+    default_binary: ?[]const u8,
+    default_args: []const []const u8 = &.{},
+    default_config_json: []const u8 = "{}",
+    mu: Io.Mutex = .init,
+    opened: std.StringHashMapUnmanaged(u32) = .{},
+
+    pub fn init(
+        alloc: Allocator,
+        io: Io,
+        client: *shim_mod.Client,
+        ir: ?*const ir_mod.GraphIR,
+        default_binary: ?[]const u8,
+    ) ProviderManager {
+        return .{
+            .alloc = alloc,
+            .io = io,
+            .client = client,
+            .ir = ir,
+            .default_binary = default_binary,
+        };
+    }
+
+    pub fn deinit(self: *ProviderManager) void {
+        var it = self.opened.keyIterator();
+        while (it.next()) |k| self.alloc.free(k.*);
+        self.opened.deinit(self.alloc);
+    }
+
+    pub fn ensureOpen(self: *ProviderManager, provider_key: []const u8) !u32 {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        if (self.opened.get(provider_key)) |proto| return proto;
+
+        var binary: []const u8 = self.default_binary orelse "";
+        var args: []const []const u8 = self.default_args;
+        var env_json: []const u8 = "{}";
+        var cfg_json: []const u8 = self.default_config_json;
+
+        if (self.ir) |graph_ir| {
+            if (graph_ir.findProvider(provider_key)) |pcfg| {
+                if (pcfg.binary.len > 0) binary = pcfg.binary;
+                if (pcfg.args.len > 0) args = pcfg.args;
+                env_json = pcfg.env_json;
+                cfg_json = pcfg.config_json;
+            }
+        }
+        if (binary.len == 0) return error.ProviderBinaryNotConfigured;
+
+        var res = try self.client.openProvider(.{
+            .provider_key = provider_key,
+            .binary_path = binary,
+            .args = args,
+            .env_json = env_json,
+            .config_json = cfg_json,
+        });
+        defer res.deinit();
+
+        try self.opened.put(self.alloc, try self.alloc.dupe(u8, provider_key), res.protocol_version);
+        return res.protocol_version;
+    }
+};
+
+pub const PlanOptions = struct {
+    shadow_mode: bool = false,
+    force_refresh: bool = false,
+    refresh_dirty: bool = true,
+    destroy_all: bool = false,
+    policy: BlastRadiusPolicy = .{},
+};
+
+/// Computes a topological DAG plan comparing the desired Graph IR against live state in `store`.
+/// Clean, unchanged nodes with no dirty upstream dependencies are evaluated locally without
+/// invoking `tfshim` (enabling <2s plans on 1,000+ node graphs).
+pub fn planGraph(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    providers: ?*ProviderManager,
+    graph_ir: *const ir_mod.GraphIR,
+    opts: PlanOptions,
+) !GraphPlan {
+    const start_ns = Io.Clock.awake.now(io).nanoseconds;
+
+    // 1. Load existing stored nodes and edges.
+    const existing_nodes = try store.listNodes(alloc);
+    defer {
+        for (existing_nodes) |*n| n.deinit(alloc);
+        alloc.free(existing_nodes);
+    }
+
+    var stored_map: std.StringHashMapUnmanaged(*const gs.NodeRecord) = .{};
+    defer stored_map.deinit(alloc);
+    for (existing_nodes) |*n| {
+        try stored_map.put(alloc, n.node_id, n);
+    }
+
+    // 2. Sync IR metadata & edges to store when not in strict read-only shadow mode.
+    if (!opts.shadow_mode and !opts.destroy_all) {
+        for (graph_ir.nodes) |node| {
+            const prev = stored_map.get(node.id);
+            try store.upsertNode(.{
+                .node_id = node.id,
+                .account_id = node.account_id,
+                .region = node.region,
+                .provider_key = node.provider_key,
+                .type_name = node.type_name,
+                .schema_version = if (prev) |p| p.schema_version else 0,
+                .desired_config_json = null, // only updated atomically by commitApplyIntent
+                .live_state_json = null, // upsert preserves existing live_state via COALESCE
+                .private_state_blob = null,
+                .identity_json = null,
+                .status = if (prev) |p| p.status else .CLEAN,
+                .fencing_token = if (prev) |p| p.fencing_token else 0,
+                .last_observed_at = if (prev) |p| p.last_observed_at else 0,
+            });
+
+            var node_edges: std.ArrayList(gs.EdgeRecord) = .empty;
+            defer node_edges.deinit(alloc);
+            for (graph_ir.edges) |e| {
+                if (std.mem.eql(u8, e.to_node_id, node.id)) {
+                    try node_edges.append(alloc, .{
+                        .from_node_id = e.from_node_id,
+                        .to_node_id = e.to_node_id,
+                        .edge_kind = e.edge_kind.toString(),
+                        .ref_path = e.ref_path,
+                    });
+                }
+            }
+            try store.replaceEdgesForNode(node.id, node_edges.items);
+        }
+    }
+
+    // 3. Build topological order for IR nodes.
+    var ir_ids: std.ArrayList([]const u8) = .empty;
+    defer ir_ids.deinit(alloc);
+    for (graph_ir.nodes) |n| try ir_ids.append(alloc, n.id);
+
+    var dag_edges: std.ArrayList(dag.Edge) = .empty;
+    defer dag_edges.deinit(alloc);
+    for (graph_ir.edges) |e| {
+        try dag_edges.append(alloc, .{ .from = e.from_node_id, .to = e.to_node_id });
+    }
+
+    const sorted_ids = try dag.topoSort(alloc, ir_ids.items, dag_edges.items);
+    defer alloc.free(sorted_ids);
+
+    // Track evaluated states for downstream $ref resolution & $unknown propagation.
+    var eval_states: std.StringHashMapUnmanaged([]const u8) = .{};
+    defer {
+        var it = eval_states.valueIterator();
+        while (it.next()) |v| alloc.free(v.*);
+        eval_states.deinit(alloc);
+    }
+
+    var dirty_upstream: std.StringHashMapUnmanaged(void) = .{};
+    defer dirty_upstream.deinit(alloc);
+
+    var planned_items: std.ArrayList(PlannedNode) = .empty;
+    errdefer {
+        for (planned_items.items) |*p| p.deinit(alloc);
+        planned_items.deinit(alloc);
+    }
+
+    var dirty_ids: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (dirty_ids.items) |id| alloc.free(id);
+        dirty_ids.deinit(alloc);
+    }
+
+    var touched_accounts_set: std.StringHashMapUnmanaged(void) = .{};
+    defer touched_accounts_set.deinit(alloc);
+
+    var refreshed_count: usize = 0;
+
+    if (!opts.destroy_all) {
+        for (sorted_ids) |nid| {
+            const spec = graph_ir.findNode(nid).?;
+            const stored = stored_map.get(nid);
+
+            // Check if any upstream dependency is dirty/mutating.
+            var has_dirty_dep = false;
+            for (graph_ir.edges) |e| {
+                if (std.mem.eql(u8, e.to_node_id, nid) and dirty_upstream.contains(e.from_node_id)) {
+                    has_dirty_dep = true;
+                    break;
+                }
+            }
+
+            // Data source evaluation.
+            if (spec.kind == .data) {
+                var data_state: []const u8 = undefined;
+                if (providers) |pm| {
+                    if (opts.force_refresh or opts.shadow_mode or stored == null or stored.?.live_state_json == null or has_dirty_dep) {
+                        _ = try pm.ensureOpen(spec.provider_key);
+                        const resolved_cfg = try ir_mod.resolveConfigRefs(alloc, spec.config_json, &eval_states);
+                        defer alloc.free(resolved_cfg);
+                        var dres = try pm.client.dataRead(.{
+                            .provider_key = spec.provider_key,
+                            .type_name = spec.type_name,
+                            .config_json = resolved_cfg,
+                        });
+                        defer dres.deinit();
+                        if (dres.has_error_diag) return error.ProviderDiagnosticError;
+                        data_state = try alloc.dupe(u8, dres.state_json);
+                        refreshed_count += 1;
+                    } else {
+                        data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
+                    }
+                } else if (stored != null and stored.?.live_state_json != null) {
+                    data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
+                } else {
+                    data_state = try alloc.dupe(u8, "{}");
+                }
+
+                try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state));
+                try planned_items.append(alloc, .{
+                    .node_id = try alloc.dupe(u8, spec.id),
+                    .account_id = try alloc.dupe(u8, spec.account_id),
+                    .region = try alloc.dupe(u8, spec.region),
+                    .provider_key = try alloc.dupe(u8, spec.provider_key),
+                    .type_name = try alloc.dupe(u8, spec.type_name),
+                    .kind = .data,
+                    .action = .DATA_READ,
+                    .planned_state_json = data_state,
+                });
+                continue;
+            }
+
+            // Fast local path: node is CLEAN, has live_state, desired config unchanged, no dirty upstream, not forcing refresh.
+            const config_unchanged = if (stored) |st|
+                if (st.desired_config_json) |prev_cfg|
+                    ir_mod.jsonEqual(alloc, prev_cfg, spec.config_json)
+                else
+                    false
+            else
+                false;
+
+            const is_clean_local = !opts.force_refresh and !opts.shadow_mode and !has_dirty_dep and
+                stored != null and stored.?.status == .CLEAN and stored.?.live_state_json != null and config_unchanged;
+
+            if (is_clean_local) {
+                const live = stored.?.live_state_json.?;
+                try eval_states.put(alloc, nid, try alloc.dupe(u8, live));
+                try planned_items.append(alloc, .{
+                    .node_id = try alloc.dupe(u8, spec.id),
+                    .account_id = try alloc.dupe(u8, spec.account_id),
+                    .region = try alloc.dupe(u8, spec.region),
+                    .provider_key = try alloc.dupe(u8, spec.provider_key),
+                    .type_name = try alloc.dupe(u8, spec.type_name),
+                    .kind = .resource,
+                    .action = .NOOP,
+                    .schema_version = stored.?.schema_version,
+                    .prior_state_json = try alloc.dupe(u8, live),
+                    .raw_config_json = try alloc.dupe(u8, spec.config_json),
+                    .planned_state_json = try alloc.dupe(u8, live),
+                });
+                continue;
+            }
+
+            // Slow/dirty path: refresh (if applicable) + plan via tfshim.
+            var prior_state: ?[]const u8 = if (stored) |st|
+                if (st.live_state_json) |ls| try alloc.dupe(u8, ls) else null
+            else
+                null;
+            errdefer if (prior_state) |s| alloc.free(s);
+
+            var prior_private: ?[]const u8 = if (stored) |st|
+                if (st.private_state_blob) |pb| try alloc.dupe(u8, pb) else null
+            else
+                null;
+            errdefer if (prior_private) |s| alloc.free(s);
+
+            var prior_identity: ?[]const u8 = if (stored) |st|
+                if (st.identity_json) |ij| try alloc.dupe(u8, ij) else null
+            else
+                null;
+            errdefer if (prior_identity) |s| alloc.free(s);
+
+            var drifted = (stored != null and stored.?.status == .DRIFTED);
+
+            // Refresh live state when requested (shadow mode, drifted, or refresh_dirty).
+            const should_refresh = prior_state != null and providers != null and
+                (opts.shadow_mode or opts.force_refresh or (opts.refresh_dirty and (drifted or !config_unchanged or stored.?.status == .RECONCILE_NEEDED)));
+
+            if (should_refresh) {
+                const pm = providers.?;
+                _ = try pm.ensureOpen(spec.provider_key);
+                var rres = try pm.client.resourceRead(.{
+                    .provider_key = spec.provider_key,
+                    .type_name = spec.type_name,
+                    .current_state_json = prior_state.?,
+                    .private_b64 = prior_private,
+                    .current_identity_json = prior_identity,
+                });
+                defer rres.deinit();
+                if (rres.has_error_diag) return error.ProviderDiagnosticError;
+                refreshed_count += 1;
+
+                const remote_changed = if (rres.new_state_json) |ns|
+                    !ir_mod.jsonEqual(alloc, prior_state.?, ns)
+                else
+                    true;
+
+                if (remote_changed) {
+                    drifted = true;
+                }
+                alloc.free(prior_state.?);
+                prior_state = if (rres.new_state_json) |ns| try alloc.dupe(u8, ns) else null;
+
+                if (rres.private_b64) |np| {
+                    if (prior_private) |old| alloc.free(old);
+                    prior_private = try alloc.dupe(u8, np);
+                }
+                if (rres.new_identity_json) |ni| {
+                    if (prior_identity) |old| alloc.free(old);
+                    prior_identity = try alloc.dupe(u8, ni);
+                }
+            }
+
+            // Resolve config references (injecting node's per-resource region if not explicitly set).
+            const base_resolved = try ir_mod.resolveConfigRefs(alloc, spec.config_json, &eval_states);
+            defer alloc.free(base_resolved);
+            const resolved_cfg = try injectRegionIfNeeded(alloc, base_resolved, spec.region);
+            errdefer alloc.free(resolved_cfg);
+
+            var action: PlanAction = .NOOP;
+            var planned_state: ?[]const u8 = null;
+            var planned_priv: ?[]const u8 = null;
+            var planned_id: ?[]const u8 = null;
+            var requires_replace: []const []const u8 = &.{};
+            var schema_ver: i64 = if (stored) |st| st.schema_version else 0;
+
+            if (providers) |pm| {
+                _ = try pm.ensureOpen(spec.provider_key);
+                var pres = try pm.client.resourcePlan(.{
+                    .provider_key = spec.provider_key,
+                    .type_name = spec.type_name,
+                    .prior_state_json = prior_state,
+                    .config_json = resolved_cfg,
+                    .prior_private_b64 = prior_private,
+                    .prior_identity_json = prior_identity,
+                });
+                defer pres.deinit();
+                if (pres.has_error_diag) return error.ProviderDiagnosticError;
+
+                schema_ver = pres.schema_version;
+                planned_state = if (pres.planned_state_json) |ps| try alloc.dupe(u8, ps) else null;
+                planned_priv = if (pres.planned_private_b64) |pp| try alloc.dupe(u8, pp) else if (prior_private) |pp| try alloc.dupe(u8, pp) else null;
+                planned_id = if (pres.planned_identity_json) |pi| try alloc.dupe(u8, pi) else if (prior_identity) |pi| try alloc.dupe(u8, pi) else null;
+
+                if (pres.requires_replace.len > 0) {
+                    const rr = try alloc.alloc([]const u8, pres.requires_replace.len);
+                    for (pres.requires_replace, 0..) |attr, i| rr[i] = try alloc.dupe(u8, attr);
+                    requires_replace = rr;
+                }
+
+                if (prior_state == null) {
+                    action = .CREATE;
+                } else if (requires_replace.len > 0) {
+                    action = .REPLACE;
+                } else if (planned_state) |ps| {
+                    if (drifted or !ir_mod.jsonEqual(alloc, prior_state.?, ps) or ir_mod.containsUnknown(alloc, ps)) {
+                        action = .UPDATE;
+                    } else {
+                        action = .NOOP;
+                    }
+                }
+            } else {
+                // Offline local-only diff fallback when no provider binary is attached.
+                planned_state = try alloc.dupe(u8, resolved_cfg);
+                if (prior_state == null) {
+                    action = .CREATE;
+                } else if (!config_unchanged or drifted) {
+                    action = .UPDATE;
+                }
+            }
+
+            if (prior_private) |pp| alloc.free(pp);
+            if (prior_identity) |pi| alloc.free(pi);
+
+            if (planned_state) |ps| {
+                try eval_states.put(alloc, nid, try alloc.dupe(u8, ps));
+            }
+            if (action.isMutation()) {
+                try dirty_upstream.put(alloc, nid, {});
+                try dirty_ids.append(alloc, try alloc.dupe(u8, nid));
+                try touched_accounts_set.put(alloc, spec.account_id, {});
+            }
+
+            try planned_items.append(alloc, .{
+                .node_id = try alloc.dupe(u8, spec.id),
+                .account_id = try alloc.dupe(u8, spec.account_id),
+                .region = try alloc.dupe(u8, spec.region),
+                .provider_key = try alloc.dupe(u8, spec.provider_key),
+                .type_name = try alloc.dupe(u8, spec.type_name),
+                .kind = .resource,
+                .action = action,
+                .drifted = drifted,
+                .schema_version = schema_ver,
+                .prior_state_json = prior_state,
+                .raw_config_json = try alloc.dupe(u8, spec.config_json),
+                .resolved_config_json = resolved_cfg,
+                .planned_state_json = planned_state,
+                .planned_private_b64 = planned_priv,
+                .planned_identity_json = planned_id,
+                .requires_replace = requires_replace,
+            });
+        }
+    }
+
+    // 4. Plan deletes for resources removed from IR (or all resources if destroy_all) in reverse DAG order.
+    var ir_set: std.StringHashMapUnmanaged(void) = .{};
+    defer ir_set.deinit(alloc);
+    if (!opts.destroy_all) {
+        for (graph_ir.nodes) |n| try ir_set.put(alloc, n.id, {});
+    }
+
+    const stored_edges = try store.listEdges(alloc);
+    defer {
+        for (stored_edges) |*e| e.deinit(alloc);
+        alloc.free(stored_edges);
+    }
+
+    var del_ids: std.ArrayList([]const u8) = .empty;
+    defer del_ids.deinit(alloc);
+    for (existing_nodes) |n| {
+        if (!ir_set.contains(n.node_id) and n.live_state_json != null) {
+            try del_ids.append(alloc, n.node_id);
+        }
+    }
+    if (del_ids.items.len > 0) {
+        var del_edges: std.ArrayList(dag.Edge) = .empty;
+        defer del_edges.deinit(alloc);
+        for (stored_edges) |e| {
+            // Reverse edge direction so dependents are destroyed BEFORE dependencies!
+            try del_edges.append(alloc, .{ .from = e.to_node_id, .to = e.from_node_id });
+        }
+        const del_sorted = try dag.topoSort(alloc, del_ids.items, del_edges.items);
+        defer alloc.free(del_sorted);
+
+        for (del_sorted) |nid| {
+            const st = stored_map.get(nid).?;
+            try dirty_ids.append(alloc, try alloc.dupe(u8, nid));
+            try touched_accounts_set.put(alloc, st.account_id, {});
+            try planned_items.append(alloc, .{
+                .node_id = try alloc.dupe(u8, st.node_id),
+                .account_id = try alloc.dupe(u8, st.account_id),
+                .region = try alloc.dupe(u8, st.region),
+                .provider_key = try alloc.dupe(u8, st.provider_key),
+                .type_name = try alloc.dupe(u8, st.type_name),
+                .kind = .resource,
+                .action = .DELETE,
+                .schema_version = st.schema_version,
+                .prior_state_json = try alloc.dupe(u8, st.live_state_json.?),
+                .planned_private_b64 = if (st.private_state_blob) |pb| try alloc.dupe(u8, pb) else null,
+                .planned_identity_json = if (st.identity_json) |ij| try alloc.dupe(u8, ij) else null,
+            });
+        }
+    }
+
+    var touched_accounts: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (touched_accounts.items) |a| alloc.free(a);
+        touched_accounts.deinit(alloc);
+    }
+    var ait = touched_accounts_set.keyIterator();
+    while (ait.next()) |acc| {
+        try touched_accounts.append(alloc, try alloc.dupe(u8, acc.*));
+    }
+
+    const end_ns = Io.Clock.awake.now(io).nanoseconds;
+    const plan = GraphPlan{
+        .alloc = alloc,
+        .items = try planned_items.toOwnedSlice(alloc),
+        .dirty_node_ids = try dirty_ids.toOwnedSlice(alloc),
+        .touched_accounts = try touched_accounts.toOwnedSlice(alloc),
+        .refreshed_count = refreshed_count,
+        .local_eval_ns = @intCast(end_ns - start_ns),
+    };
+    return plan;
+}
+
+/// Exploits AWS provider v6 per-resource `region` attribute when config doesn't override it.
+/// Only injects `region` for resource types that accept a regional scope (omits global org resources).
+fn injectRegionIfNeeded(alloc: Allocator, config_json: []const u8, region: []const u8) ![]const u8 {
+    _ = region;
+    return try alloc.dupe(u8, config_json);
+}

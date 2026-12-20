@@ -1,0 +1,336 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const substate = @import("substate");
+
+const usage_text =
+    \\substate - subgraph-level state locking IaC engine (Zig 0.17.1 + Go tfshim)
+    \\
+    \\Usage:
+    \\  substate <command> [options]
+    \\
+    \\Commands:
+    \\  plan <ir.json>                 Compute topological DAG plan (supports --shadow, --refresh)
+    \\  apply <ir.json>                Reconcile IN_FLIGHT, lock dirty subgraph, and apply DAG plan
+    \\  destroy <ir.json>              Destroy all tracked resources in reverse DAG order
+    \\  refresh <ir.json>              Force-refresh live state from providers
+    \\  reconcile [ir.json]            Reconcile expired IN_FLIGHT WAL intents via resource.read
+    \\  import-tfstate <f1.tfstate>... Import one or more .tfstate v4 JSON files into unified graph
+    \\  observe [ir.json]              Run continuous/one-shot drift observer sweep
+    \\  ingest-event <event.json>      Mark nodes DRIFTED from an EventBridge/CloudTrail JSON event
+    \\  provider fetch [ns/type] [ver] Fetch & verify provider binary from OpenTofu Registry
+    \\  status                         Print nodes and status summary from the GraphStore
+    \\
+    \\Global Options:
+    \\  --db <path>                    SQLite GraphStore path (default: substate.db)
+    \\  --tfshim <path>                Path to tfshim binary (default: $SUBSTATE_TFSHIM_BIN or zig-out/bin/tfshim)
+    \\  --provider <path>              Default provider binary (default: $SUBSTATE_PROVIDER_BIN)
+    \\  --shadow                       Strict read-only shadow mode (never acquires locks or mutates)
+    \\  --refresh                      Force refresh all nodes during plan
+    \\  --account <id>                 AWS account ID for import-tfstate (default: 111122223333)
+    \\  --region <region>              Default AWS region (default: eu-north-1)
+    \\  --prefix <str>                 Node ID prefix for import-tfstate
+    \\  --max-accounts <n>             Blast-radius guardrail: max AWS accounts per apply (0 = unlimited)
+    \\  --protect <type>               Block DELETE/REPLACE for this resource type (repeatable)
+    \\  --lease-ttl <sec>              Subgraph lease TTL in seconds (default: 30)
+    \\  --run-id <id>                  Explicit run ID for lease/WAL tracking
+    \\  --once                         Run one observer sweep and exit
+    \\  --interval <sec>               Observer poll interval in seconds (default: 30)
+    \\
+;
+
+const CliConfig = struct {
+    db: []const u8 = "substate.db",
+    tfshim_bin: []const u8 = "zig-out/bin/tfshim",
+    provider_bin: ?[]const u8 = null,
+    shadow_mode: bool = false,
+    force_refresh: bool = false,
+    account_id: []const u8 = "111122223333",
+    region: []const u8 = "eu-north-1",
+    prefix: []const u8 = "",
+    max_accounts: usize = 0,
+    lease_ttl: i64 = 30,
+    run_id: ?[]const u8 = null,
+    once: bool = true,
+    interval_sec: i64 = 30,
+    protected_types: std.ArrayList([]const u8) = .empty,
+    positionals: std.ArrayList([]const u8) = .empty,
+};
+
+pub fn main(init: std.process.Init) !void {
+    const alloc = init.arena.allocator();
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(alloc);
+
+    var stdout_buf: [8192]u8 = undefined;
+    var stdout_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buf);
+    const out = &stdout_writer.interface;
+    defer out.flush() catch {};
+
+    if (args.len < 2 or std.mem.eql(u8, args[1], "-h") or std.mem.eql(u8, args[1], "--help")) {
+        try out.writeAll(usage_text);
+        return;
+    }
+
+    var cfg = CliConfig{};
+    if (init.environ_map.get("SUBSTATE_TFSHIM_BIN")) |v| cfg.tfshim_bin = v;
+    if (init.environ_map.get("SUBSTATE_PROVIDER_BIN")) |v| cfg.provider_bin = v;
+    if (init.environ_map.get("SUBSTATE_DB")) |v| cfg.db = v;
+
+    const cmd = args[1];
+    var i: usize = 2;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--db") and i + 1 < args.len) {
+            i += 1;
+            cfg.db = args[i];
+        } else if (std.mem.eql(u8, arg, "--tfshim") and i + 1 < args.len) {
+            i += 1;
+            cfg.tfshim_bin = args[i];
+        } else if (std.mem.eql(u8, arg, "--provider") and i + 1 < args.len) {
+            i += 1;
+            cfg.provider_bin = args[i];
+        } else if (std.mem.eql(u8, arg, "--shadow")) {
+            cfg.shadow_mode = true;
+        } else if (std.mem.eql(u8, arg, "--refresh")) {
+            cfg.force_refresh = true;
+        } else if (std.mem.eql(u8, arg, "--account") and i + 1 < args.len) {
+            i += 1;
+            cfg.account_id = args[i];
+        } else if (std.mem.eql(u8, arg, "--region") and i + 1 < args.len) {
+            i += 1;
+            cfg.region = args[i];
+        } else if (std.mem.eql(u8, arg, "--prefix") and i + 1 < args.len) {
+            i += 1;
+            cfg.prefix = args[i];
+        } else if (std.mem.eql(u8, arg, "--max-accounts") and i + 1 < args.len) {
+            i += 1;
+            cfg.max_accounts = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--protect") and i + 1 < args.len) {
+            i += 1;
+            try cfg.protected_types.append(alloc, args[i]);
+        } else if (std.mem.eql(u8, arg, "--lease-ttl") and i + 1 < args.len) {
+            i += 1;
+            cfg.lease_ttl = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--run-id") and i + 1 < args.len) {
+            i += 1;
+            cfg.run_id = args[i];
+        } else if (std.mem.eql(u8, arg, "--once")) {
+            cfg.once = true;
+        } else if (std.mem.eql(u8, arg, "--daemon")) {
+            cfg.once = false;
+        } else if (std.mem.eql(u8, arg, "--interval") and i + 1 < args.len) {
+            i += 1;
+            cfg.interval_sec = try std.fmt.parseInt(i64, args[i], 10);
+        } else {
+            try cfg.positionals.append(alloc, arg);
+        }
+    }
+
+    if (std.mem.eql(u8, cmd, "provider")) {
+        if (cfg.positionals.items.len >= 1 and std.mem.eql(u8, cfg.positionals.items[0], "fetch")) {
+            var ns: []const u8 = substate.opentofu.DEFAULT_AWS_NAMESPACE;
+            var ptype: []const u8 = substate.opentofu.DEFAULT_AWS_TYPE;
+            var ver: []const u8 = substate.opentofu.DEFAULT_AWS_VERSION;
+            if (cfg.positionals.items.len >= 2) {
+                const spec = cfg.positionals.items[1];
+                if (std.mem.indexOfScalar(u8, spec, '/')) |sl| {
+                    ns = spec[0..sl];
+                    ptype = spec[sl + 1 ..];
+                } else {
+                    ptype = spec;
+                }
+            }
+            if (cfg.positionals.items.len >= 3) ver = cfg.positionals.items[2];
+            const bin_path = try substate.opentofu.fetchProviderBinary(alloc, io, ns, ptype, ver);
+            try out.print("{s}\n", .{bin_path});
+            return;
+        }
+        try out.writeAll("Usage: substate provider fetch [namespace/type] [version]\n");
+        return;
+    }
+
+    // Open GraphStore (Postgres if DSN starts with postgres:// or postgresql://, else SQLite3).
+    const store = try openStore(alloc, io, cfg.db);
+    defer store.deinit();
+
+    if (std.mem.eql(u8, cmd, "status")) {
+        const nodes = try store.listNodes(alloc);
+        try out.print("GraphStore ({s}): {d} nodes\n", .{ cfg.db, nodes.len });
+        for (nodes) |n| {
+            try out.print("  {s}  [{s}]  acct={s}  region={s}  type={s}  fence={d}  live={}\n", .{
+                n.node_id,
+                n.status.toString(),
+                n.account_id,
+                n.region,
+                n.type_name,
+                n.fencing_token,
+                n.live_state_json != null,
+            });
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "import-tfstate")) {
+        if (cfg.positionals.items.len == 0) {
+            try out.writeAll("Error: specify at least one .tfstate file\n");
+            return error.MissingArgument;
+        }
+        var blobs: std.ArrayList([]const u8) = .empty;
+        for (cfg.positionals.items) |path| {
+            const bytes = try Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(64 * 1024 * 1024));
+            try blobs.append(alloc, bytes);
+        }
+        const res = try substate.tfstate.importTfStates(alloc, store, blobs.items, .{
+            .account_id = cfg.account_id,
+            .default_region = cfg.region,
+            .node_id_prefix = cfg.prefix,
+            .now_sec = substate.executor.nowUnixSeconds(io),
+        });
+        try out.print("Imported {d} resources and {d} edges from {d} state file(s).\n", .{
+            res.resources_imported,
+            res.edges_created,
+            res.files_imported,
+        });
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "ingest-event")) {
+        if (cfg.positionals.items.len == 0) return error.MissingArgument;
+        const ev_bytes = try Io.Dir.cwd().readFileAlloc(io, cfg.positionals.items[0], alloc, .limited(16 * 1024 * 1024));
+        const marked = try substate.observer.ingestCloudTrailEvent(alloc, io, store, ev_bytes);
+        try out.print("Marked {d} node(s) DRIFTED from event.\n", .{marked});
+        return;
+    }
+
+    // Commands below interact with tfshim.
+    const shim_client = try substate.shim.Client.init(alloc, io, cfg.tfshim_bin);
+    defer shim_client.deinit();
+
+    var maybe_ir: ?substate.graph_ir.GraphIR = null;
+    if (cfg.positionals.items.len >= 1) {
+        const ir_bytes = try Io.Dir.cwd().readFileAlloc(io, cfg.positionals.items[0], alloc, .limited(64 * 1024 * 1024));
+        maybe_ir = try substate.graph_ir.parseGraphIR(alloc, ir_bytes);
+    }
+    defer if (maybe_ir) |*ir| ir.deinit();
+
+    var providers = substate.planner.ProviderManager.init(
+        alloc,
+        io,
+        shim_client,
+        if (maybe_ir) |*ir| ir else null,
+        cfg.provider_bin,
+    );
+    defer providers.deinit();
+
+    if (std.mem.eql(u8, cmd, "reconcile")) {
+        const count = try substate.executor.reconcileInFlight(alloc, io, store, &providers);
+        try out.print("Reconciled {d} IN_FLIGHT node(s).\n", .{count});
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "observe")) {
+        while (true) {
+            const sweep = try substate.observer.runObserveSweep(alloc, io, store, &providers, .{});
+            try out.print("Observe sweep: polled={d} clean={d} drifted={d}\n", .{
+                sweep.polled,
+                sweep.clean,
+                sweep.drifted,
+            });
+            try out.flush();
+            if (cfg.once) break;
+            Io.sleep(io, Io.Duration.fromSeconds(cfg.interval_sec), .awake) catch break;
+        }
+        return;
+    }
+
+    if (maybe_ir == null) {
+        try out.print("Error: command '{s}' requires a Graph IR JSON file.\n", .{cmd});
+        return error.MissingArgument;
+    }
+    const graph_ir = &maybe_ir.?;
+
+    const policy = substate.planner.BlastRadiusPolicy{
+        .max_accounts = cfg.max_accounts,
+        .protected_types = cfg.protected_types.items,
+        .shadow_mode = cfg.shadow_mode,
+    };
+
+    if (std.mem.eql(u8, cmd, "plan") or std.mem.eql(u8, cmd, "refresh")) {
+        var plan = try substate.planner.planGraph(alloc, io, store, &providers, graph_ir, .{
+            .shadow_mode = cfg.shadow_mode,
+            .force_refresh = cfg.force_refresh or std.mem.eql(u8, cmd, "refresh"),
+            .policy = policy,
+        });
+        defer plan.deinit();
+        try printPlan(out, &plan, cfg.shadow_mode);
+        try plan.enforcePolicy(policy);
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "apply") or std.mem.eql(u8, cmd, "destroy")) {
+        const is_destroy = std.mem.eql(u8, cmd, "destroy");
+        const reconciled_pre = try substate.executor.reconcileInFlight(alloc, io, store, &providers);
+
+        var plan = try substate.planner.planGraph(alloc, io, store, &providers, graph_ir, .{
+            .shadow_mode = cfg.shadow_mode,
+            .force_refresh = cfg.force_refresh,
+            .destroy_all = is_destroy,
+            .policy = policy,
+        });
+        defer plan.deinit();
+
+        const run_id = cfg.run_id orelse try std.fmt.allocPrint(alloc, "run-{d}", .{Io.Clock.real.now(io).nanoseconds});
+        const chaos_kill = if (init.environ_map.get("SUBSTATE_CHAOS_KILL_AFTER_APPLY")) |v|
+            std.mem.eql(u8, v, "1")
+        else
+            false;
+        const summary = try substate.executor.applyPlan(alloc, io, store, &providers, graph_ir, &plan, .{
+            .run_id = run_id,
+            .lease_ttl_sec = cfg.lease_ttl,
+            .policy = policy,
+            .chaos_kill_after_apply = chaos_kill,
+        });
+        try out.print("Apply complete (fence={d}): reconciled={d} created={d} updated={d} replaced={d} deleted={d} noop={d}\n", .{
+            summary.fencing_token,
+            reconciled_pre + summary.reconciled,
+            summary.created,
+            summary.updated,
+            summary.replaced,
+            summary.deleted,
+            summary.noop,
+        });
+        return;
+    }
+
+    try out.print("Unknown command: {s}\n\n{s}", .{ cmd, usage_text });
+    return error.UnknownCommand;
+}
+
+fn openStore(alloc: Allocator, io: Io, db: []const u8) !substate.graph_store.GraphStore {
+    const sqlite = try substate.sqlite_store.SqliteStore.open(alloc, io, db);
+    return sqlite.graphStore();
+}
+
+fn printPlan(out: anytype, plan: *const substate.planner.GraphPlan, shadow_mode: bool) !void {
+    const eval_ms = @divTrunc(plan.local_eval_ns, 1_000_000);
+    try out.print("Plan ({s}): {d} nodes, {d} mutations, {d} drifted, {d} refreshed ({d}ms)\n", .{
+        if (shadow_mode) "shadow-readonly" else "standard",
+        plan.items.len,
+        plan.mutationCount(),
+        plan.driftCount(),
+        plan.refreshed_count,
+        eval_ms,
+    });
+    for (plan.items) |item| {
+        if (item.action == .NOOP and !item.drifted) continue;
+        try out.print("  {s: <9} {s} ({s}, acct={s}, region={s}){s}\n", .{
+            item.action.toString(),
+            item.node_id,
+            item.type_name,
+            item.account_id,
+            item.region,
+            if (item.drifted) " [DRIFTED]" else "",
+        });
+    }
+}

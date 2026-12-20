@@ -1,0 +1,195 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"github.com/zclconf/go-cty/cty"
+)
+
+func TestCodecUnknownSentinelRoundTrip(t *testing.T) {
+	ty := cty.Object(map[string]cty.Type{
+		"bucket": cty.String,
+		"id":     cty.String,
+		"tags":   cty.Map(cty.String),
+		"count":  cty.Number,
+	})
+	input := map[string]any{
+		"bucket": "my-bucket",
+		"id":     map[string]any{"$unknown": true},
+		"tags":   map[string]any{"env": "prod"},
+		"count":  json.Number("42"),
+	}
+	mp, err := EncodeMsgPack(input, ty)
+	if err != nil {
+		t.Fatalf("EncodeMsgPack: %v", err)
+	}
+	decoded, err := DecodeMsgPack(mp, ty)
+	if err != nil {
+		t.Fatalf("DecodeMsgPack: %v", err)
+	}
+	m, ok := decoded.(map[string]any)
+	if !ok {
+		t.Fatalf("expected map, got %T", decoded)
+	}
+	if m["bucket"] != "my-bucket" {
+		t.Fatalf("bucket mismatch: %v", m["bucket"])
+	}
+	if !IsUnknownSentinel(m["id"]) {
+		t.Fatalf("expected id to be $unknown sentinel, got %#v", m["id"])
+	}
+	if m["count"] != int64(42) {
+		t.Fatalf("count mismatch: %#v", m["count"])
+	}
+}
+
+func TestProviderPoolV5AndV6EndToEnd(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "testprovider")
+	build := exec.Command("go", "build", "-o", bin, "./cmd/testprovider")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build testprovider: %v\n%s", err, string(out))
+	}
+
+	for _, proto := range []int{5, 6} {
+		t.Run("protocol_v"+string(rune('0'+proto)), func(t *testing.T) {
+			stateFile := filepath.Join(tmp, "cloud.json")
+			pool := NewProviderPool()
+			ctx := context.Background()
+			defer pool.CloseAll(ctx)
+
+			openRes, err := pool.Open(ctx, OpenParams{
+				ProviderKey: "aws:test",
+				BinaryPath:  bin,
+				Args:        []string{"-protocol", string(rune('0' + proto))},
+				Config: map[string]any{
+					"region":     "eu-north-1",
+					"account_id": "111122223333",
+					"state_file": stateFile,
+				},
+			})
+			if err != nil {
+				t.Fatalf("Open(v%d): %v", proto, err)
+			}
+			if openRes.ProtocolVersion != proto {
+				t.Fatalf("got protocol %d, want %d", openRes.ProtocolVersion, proto)
+			}
+
+			// 1. data.read
+			dataRes, err := pool.DataRead(ctx, DataReadParams{
+				ProviderKey: "aws:test",
+				TypeName:    "aws_organizations_organization",
+				Config:      map[string]any{},
+			})
+			if err != nil {
+				t.Fatalf("DataRead(v%d): %v", proto, err)
+			}
+			dataMap := dataRes.State.(map[string]any)
+			if dataMap["id"] != "o-example" {
+				t.Fatalf("unexpected org id: %#v", dataMap["id"])
+			}
+
+			// 2. resource.plan (create)
+			cfg := map[string]any{
+				"bucket": "substate-demo-bucket",
+				"region": "eu-west-1",
+				"tags":   map[string]any{"env": "sandbox"},
+			}
+			planRes, err := pool.ResourcePlan(ctx, ResourcePlanParams{
+				ProviderKey: "aws:test",
+				TypeName:    "aws_s3_bucket",
+				PriorState:  nil,
+				Config:      cfg,
+			})
+			if err != nil {
+				t.Fatalf("ResourcePlan(v%d): %v", proto, err)
+			}
+			plannedMap := planRes.PlannedState.(map[string]any)
+			if !IsUnknownSentinel(plannedMap["id"]) {
+				t.Fatalf("expected planned id to be $unknown, got %#v", plannedMap["id"])
+			}
+
+			// 3. resource.apply (create)
+			applyRes, err := pool.ResourceApply(ctx, ResourceApplyParams{
+				ProviderKey:     "aws:test",
+				TypeName:        "aws_s3_bucket",
+				PriorState:      nil,
+				PlannedState:    planRes.PlannedState,
+				Config:          cfg,
+				PlannedPrivate:  planRes.PlannedPrivate,
+				PlannedIdentity: planRes.PlannedIdentity,
+			})
+			if err != nil {
+				t.Fatalf("ResourceApply(v%d): %v", proto, err)
+			}
+			newState := applyRes.NewState.(map[string]any)
+			if newState["id"] != "substate-demo-bucket" {
+				t.Fatalf("unexpected bucket id: %#v", newState["id"])
+			}
+			if applyRes.Private == "" {
+				t.Fatalf("expected non-empty Private bytes")
+			}
+			if applyRes.NewIdentity == nil {
+				t.Fatalf("expected non-nil NewIdentity")
+			}
+
+			// 4. resource.read
+			readRes, err := pool.ResourceRead(ctx, ResourceReadParams{
+				ProviderKey:     "aws:test",
+				TypeName:        "aws_s3_bucket",
+				CurrentState:    applyRes.NewState,
+				Private:         applyRes.Private,
+				CurrentIdentity: applyRes.NewIdentity,
+			})
+			if err != nil {
+				t.Fatalf("ResourceRead(v%d): %v", proto, err)
+			}
+			readMap := readRes.NewState.(map[string]any)
+			if readMap["arn"] != "arn:aws:s3:::substate-demo-bucket" {
+				t.Fatalf("unexpected arn: %#v", readMap["arn"])
+			}
+
+			// 5. resource.apply (destroy)
+			delPlan, err := pool.ResourcePlan(ctx, ResourcePlanParams{
+				ProviderKey: "aws:test",
+				TypeName:    "aws_s3_bucket",
+				PriorState:  readRes.NewState,
+				Config:      nil,
+			})
+			if err != nil {
+				t.Fatalf("ResourcePlan destroy(v%d): %v", proto, err)
+			}
+			delApply, err := pool.ResourceApply(ctx, ResourceApplyParams{
+				ProviderKey:  "aws:test",
+				TypeName:     "aws_s3_bucket",
+				PriorState:   readRes.NewState,
+				PlannedState: delPlan.PlannedState,
+				Config:       nil,
+			})
+			if err != nil {
+				t.Fatalf("ResourceApply destroy(v%d): %v", proto, err)
+			}
+			if delApply.NewState != nil {
+				t.Fatalf("expected nil state after destroy, got %#v", delApply.NewState)
+			}
+		})
+	}
+}
+
+func TestJSONRPCMultiplexedDispatch(t *testing.T) {
+	var out bytes.Buffer
+	srv := NewServer(&out)
+	in := bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"provider.close","params":{"provider_key":"*"}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"unknown.method","params":{}}` + "\n")
+	if err := srv.Serve(context.Background(), in); err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	lines := bytes.Split(bytes.TrimSpace(out.Bytes()), []byte("\n"))
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 responses, got %d: %s", len(lines), out.String())
+	}
+}

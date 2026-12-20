@@ -1,0 +1,15 @@
+.{
+    .name = .substate,
+    .version = "0.1.0",
+    .fingerprint = 0xd9203d215ab472a1,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tfshim",
+        "LICENSE",
+        "README.md",
+    },
+}

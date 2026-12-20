@@ -1,0 +1,37 @@
+{
+  "ir_version": 1,
+  "providers": {
+    "aws:sandbox": {
+      "binary": ".substate/providers/registry.opentofu.org/hashicorp/aws/6.75.0/linux_amd64/terraform-provider-aws",
+      "config": {
+        "region": "eu-north-1"
+      }
+    }
+  },
+  "nodes": [
+    {
+      "id": "sandbox/caller",
+      "kind": "data",
+      "account_id": "sandbox",
+      "region": "eu-north-1",
+      "provider_key": "aws:sandbox",
+      "type": "aws_caller_identity",
+      "config": {}
+    },
+    {
+      "id": "sandbox/s3/vertical-slice",
+      "account_id": "sandbox",
+      "region": "eu-north-1",
+      "provider_key": "aws:sandbox",
+      "type": "aws_s3_bucket",
+      "config": {
+        "bucket": "substate-sandbox-bucket-change-me",
+        "region": "eu-north-1",
+        "tags": {
+          "managed_by": "substate",
+          "phase": "vertical-slice"
+        }
+      }
+    }
+  ]
+}

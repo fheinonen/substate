@@ -2,3 +2,7 @@
 zig-out/
 zig-pkg/
 *.o
+*.db
+*.db-wal
+*.db-shm
+.substate/

@@ -1,0 +1,55 @@
+{
+  "ir_version": 1,
+  "providers": {
+    "aws:111122223333": {
+      "binary": "zig-out/bin/testprovider",
+      "args": ["-protocol", "6"],
+      "config": {
+        "region": "eu-north-1",
+        "account_id": "111122223333",
+        "state_file": ".substate/sandbox-cloud.json"
+      }
+    },
+    "aws:222233334444": {
+      "binary": "zig-out/bin/testprovider",
+      "args": ["-protocol", "6"],
+      "config": {
+        "region": "eu-west-1",
+        "account_id": "222233334444",
+        "state_file": ".substate/sandbox-cloud.json"
+      }
+    }
+  },
+  "nodes": [
+    {
+      "id": "org/root/main",
+      "kind": "data",
+      "account_id": "111122223333",
+      "region": "eu-north-1",
+      "type": "aws_organizations_organization",
+      "config": {}
+    },
+    {
+      "id": "org/ou/prod-workloads",
+      "account_id": "111122223333",
+      "region": "eu-north-1",
+      "type": "aws_organizations_organizational_unit",
+      "config": {
+        "name": "prod-workloads",
+        "parent_id": { "$ref": "org/root/main", "attr": "roots[0].id" },
+        "tags": { "domain": "landing-zone" }
+      }
+    },
+    {
+      "id": "workload/s3/artifacts",
+      "account_id": "222233334444",
+      "region": "eu-west-1",
+      "type": "aws_s3_bucket",
+      "config": {
+        "bucket": "substate-sandbox-artifacts",
+        "region": "eu-west-1",
+        "tags": { "env": "sandbox" }
+      }
+    }
+  ]
+}
