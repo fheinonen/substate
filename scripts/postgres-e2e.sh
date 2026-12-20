@@ -19,7 +19,16 @@ REPO_ROOT="$(pwd)"
 WORK_DIR="$(mktemp -d /tmp/substate-pg-e2e-XXXXXX)"
 CONTAINER_NAME="substate-pg-e2e-$$"
 PG_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
-PG_URL="postgres://substate:substate-test-pw@127.0.0.1:${PG_PORT}/substate"
+TLS_DIR="${WORK_DIR}/tls"
+mkdir -p "$TLS_DIR"
+openssl req -x509 -nodes -newkey rsa:2048 \
+  -keyout "${TLS_DIR}/server.key" \
+  -out "${TLS_DIR}/server.crt" \
+  -subj "/CN=localhost" \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+  -days 1 >/dev/null 2>&1
+chmod 644 "${TLS_DIR}/server.crt" "${TLS_DIR}/server.key"
+PG_URL="postgres://substate:substate-test-pw@127.0.0.1:${PG_PORT}/substate?sslmode=verify-full&sslrootcert=${TLS_DIR}/server.crt&pool_max=4"
 SOCK_PATH="${WORK_DIR}/tfshim.sock"
 CLOUD_FILE="${WORK_DIR}/cloud.json"
 DAEMON_PID=""
@@ -37,16 +46,19 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "=== 1. Starting ephemeral PostgreSQL 16 (SCRAM-SHA-256 auth) on 127.0.0.1:${PG_PORT} ==="
+echo "=== 1. Starting ephemeral PostgreSQL 16 (TLS + SCRAM-SHA-256) on 127.0.0.1:${PG_PORT} ==="
 docker run -d --rm \
   --name "$CONTAINER_NAME" \
   -p "127.0.0.1:${PG_PORT}:5432" \
+  -v "${TLS_DIR}:/tls:ro" \
   -e POSTGRES_USER=substate \
   -e POSTGRES_PASSWORD=substate-test-pw \
   -e POSTGRES_DB=substate \
   -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
   -e POSTGRES_INITDB_ARGS="--auth-host=scram-sha-256" \
-  postgres:16-alpine >/dev/null
+  --entrypoint sh \
+  postgres:16-alpine \
+  -c 'mkdir -p /tmp/pg_ssl && cp /tls/server.crt /tls/server.key /tmp/pg_ssl/ && chown postgres:postgres /tmp/pg_ssl/server.crt /tmp/pg_ssl/server.key && chmod 600 /tmp/pg_ssl/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/pg_ssl/server.crt -c ssl_key_file=/tmp/pg_ssl/server.key' >/dev/null
 
 for _ in $(seq 1 40); do
   if docker exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -p 5432 -U substate -d substate >/dev/null 2>&1; then
@@ -55,9 +67,9 @@ for _ in $(seq 1 40); do
   sleep 0.5
 done
 docker exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -p 5432 -U substate -d substate >/dev/null
-echo "PostgreSQL 16 ready (SCRAM-SHA-256)."
+echo "PostgreSQL 16 ready (TLS + SCRAM-SHA-256)."
 
-echo "=== 2. Running pure-Zig PostgresStore integration tests (SCRAM-SHA-256, CTE locks, Zombie Writer) ==="
+echo "=== 2. Running libpq PostgresStore integration tests (TLS verify-full, pool_max=4, CTE locks, Zombie Writer) ==="
 zig build test "-Dpg-url=${PG_URL}" --summary all
 
 echo "=== 3. Starting warm tfshim Unix-socket daemon (SUBSTATE_MAX_OPEN_PROVIDERS=4) ==="
@@ -70,7 +82,7 @@ done
 [[ -S "$SOCK_PATH" ]]
 
 # Clear tables after Zig integration test before CLI workflow.
-docker exec "$CONTAINER_NAME" psql -U substate -d substate -c "TRUNCATE nodes, edges, wal_intents, leases;" >/dev/null
+docker exec "$CONTAINER_NAME" psql -U substate -d substate -c "TRUNCATE nodes, edges, wal_intents, leases, idempotency_keys;" >/dev/null
 
 SUBSTATE="${REPO_ROOT}/zig-out/bin/substate"
 TESTPROV="${REPO_ROOT}/zig-out/bin/testprovider"

@@ -138,16 +138,30 @@ if grep -q "injected_rpc_failures=0" <<<"$OUT_CHAOS"; then
   exit 1
 fi
 
-echo "=== 4. [SQLite -> Boring Single PostgreSQL 16] One-shot migrate + bit-for-bit SHA-256 parity ==="
+echo "=== 4. [SQLite -> Boring Single PostgreSQL 16] One-shot migrate + bit-for-bit SHA-256 parity + migrated replay + export-tfstate ==="
 MIG_OUT="$("$SUBSTATE" migrate --from "$SQLITE_DB" --to "$PG_URL")"
 echo "$MIG_OUT"
 grep -q "IN_SYNC" <<<"$MIG_OUT"
+grep -q "idempotency_keys=1" <<<"$MIG_OUT"
 
 "$SUBSTATE" migrate verify --from "$SQLITE_DB" --to "$PG_URL"
 
-PLAN_PG="$("$SUBSTATE" plan --db "$PG_URL" --tfshim-socket "$SOCK_PATH" "${WORK_DIR}/ir-v2.json")"
+# Verify Stripe idempotency replay survives SQLite -> Postgres migration (R-11)!
+PG_REPLAY="$("$SUBSTATE" apply --db "$PG_URL" --tfshim-socket "$SOCK_PATH" --rollout by-env --idempotency-key "rel-2026-001" --metrics-out "${WORK_DIR}/sli.jsonl" "${WORK_DIR}/ir-v1.json")"
+echo "$PG_REPLAY"
+grep -q "IDEMPOTENT REPLAY" <<<"$PG_REPLAY"
+grep -q '"replayed":true' "${WORK_DIR}/sli.jsonl"
+
+# Verify export-tfstate rollback escape hatch round-trips cleanly (R-12)!
+"$SUBSTATE" export-tfstate --db "$PG_URL" --out "${WORK_DIR}/rollback.tfstate"
+"$SUBSTATE" import-tfstate --db "${WORK_DIR}/rollback.db" "${WORK_DIR}/rollback.tfstate"
+ROLLBACK_STATUS="$("$SUBSTATE" status --db "${WORK_DIR}/rollback.db")"
+grep -q "6 nodes" <<<"$ROLLBACK_STATUS"
+
+PLAN_PG="$("$SUBSTATE" plan --db "$PG_URL" --tfshim-socket "$SOCK_PATH" --metrics-out "${WORK_DIR}/plan.prom" "${WORK_DIR}/ir-v2.json")"
 echo "$PLAN_PG"
 grep -q "6 nodes, 0 mutations, 0 drifted, 0 refreshed" <<<"$PLAN_PG"
+grep -q 'substate_run_success{command="plan",outcome="success"} 1' "${WORK_DIR}/plan.prom"
 
 "$SUBSTATE" destroy --db "$PG_URL" --tfshim-socket "$SOCK_PATH" "${WORK_DIR}/ir-v2.json"
 

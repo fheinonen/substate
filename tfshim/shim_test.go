@@ -486,7 +486,7 @@ func TestProviderPoolConcurrentOpenAndDeadRespawn(t *testing.T) {
 	inst2.inFlight.Add(1)
 	stopped := make(chan struct{})
 	go func() {
-		stopInstance(ctx, inst2)
+		stopInstance(ctx, inst2, false)
 		close(stopped)
 	}()
 	time.Sleep(80 * time.Millisecond)
@@ -500,6 +500,51 @@ func TestProviderPoolConcurrentOpenAndDeadRespawn(t *testing.T) {
 	case <-stopped:
 	case <-time.After(3 * time.Second):
 		t.Fatalf("stopInstance did not complete after inFlight drained")
+	}
+}
+
+func TestProviderPoolMaxOpenWithConcurrentDistinctOpens(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "testprovider")
+	cmd := exec.Command("go", "build", "-o", bin, "./cmd/testprovider")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build testprovider: %v\n%s", err, string(out))
+	}
+
+	pool := NewProviderPool()
+	pool.maxOpen = 2
+	defer pool.CloseAll(context.Background())
+
+	ctx := context.Background()
+	keys := []string{"aws:acct-1", "aws:acct-2", "aws:acct-3", "aws:acct-4"}
+	var wg sync.WaitGroup
+	errs := make(chan error, len(keys))
+	for _, k := range keys {
+		wg.Add(1)
+		go func(pk string) {
+			defer wg.Done()
+			_, err := pool.Open(ctx, OpenParams{
+				ProviderKey: pk,
+				BinaryPath:  bin,
+				Args:        []string{"-protocol=6"},
+				Config:      map[string]any{"region": "eu-north-1"},
+			})
+			if err != nil {
+				errs <- err
+			}
+		}(k)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent distinct Open failed: %v", err)
+	}
+
+	pool.mu.RLock()
+	openCount := len(pool.instances)
+	pool.mu.RUnlock()
+	if openCount > 2 {
+		t.Fatalf("expected pool to respect maxOpen=2 across concurrent distinct opens, got %d", openCount)
 	}
 }
 

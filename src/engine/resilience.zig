@@ -254,7 +254,10 @@ pub fn buildRolloutWaves(
             for (rev_edges) |e| {
                 const dep = id_to_idx.get(e.from) orelse continue;
                 const upstream = id_to_idx.get(e.to) orelse continue;
-                if (muts.items[upstream].action == .DELETE) {
+                const upstream_node = muts.items[upstream];
+                const upstream_destroys = upstream_node.action == .DELETE or
+                    (upstream_node.action == .REPLACE and upstream_node.prior_state_json != null);
+                if (upstream_destroys) {
                     if (wave_of[upstream] < wave_of[dep]) {
                         wave_of[upstream] = wave_of[dep];
                         changed = true;

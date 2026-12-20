@@ -160,7 +160,7 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (res *OpenRe
 		if existing, ok := p.instances[params.ProviderKey]; ok {
 			if !existing.isAlive() {
 				delete(p.instances, params.ProviderKey)
-				go stopInstance(context.Background(), existing)
+				go stopInstance(context.Background(), existing, true)
 			} else if existing.binaryPath == params.BinaryPath && (!existing.schemaOnly || params.SchemaOnly) {
 				existing.lastUsed.Store(time.Now().UnixNano())
 				reuse := &OpenResult{
@@ -202,7 +202,7 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (res *OpenRe
 		close(call.done)
 	}()
 
-	p.evictIdleLRUIfNeeded(ctx)
+	p.evictIdleLRUIfNeeded(ctx, params.ProviderKey)
 
 	cmd := exec.Command(params.BinaryPath, params.Args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
@@ -276,12 +276,19 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (res *OpenRe
 		replaced = prev
 	}
 	p.instances[params.ProviderKey] = inst
+	if p.opening[params.ProviderKey] == call {
+		delete(p.opening, params.ProviderKey)
+	}
 	p.mu.Unlock()
 
 	if replaced != nil {
-		// Drain in-flight RPCs on the replaced instance before stopping it.
-		go stopInstance(context.Background(), replaced)
+		// Drain all active in-flight RPCs (including long-running ResourceApply calls) before stopping.
+		go stopInstance(context.Background(), replaced, false)
 	}
+
+	// Re-enforce maxOpen after insert so concurrent cold-start opens across distinct keys
+	// immediately converge to <= maxOpen idle instances.
+	p.evictIdleLRUIfNeeded(ctx, params.ProviderKey)
 
 	return &OpenResult{
 		ProviderKey:     inst.Key,
@@ -292,7 +299,7 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (res *OpenRe
 	}, nil
 }
 
-func (p *ProviderPool) evictIdleLRUIfNeeded(ctx context.Context) {
+func (p *ProviderPool) evictIdleLRUIfNeeded(ctx context.Context, protectKey string) {
 	p.mu.Lock()
 	var victims []*ProviderInstance
 	// Always reap any exited/dead provider instances first.
@@ -304,12 +311,14 @@ func (p *ProviderPool) evictIdleLRUIfNeeded(ctx context.Context) {
 		}
 	}
 	if p.maxOpen > 0 {
-		for len(p.instances) >= p.maxOpen {
+		// Account for both currently open instances AND concurrent distinct-key opens in flight
+		// (`len(p.opening)` already includes the caller's slot before insert) so we stay within maxOpen.
+		for len(p.instances)+len(p.opening) > p.maxOpen {
 			var oldestKey string
 			var oldestInst *ProviderInstance
 			var oldestTs int64 = 1<<63 - 1
 			for k, inst := range p.instances {
-				if inst.inFlight.Load() > 0 {
+				if k == protectKey || inst.inFlight.Load() > 0 {
 					continue
 				}
 				ts := inst.lastUsed.Load()
@@ -320,7 +329,7 @@ func (p *ProviderPool) evictIdleLRUIfNeeded(ctx context.Context) {
 				}
 			}
 			if oldestInst == nil {
-				break // all open providers are actively serving RPCs
+				break // all other open providers are actively serving RPCs
 			}
 			oldestInst.draining.Store(true)
 			delete(p.instances, oldestKey)
@@ -331,7 +340,7 @@ func (p *ProviderPool) evictIdleLRUIfNeeded(ctx context.Context) {
 
 	for _, v := range victims {
 		p.evictions.Add(1)
-		stopInstance(ctx, v)
+		stopInstance(ctx, v, true)
 	}
 }
 
@@ -511,7 +520,7 @@ func (p *ProviderPool) acquire(ctx context.Context, key string) (*ProviderInstan
 			if cur, exists := p.instances[key]; exists && cur == inst {
 				cur.draining.Store(true)
 				delete(p.instances, key)
-				go stopInstance(context.Background(), cur)
+				go stopInstance(context.Background(), cur, true)
 			}
 			p.mu.Unlock()
 		}
@@ -968,7 +977,7 @@ func (p *ProviderPool) Close(ctx context.Context, params CloseParams) (*CloseRes
 	if !ok {
 		return &CloseResult{Closed: []string{}}, nil
 	}
-	stopInstance(ctx, inst)
+	stopInstance(ctx, inst, false)
 	return &CloseResult{Closed: []string{params.ProviderKey}}, nil
 }
 
@@ -984,20 +993,28 @@ func (p *ProviderPool) CloseAll(ctx context.Context) []string {
 	p.instances = make(map[string]*ProviderInstance)
 	p.mu.Unlock()
 	for _, inst := range items {
-		stopInstance(ctx, inst)
+		stopInstance(ctx, inst, true)
 	}
 	return keys
 }
 
-func stopInstance(_ context.Context, inst *ProviderInstance) {
+func stopInstance(_ context.Context, inst *ProviderInstance, boundedDrain bool) {
 	if inst == nil {
 		return
 	}
 	inst.draining.Store(true)
-	// Wait briefly for any active in-flight RPCs to finish before killing the provider.
+	// Wait for active in-flight RPCs to finish before killing the provider.
+	// On live replacement/close (boundedDrain=false), never kill an active ResourceApply mid-flight
+	// at an arbitrary 5s cap; on process shutdown (boundedDrain=true), cap drain at 5s.
 	if inst.client == nil || !inst.client.Exited() {
 		deadline := time.Now().Add(5 * time.Second)
-		for inst.inFlight.Load() > 0 && time.Now().Before(deadline) {
+		for inst.inFlight.Load() > 0 {
+			if inst.client != nil && inst.client.Exited() {
+				break
+			}
+			if boundedDrain && !time.Now().Before(deadline) {
+				break
+			}
 			time.Sleep(10 * time.Millisecond)
 		}
 		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

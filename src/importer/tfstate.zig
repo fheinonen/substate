@@ -320,3 +320,306 @@ test "import multiple fragmented .tfstate files with private bytes, identity, an
     }
     try std.testing.expectEqual(@as(usize, 2), sub.len);
 }
+
+// ==================== R-12: Rollback / Escape Hatch (`export-tfstate`) ====================
+
+pub const ExportOptions = struct {
+    /// Optional AWS account ID filter (null = export all accounts).
+    account_id: ?[]const u8 = null,
+    /// Optional node ID prefix filter (stripped from exported Terraform addresses).
+    node_id_prefix: []const u8 = "",
+    terraform_version: []const u8 = "1.12.0",
+    serial: u64 = 1,
+    lineage: []const u8 = "substate-export-lineage",
+    provider_addr: []const u8 = "provider[\"registry.opentofu.org/hashicorp/aws\"]",
+};
+
+pub const ExportResult = struct {
+    json: []u8,
+    resources_exported: usize = 0,
+
+    pub fn deinit(self: *ExportResult, alloc: Allocator) void {
+        alloc.free(self.json);
+    }
+};
+
+const ParsedTfAddr = struct {
+    module_prefix: []const u8,
+    mode: []const u8,
+    res_name: []const u8,
+    index_key_int: ?i64 = null,
+    index_key_str: ?[]const u8 = null,
+    canonical_addr: []const u8,
+};
+
+fn parseOrDeriveTfAddr(a: Allocator, raw_node_id: []const u8, type_name: []const u8, strip_prefix: []const u8) !ParsedTfAddr {
+    const stripped = if (strip_prefix.len > 0 and std.mem.startsWith(u8, raw_node_id, strip_prefix))
+        raw_node_id[strip_prefix.len..]
+    else
+        raw_node_id;
+
+    // Detect `<optional module.><optional data.><type_name>.<res_name>[optional index]`.
+    const needle = try std.fmt.allocPrint(a, "{s}.", .{type_name});
+    if (std.mem.indexOf(u8, stripped, needle)) |idx| {
+        const before = stripped[0..idx];
+        const after = stripped[idx + needle.len ..];
+
+        var mode: []const u8 = "managed";
+        var module_prefix: []const u8 = "";
+        if (std.mem.endsWith(u8, before, "data.")) {
+            mode = "data";
+            const mod_raw = before[0 .. before.len - "data.".len];
+            module_prefix = std.mem.trimEnd(u8, mod_raw, ".");
+        } else {
+            module_prefix = std.mem.trimEnd(u8, before, ".");
+        }
+
+        var res_name = after;
+        var index_int: ?i64 = null;
+        var index_str: ?[]const u8 = null;
+        if (std.mem.indexOfScalar(u8, after, '[')) |lb| {
+            if (std.mem.endsWith(u8, after, "]") and lb + 1 < after.len - 1) {
+                res_name = after[0..lb];
+                const inside = after[lb + 1 .. after.len - 1];
+                if (inside.len >= 2 and inside[0] == '"' and inside[inside.len - 1] == '"') {
+                    index_str = inside[1 .. inside.len - 1];
+                } else if (std.fmt.parseInt(i64, inside, 10)) |iv| {
+                    index_int = iv;
+                } else |_| {}
+            }
+        }
+        if (res_name.len > 0) {
+            return .{
+                .module_prefix = module_prefix,
+                .mode = mode,
+                .res_name = res_name,
+                .index_key_int = index_int,
+                .index_key_str = index_str,
+                .canonical_addr = stripped,
+            };
+        }
+    }
+
+    // Fallback for hierarchical substate node IDs (e.g. `net/vpc` -> `net_vpc`).
+    const sanitized = try a.alloc(u8, stripped.len);
+    for (stripped, 0..) |ch, i| {
+        sanitized[i] = if (std.ascii.isAlphanumeric(ch) or ch == '_') ch else '_';
+    }
+    const res_name = if (sanitized.len > 0) sanitized else "resource";
+    const canonical = try std.fmt.allocPrint(a, "{s}.{s}", .{ type_name, res_name });
+    return .{
+        .module_prefix = "",
+        .mode = "managed",
+        .res_name = res_name,
+        .canonical_addr = canonical,
+    };
+}
+
+/// Exports tracked GraphStore nodes with live state into a valid Terraform v4 `.tfstate` JSON
+/// document, preserving `schema_version`, `attributes`, `private` bytes, `identity`, and
+/// dependency edges (`R-12` rollback / escape hatch).
+pub fn exportTfState(alloc: Allocator, store: gs.GraphStore, opts: ExportOptions) !ExportResult {
+    const all_nodes = try store.listNodes(alloc);
+    defer {
+        for (all_nodes) |*n| n.deinit(alloc);
+        alloc.free(all_nodes);
+    }
+    const all_edges = try store.listEdges(alloc);
+    defer {
+        for (all_edges) |*e| e.deinit(alloc);
+        alloc.free(all_edges);
+    }
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Filter to exportable nodes with live state and sort deterministically by node_id.
+    var selected: std.ArrayList(*const gs.NodeRecord) = .empty;
+    for (all_nodes) |*n| {
+        if (n.live_state_json == null) continue;
+        if (opts.account_id) |acc| {
+            if (!std.mem.eql(u8, n.account_id, acc)) continue;
+        }
+        if (opts.node_id_prefix.len > 0 and !std.mem.startsWith(u8, n.node_id, opts.node_id_prefix)) continue;
+        try selected.append(a, n);
+    }
+    std.mem.sort(*const gs.NodeRecord, selected.items, {}, struct {
+        fn lt(_: void, x: *const gs.NodeRecord, y: *const gs.NodeRecord) bool {
+            return std.mem.order(u8, x.node_id, y.node_id) == .lt;
+        }
+    }.lt);
+
+    // Pre-compute Terraform addresses for all selected nodes so dependency edges map cleanly.
+    var node_to_addr: std.StringHashMapUnmanaged(ParsedTfAddr) = .empty;
+    for (selected.items) |n| {
+        const parsed_addr = try parseOrDeriveTfAddr(a, n.node_id, n.type_name, opts.node_id_prefix);
+        try node_to_addr.put(a, n.node_id, parsed_addr);
+    }
+
+    // Build incoming dependency adjacency list: to_node_id -> []canonical_addr.
+    var deps_by_node: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty;
+    for (all_edges) |e| {
+        const from_addr = node_to_addr.get(e.from_node_id) orelse continue;
+        if (!node_to_addr.contains(e.to_node_id)) continue;
+        const gop = try deps_by_node.getOrPut(a, e.to_node_id);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        var dup = false;
+        for (gop.value_ptr.items) |existing| {
+            if (std.mem.eql(u8, existing, from_addr.canonical_addr)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) try gop.value_ptr.append(a, from_addr.canonical_addr);
+    }
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+
+    try w.writeAll("{\n  \"version\": 4,\n  \"terraform_version\": ");
+    try std.json.Stringify.value(opts.terraform_version, .{}, w);
+    try w.print(",\n  \"serial\": {d},\n  \"lineage\": ", .{opts.serial});
+    try std.json.Stringify.value(opts.lineage, .{}, w);
+    try w.writeAll(",\n  \"outputs\": {},\n  \"resources\": [");
+
+    for (selected.items, 0..) |n, idx| {
+        const addr = node_to_addr.get(n.node_id).?;
+        if (idx > 0) try w.writeByte(',');
+        try w.writeAll("\n    {\n");
+        if (addr.module_prefix.len > 0) {
+            try w.writeAll("      \"module\": ");
+            try std.json.Stringify.value(addr.module_prefix, .{}, w);
+            try w.writeAll(",\n");
+        }
+        try w.writeAll("      \"mode\": ");
+        try std.json.Stringify.value(addr.mode, .{}, w);
+        try w.writeAll(",\n      \"type\": ");
+        try std.json.Stringify.value(n.type_name, .{}, w);
+        try w.writeAll(",\n      \"name\": ");
+        try std.json.Stringify.value(addr.res_name, .{}, w);
+        try w.writeAll(",\n      \"provider\": ");
+        try std.json.Stringify.value(opts.provider_addr, .{}, w);
+        try w.writeAll(",\n      \"instances\": [\n        {\n");
+        if (addr.index_key_int) |ik| {
+            try w.print("          \"index_key\": {d},\n", .{ik});
+        } else if (addr.index_key_str) |sk| {
+            try w.writeAll("          \"index_key\": ");
+            try std.json.Stringify.value(sk, .{}, w);
+            try w.writeAll(",\n");
+        }
+        try w.print("          \"schema_version\": {d},\n", .{n.schema_version});
+        try w.writeAll("          \"attributes\": ");
+        try w.writeAll(n.live_state_json.?);
+        if (n.private_state_blob) |priv| {
+            try w.writeAll(",\n          \"private\": ");
+            try std.json.Stringify.value(priv, .{}, w);
+        }
+        if (n.identity_json) |ident| {
+            try w.writeAll(",\n          \"identity\": ");
+            try w.writeAll(ident);
+        }
+        if (deps_by_node.getPtr(n.node_id)) |dep_list| {
+            if (dep_list.items.len > 0) {
+                std.mem.sort([]const u8, dep_list.items, {}, struct {
+                    fn lt(_: void, x: []const u8, y: []const u8) bool {
+                        return std.mem.order(u8, x, y) == .lt;
+                    }
+                }.lt);
+                try w.writeAll(",\n          \"dependencies\": [");
+                for (dep_list.items, 0..) |d, di| {
+                    if (di > 0) try w.writeAll(", ");
+                    try std.json.Stringify.value(d, .{}, w);
+                }
+                try w.writeByte(']');
+            }
+        }
+        try w.writeAll("\n        }\n      ]\n    }");
+    }
+
+    if (selected.items.len > 0) try w.writeByte('\n');
+    try w.writeAll("  ]\n}\n");
+
+    return .{
+        .json = try out.toOwnedSlice(),
+        .resources_exported = selected.items.len,
+    };
+}
+
+test "exportTfState round-trips live state, private bytes, identity, and edges through importTfStates" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const src_sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const src = src_sqlite.graphStore();
+    defer src.deinit();
+
+    try src.upsertNode(.{
+        .node_id = "aws_vpc.main",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_vpc",
+        .schema_version = 1,
+        .live_state_json = "{\"id\":\"vpc-999\",\"cidr_block\":\"10.0.0.0/16\",\"region\":\"eu-north-1\"}",
+        .private_state_blob = "eyJzY2hlbWFfdmVyc2lvbiI6IjEifQ==",
+        .identity_json = "{\"id\":\"vpc-999\",\"region\":\"eu-north-1\"}",
+        .status = .CLEAN,
+    });
+    try src.upsertNode(.{
+        .node_id = "aws_subnet.app[0]",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_subnet",
+        .schema_version = 1,
+        .live_state_json = "{\"id\":\"subnet-999\",\"vpc_id\":\"vpc-999\",\"cidr_block\":\"10.0.1.0/24\",\"region\":\"eu-north-1\"}",
+        .status = .CLEAN,
+    });
+    // Node without live state should not be exported.
+    try src.upsertNode(.{
+        .node_id = "aws_s3_bucket.uncreated",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_s3_bucket",
+        .live_state_json = null,
+    });
+    try src.replaceEdgesForNode("aws_subnet.app[0]", &.{.{
+        .from_node_id = "aws_vpc.main",
+        .to_node_id = "aws_subnet.app[0]",
+        .edge_kind = "REF_ATTR",
+        .ref_path = "vpc_id",
+    }});
+
+    var exported = try exportTfState(alloc, src, .{ .account_id = "111122223333" });
+    defer exported.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), exported.resources_exported);
+
+    // Re-import exported .tfstate into a fresh store and verify full parity.
+    const dst_sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const dst = dst_sqlite.graphStore();
+    defer dst.deinit();
+
+    const imp = try importTfStates(alloc, dst, &.{exported.json}, .{
+        .account_id = "111122223333",
+        .now_sec = 5000,
+    });
+    try std.testing.expectEqual(@as(usize, 2), imp.resources_imported);
+    try std.testing.expectEqual(@as(usize, 1), imp.edges_created);
+
+    var vpc = (try dst.getNode(alloc, "aws_vpc.main")).?;
+    defer vpc.deinit(alloc);
+    try std.testing.expectEqualStrings("eyJzY2hlbWFfdmVyc2lvbiI6IjEifQ==", vpc.private_state_blob.?);
+    try std.testing.expect(vpc.identity_json != null);
+    try std.testing.expect(ir_mod.jsonEqual(alloc, "{\"id\":\"vpc-999\",\"cidr_block\":\"10.0.0.0/16\",\"region\":\"eu-north-1\"}", vpc.live_state_json.?));
+
+    const sub = try dst.computeSubgraph(alloc, &.{"aws_vpc.main"});
+    defer {
+        for (sub) |s| alloc.free(s);
+        alloc.free(sub);
+    }
+    try std.testing.expectEqual(@as(usize, 2), sub.len);
+}

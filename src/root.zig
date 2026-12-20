@@ -10,6 +10,7 @@ pub const migrate_store = @import("store/migrate.zig");
 pub const dag = @import("engine/dag.zig");
 pub const scheduler = @import("engine/scheduler.zig");
 pub const resilience = @import("engine/resilience.zig");
+pub const metrics = @import("engine/metrics.zig");
 pub const planner = @import("engine/planner.zig");
 pub const executor = @import("engine/executor.zig");
 pub const observer = @import("engine/observer.zig");
@@ -31,6 +32,7 @@ test {
     _ = dag;
     _ = scheduler;
     _ = resilience;
+    _ = metrics;
     _ = planner;
     _ = executor;
     _ = observer;

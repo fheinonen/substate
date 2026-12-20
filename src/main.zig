@@ -16,12 +16,13 @@ const usage_text =
     \\  refresh <ir.json>              Force-refresh live state from providers
     \\  reconcile [ir.json]            Reconcile expired IN_FLIGHT WAL intents via resource.read
     \\  import-tfstate <f1.tfstate>... Import one or more .tfstate v4 JSON files into unified graph
+    \\  export-tfstate [--out <path>]  Export tracked live state back to a Terraform v4 .tfstate JSON file
     \\  observe [ir.json]              Run continuous/one-shot drift observer sweep
     \\  ingest-event <event.json>      Mark nodes DRIFTED from an EventBridge/CloudTrail JSON event
     \\  provider fetch [ns/type] [ver] Fetch & verify provider binary from OpenTofu Registry
     \\  schema export-pkl <bin>        Generate strongly-typed Pkl classes from provider schema
-    \\  migrate --from A --to B        Copy nodes/edges from GraphStore A to B and verify SHA-256 parity
-    \\  migrate verify --from A --to B Verify bit-for-bit SHA-256 node & edge parity between A and B
+    \\  migrate --from A --to B        Copy nodes/edges/WAL/idempotency from A to B and verify SHA-256 parity
+    \\  migrate verify --from A --to B Verify bit-for-bit SHA-256 store parity between A and B
     \\  status                         Print nodes and status summary from the GraphStore
     \\
     \\Global Options:
@@ -33,9 +34,9 @@ const usage_text =
     \\  --shadow                       Strict read-only shadow mode (never acquires locks or mutates)
     \\  --refresh                      Force refresh all nodes during plan
     \\  --max-age <sec>                Staleness fail-safe: auto-refresh clean nodes older than <sec> (0 = disabled)
-    \\  --account <id>                 AWS account ID for import-tfstate (default: 111122223333)
+    \\  --account <id>                 AWS account ID for import-tfstate / export-tfstate filter
     \\  --region <region>              Default AWS region (default: eu-north-1)
-    \\  --prefix <str>                 Node ID prefix for import-tfstate
+    \\  --prefix <str>                 Node ID prefix for import-tfstate / export-tfstate
     \\  --max-accounts <n>             Blast-radius guardrail: max AWS accounts per apply (0 = unlimited)
     \\  --max-mutations <n>            Blast-radius guardrail: max total mutations per run (0 = unlimited)
     \\  --max-deletes <n>              Blast-radius guardrail: max DELETE mutations (0 = forbid all deletes)
@@ -45,6 +46,7 @@ const usage_text =
     \\  --allow-prefix <str>           Restrict mutating nodes to ID prefix (repeatable; RBAC ownership boundary)
     \\  --plan-out <path>              Write deterministic SHA-256 plan receipt JSON on `plan`
     \\  --plan-in <path>               Verify SHA-256 plan receipt before mutating on `apply` / `destroy`
+    \\  --metrics-out <path>           Export run SLI metrics (.prom for Prometheus text, else append-only JSONL)
     \\  --idempotency-key <key>        Stripe-style idempotency key (replays cached result; rejects altered IR)
     \\  --idempotency-ttl <sec>        Idempotency key retention TTL in seconds (default: 86400)
     \\  --rollout <mode>               Cloudflare staged rollout: all|canary|by-region|by-account|by-env
@@ -66,7 +68,7 @@ const usage_text =
     \\  --drifted-only                 Only refresh DRIFTED/RECONCILE_NEEDED nodes during observe sweep
     \\  --resources <r1,r2,...>        Comma-separated resource types for `schema export-pkl`
     \\  --core-import <path>           Import path to Core.pkl for `schema export-pkl` (default: ../substate/Core.pkl)
-    \\  --out <path>                   Output file path for `schema export-pkl` (default: stdout)
+    \\  --out <path>                   Output file path for `schema export-pkl` / `export-tfstate` (default: stdout)
     \\
 ;
 
@@ -96,6 +98,7 @@ const CliConfig = struct {
     force_refresh: bool = false,
     max_age_sec: i64 = 0,
     account_id: []const u8 = "111122223333",
+    account_filter: ?[]const u8 = null,
     region: []const u8 = "eu-north-1",
     prefix: []const u8 = "",
     max_accounts: usize = 0,
@@ -105,6 +108,7 @@ const CliConfig = struct {
     max_delete_ratio_pct: ?u8 = null,
     plan_out: ?[]const u8 = null,
     plan_in: ?[]const u8 = null,
+    metrics_out: ?[]const u8 = null,
     idempotency_key: ?[]const u8 = null,
     idempotency_ttl: i64 = 86400,
     rollout_mode: substate.resilience.RolloutMode = .all,
@@ -155,6 +159,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (init.environ_map.get("SUBSTATE_PROVIDER_BIN")) |v| cfg.provider_bin = v;
     if (init.environ_map.get("SUBSTATE_DB")) |v| cfg.db = v;
+    if (init.environ_map.get("SUBSTATE_METRICS_OUT")) |v| {
+        if (v.len > 0) cfg.metrics_out = v;
+    }
     if (init.environ_map.get("SUBSTATE_SQS_QUEUE_URL")) |v| cfg.sqs_queue_url = v;
     if (init.environ_map.get("SUBSTATE_RPC_TIMEOUT_SEC")) |v| {
         if (std.fmt.parseInt(i64, v, 10)) |sec| {
@@ -196,6 +203,7 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--account") and i + 1 < args.len) {
             i += 1;
             cfg.account_id = args[i];
+            cfg.account_filter = args[i];
         } else if (std.mem.eql(u8, arg, "--region") and i + 1 < args.len) {
             i += 1;
             cfg.region = args[i];
@@ -229,6 +237,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--plan-in") and i + 1 < args.len) {
             i += 1;
             cfg.plan_in = args[i];
+        } else if (std.mem.eql(u8, arg, "--metrics-out") and i + 1 < args.len) {
+            i += 1;
+            cfg.metrics_out = args[i];
         } else if (std.mem.eql(u8, arg, "--idempotency-key") and i + 1 < args.len) {
             i += 1;
             cfg.idempotency_key = args[i];
@@ -372,13 +383,17 @@ pub fn main(init: std.process.Init) !void {
         if (is_verify_only) {
             const par = try substate.migrate_store.verifyStoreParity(alloc, src_store, dst_store);
             try out.print(
-                "Parity check ({s}): src_nodes={d} dst_nodes={d} src_edges={d} dst_edges={d} missing={d} extra={d} mismatched={d}\n  src_sha256={s}\n  dst_sha256={s}\n",
+                "Parity check ({s}): src_nodes={d} dst_nodes={d} src_edges={d} dst_edges={d} src_wal={d} dst_wal={d} src_idem={d} dst_idem={d} missing={d} extra={d} mismatched={d}\n  src_sha256={s}\n  dst_sha256={s}\n",
                 .{
                     if (par.in_sync) "IN_SYNC" else "OUT_OF_SYNC",
                     par.src_nodes,
                     par.dst_nodes,
                     par.src_edges,
                     par.dst_edges,
+                    par.src_wal_intents,
+                    par.dst_wal_intents,
+                    par.src_idempotency_keys,
+                    par.dst_idempotency_keys,
                     par.missing_in_dst,
                     par.extra_in_dst,
                     par.mismatched_nodes,
@@ -392,8 +407,8 @@ pub fn main(init: std.process.Init) !void {
 
         const rep = try substate.migrate_store.migrateStore(alloc, io, src_store, dst_store);
         try out.print(
-            "Migration complete (IN_SYNC): nodes={d} edges={d} sha256={s}\n",
-            .{ rep.nodes_copied, rep.edges_copied, rep.parity.dst_sha256 },
+            "Migration complete (IN_SYNC): nodes={d} edges={d} wal_intents={d} idempotency_keys={d} sha256={s}\n",
+            .{ rep.nodes_copied, rep.edges_copied, rep.wal_intents_copied, rep.idempotency_keys_copied, rep.parity.dst_sha256 },
         );
         return;
     }
@@ -443,6 +458,21 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (std.mem.eql(u8, cmd, "export-tfstate")) {
+        var exp = try substate.tfstate.exportTfState(alloc, store, .{
+            .account_id = cfg.account_filter,
+            .node_id_prefix = cfg.prefix,
+        });
+        defer exp.deinit(alloc);
+        if (cfg.out_path) |path| {
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = exp.json });
+            try out.print("Exported {d} resources to {s}\n", .{ exp.resources_exported, path });
+        } else {
+            try out.writeAll(exp.json);
+        }
+        return;
+    }
+
     if (std.mem.eql(u8, cmd, "ingest-event")) {
         if (cfg.positionals.items.len == 0) return error.MissingArgument;
         const ev_bytes = try Io.Dir.cwd().readFileAlloc(io, cfg.positionals.items[0], alloc, .limited(16 * 1024 * 1024));
@@ -480,8 +510,11 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "observe")) {
+        var singleflight = substate.observer.ReadSingleflight.init(alloc, io);
+        defer singleflight.deinit();
         var last_full_sweep_sec: i64 = 0;
         while (!substate.executor.shutdown_requested.load(.acquire)) {
+            const sweep_start_ns = Io.Clock.real.now(io).nanoseconds;
             if (cfg.sqs_queue_url) |queue_url| {
                 const sqs_res = try substate.observer.pollSqsQueueOnce(alloc, io, store, .{
                     .queue_url = queue_url,
@@ -502,14 +535,50 @@ pub fn main(init: std.process.Init) !void {
                 (cfg.sqs_queue_url != null and !cfg.once and (now_sec - last_full_sweep_sec) < cfg.interval_sec);
             if (!run_drifted_only) last_full_sweep_sec = now_sec;
 
-            const sweep = try substate.observer.runObserveSweep(alloc, io, store, &providers, .{
+            const sweep = substate.observer.runObserveSweep(alloc, io, store, &providers, .{
                 .drifted_only = run_drifted_only,
-            });
-            try out.print("Observe sweep: polled={d} clean={d} drifted={d}\n", .{
-                sweep.polled,
-                sweep.clean,
-                sweep.drifted,
-            });
+                .singleflight = &singleflight,
+            }) catch |err| {
+                if (cfg.metrics_out) |mpath| {
+                    const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - sweep_start_ns, 1_000_000));
+                    substate.metrics.writeMetrics(alloc, io, mpath, .{
+                        .timestamp = substate.executor.nowUnixSeconds(io),
+                        .command = "observe",
+                        .run_id = cfg.run_id orelse "",
+                        .outcome = "error",
+                        .error_name = @errorName(err),
+                        .duration_ms = dur_ms,
+                    }) catch {};
+                }
+                return err;
+            };
+            if (cfg.metrics_out) |mpath| {
+                const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - sweep_start_ns, 1_000_000));
+                try substate.metrics.writeMetrics(alloc, io, mpath, .{
+                    .timestamp = substate.executor.nowUnixSeconds(io),
+                    .command = "observe",
+                    .run_id = cfg.run_id orelse "",
+                    .outcome = "success",
+                    .duration_ms = dur_ms,
+                    .nodes_total = sweep.polled,
+                    .drifted = sweep.drifted,
+                    .refreshed = sweep.polled,
+                });
+            }
+            if (sweep.coalesced > 0) {
+                try out.print("Observe sweep: polled={d} clean={d} drifted={d} coalesced={d}\n", .{
+                    sweep.polled,
+                    sweep.clean,
+                    sweep.drifted,
+                    sweep.coalesced,
+                });
+            } else {
+                try out.print("Observe sweep: polled={d} clean={d} drifted={d}\n", .{
+                    sweep.polled,
+                    sweep.clean,
+                    sweep.drifted,
+                });
+            }
             try out.flush();
             if (cfg.once or substate.executor.shutdown_requested.load(.acquire)) break;
             if (cfg.sqs_queue_url == null) {
@@ -537,47 +606,137 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (std.mem.eql(u8, cmd, "plan") or std.mem.eql(u8, cmd, "refresh")) {
-        var plan = try substate.planner.planGraph(alloc, io, store, &providers, graph_ir, .{
+        const start_ns = Io.Clock.real.now(io).nanoseconds;
+        var plan = substate.planner.planGraph(alloc, io, store, &providers, graph_ir, .{
             .shadow_mode = cfg.shadow_mode,
             .force_refresh = cfg.force_refresh or std.mem.eql(u8, cmd, "refresh"),
             .max_age_sec = cfg.max_age_sec,
             .policy = policy,
-        });
+        }) catch |err| {
+            if (cfg.metrics_out) |mpath| {
+                const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - start_ns, 1_000_000));
+                substate.metrics.writeMetrics(alloc, io, mpath, .{
+                    .timestamp = substate.executor.nowUnixSeconds(io),
+                    .command = cmd,
+                    .run_id = cfg.run_id orelse "",
+                    .outcome = "error",
+                    .error_name = @errorName(err),
+                    .duration_ms = dur_ms,
+                }) catch {};
+            }
+            return err;
+        };
         defer plan.deinit();
         try printPlan(out, &plan, cfg.shadow_mode);
-        try plan.enforcePolicy(policy);
+        plan.enforcePolicy(policy) catch |err| {
+            if (cfg.metrics_out) |mpath| {
+                const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - start_ns, 1_000_000));
+                substate.metrics.writeMetrics(alloc, io, mpath, .{
+                    .timestamp = substate.executor.nowUnixSeconds(io),
+                    .command = cmd,
+                    .run_id = cfg.run_id orelse "",
+                    .outcome = "error",
+                    .error_name = @errorName(err),
+                    .duration_ms = dur_ms,
+                    .nodes_total = plan.items.len,
+                    .mutations_total = plan.mutationCount(),
+                    .drifted = plan.driftCount(),
+                    .refreshed = plan.refreshed_count,
+                }) catch {};
+            }
+            return err;
+        };
         if (cfg.plan_out) |receipt_path| {
             const digest = try plan.writePlanReceipt(alloc, io, receipt_path);
             try out.print("Plan receipt written to {s} (sha256={s})\n", .{ receipt_path, digest });
+        }
+        if (cfg.metrics_out) |mpath| {
+            const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - start_ns, 1_000_000));
+            try substate.metrics.writeMetrics(alloc, io, mpath, .{
+                .timestamp = substate.executor.nowUnixSeconds(io),
+                .command = cmd,
+                .run_id = cfg.run_id orelse "",
+                .outcome = "success",
+                .duration_ms = dur_ms,
+                .nodes_total = plan.items.len,
+                .mutations_total = plan.mutationCount(),
+                .drifted = plan.driftCount(),
+                .refreshed = plan.refreshed_count,
+            });
         }
         return;
     }
 
     if (std.mem.eql(u8, cmd, "apply") or std.mem.eql(u8, cmd, "destroy")) {
+        const start_ns = Io.Clock.real.now(io).nanoseconds;
         const is_destroy = std.mem.eql(u8, cmd, "destroy");
-        const reconciled_pre = try substate.executor.reconcileInFlight(alloc, io, store, &providers);
+        const run_id = cfg.run_id orelse try std.fmt.allocPrint(alloc, "run-{d}", .{start_ns});
 
-        var plan = try substate.planner.planGraph(alloc, io, store, &providers, graph_ir, .{
+        const reconciled_pre = substate.executor.reconcileInFlight(alloc, io, store, &providers) catch |err| {
+            if (cfg.metrics_out) |mpath| {
+                const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - start_ns, 1_000_000));
+                substate.metrics.writeMetrics(alloc, io, mpath, .{
+                    .timestamp = substate.executor.nowUnixSeconds(io),
+                    .command = cmd,
+                    .run_id = run_id,
+                    .outcome = "error",
+                    .error_name = @errorName(err),
+                    .duration_ms = dur_ms,
+                }) catch {};
+            }
+            return err;
+        };
+
+        var plan = substate.planner.planGraph(alloc, io, store, &providers, graph_ir, .{
             .shadow_mode = cfg.shadow_mode,
             .force_refresh = cfg.force_refresh,
             .max_age_sec = cfg.max_age_sec,
             .destroy_all = is_destroy,
             .policy = policy,
-        });
+        }) catch |err| {
+            if (cfg.metrics_out) |mpath| {
+                const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - start_ns, 1_000_000));
+                substate.metrics.writeMetrics(alloc, io, mpath, .{
+                    .timestamp = substate.executor.nowUnixSeconds(io),
+                    .command = cmd,
+                    .run_id = run_id,
+                    .outcome = "error",
+                    .error_name = @errorName(err),
+                    .duration_ms = dur_ms,
+                    .reconciled = reconciled_pre,
+                }) catch {};
+            }
+            return err;
+        };
         defer plan.deinit();
 
         if (cfg.plan_in) |receipt_path| {
-            try plan.verifyPlanReceipt(alloc, io, receipt_path);
+            plan.verifyPlanReceipt(alloc, io, receipt_path) catch |err| {
+                if (cfg.metrics_out) |mpath| {
+                    const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - start_ns, 1_000_000));
+                    substate.metrics.writeMetrics(alloc, io, mpath, .{
+                        .timestamp = substate.executor.nowUnixSeconds(io),
+                        .command = cmd,
+                        .run_id = run_id,
+                        .outcome = "error",
+                        .error_name = @errorName(err),
+                        .duration_ms = dur_ms,
+                        .nodes_total = plan.items.len,
+                        .mutations_total = plan.mutationCount(),
+                        .reconciled = reconciled_pre,
+                    }) catch {};
+                }
+                return err;
+            };
         }
 
-        const run_id = cfg.run_id orelse try std.fmt.allocPrint(alloc, "run-{d}", .{Io.Clock.real.now(io).nanoseconds});
         const chaos_kill = if (init.environ_map.get("SUBSTATE_CHAOS_KILL_AFTER_APPLY")) |v|
             std.mem.eql(u8, v, "1")
         else
             false;
         const idem_fp = substate.resilience.computeRequestFingerprint(cmd, raw_ir_bytes, cfg.rollout_mode.toString());
         const chaos_enabled = cfg.chaos_rpc_fail_rate > 0 or cfg.chaos_crash_rate > 0 or cfg.chaos_latency_ms > 0;
-        const summary = try substate.executor.applyPlan(alloc, io, store, &providers, graph_ir, &plan, .{
+        const summary = substate.executor.applyPlan(alloc, io, store, &providers, graph_ir, &plan, .{
             .run_id = run_id,
             .lease_ttl_sec = cfg.lease_ttl,
             .policy = policy,
@@ -597,7 +756,51 @@ pub fn main(init: std.process.Init) !void {
                 .max_retries = cfg.max_retries,
             },
             .chaos_kill_after_apply = chaos_kill,
-        });
+        }) catch |err| {
+            if (cfg.metrics_out) |mpath| {
+                const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - start_ns, 1_000_000));
+                substate.metrics.writeMetrics(alloc, io, mpath, .{
+                    .timestamp = substate.executor.nowUnixSeconds(io),
+                    .command = cmd,
+                    .run_id = run_id,
+                    .outcome = "error",
+                    .error_name = @errorName(err),
+                    .duration_ms = dur_ms,
+                    .nodes_total = plan.items.len,
+                    .mutations_total = plan.mutationCount(),
+                    .drifted = plan.driftCount(),
+                    .refreshed = plan.refreshed_count,
+                    .reconciled = reconciled_pre,
+                }) catch {};
+            }
+            return err;
+        };
+
+        if (cfg.metrics_out) |mpath| {
+            const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - start_ns, 1_000_000));
+            try substate.metrics.writeMetrics(alloc, io, mpath, .{
+                .timestamp = substate.executor.nowUnixSeconds(io),
+                .command = cmd,
+                .run_id = run_id,
+                .outcome = "success",
+                .duration_ms = dur_ms,
+                .nodes_total = plan.items.len,
+                .mutations_total = summary.created + summary.updated + summary.replaced + summary.deleted,
+                .created = summary.created,
+                .updated = summary.updated,
+                .replaced = summary.replaced,
+                .deleted = summary.deleted,
+                .noop = summary.noop,
+                .drifted = plan.driftCount(),
+                .refreshed = plan.refreshed_count,
+                .reconciled = reconciled_pre + summary.reconciled,
+                .replayed = summary.replayed,
+                .waves_completed = summary.waves_completed,
+                .waves_total = summary.waves_total,
+                .chaos_retries = summary.chaos.retries_performed,
+            });
+        }
+
         if (summary.replayed) {
             try out.print("Apply complete [IDEMPOTENT REPLAY] (fence={d}): reconciled={d} created={d} updated={d} replaced={d} deleted={d} noop={d}\n", .{
                 summary.fencing_token,

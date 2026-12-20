@@ -26,6 +26,20 @@ pub fn build(b: *std.Build) void {
     });
     sqlite_mod.link_libc = true;
 
+    // 1b. Translate PostgreSQL libpq C header into a regular Zig module (no @cImport in Zig 0.17).
+    const pg_wf = b.addWriteFiles();
+    const pg_header = pg_wf.add("pg_wrapper.h", "#include <libpq-fe.h>\n");
+    const libpq_tc = b.addTranslateC(.{
+        .root_source_file = pg_header,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    libpq_tc.addSystemIncludePath(.{ .cwd_relative = "/usr/include/postgresql" });
+    const libpq_mod = libpq_tc.createModule();
+    libpq_mod.linkSystemLibrary("pq", .{});
+    libpq_mod.link_libc = true;
+
     // 2. Core substate library module.
     const lib_mod = b.addModule("substate", .{
         .root_source_file = b.path("src/root.zig"),
@@ -34,6 +48,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
         .imports = &.{
             .{ .name = "sqlite3", .module = sqlite_mod },
+            .{ .name = "libpq", .module = libpq_mod },
         },
     });
 
@@ -48,6 +63,7 @@ pub fn build(b: *std.Build) void {
             .imports = &.{
                 .{ .name = "substate", .module = lib_mod },
                 .{ .name = "sqlite3", .module = sqlite_mod },
+                .{ .name = "libpq", .module = libpq_mod },
             },
         }),
     });

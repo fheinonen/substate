@@ -12,12 +12,122 @@ pub const ObserveOptions = struct {
     rate_limit_per_sec: f64 = 5.0,
     max_concurrency: usize = 4,
     drifted_only: bool = false,
+    singleflight: ?*ReadSingleflight = null,
 };
 
 pub const ObserveSummary = struct {
     polled: usize = 0,
     drifted: usize = 0,
     clean: usize = 0,
+    coalesced: usize = 0,
+};
+
+pub const ReadOutcome = struct {
+    polled: bool = false,
+    drifted: bool = false,
+    coalesced: bool = false,
+};
+
+/// Singleflight read coalescer (`R-12`): guarantees at most one concurrent `resource.read`
+/// RPC is in-flight per `node_id` across overlapping observe sweeps or EventBridge bursts.
+/// Concurrent callers for the same `node_id` await and share the leader's result.
+pub const ReadSingleflight = struct {
+    const Call = struct {
+        done: bool = false,
+        err: ?anyerror = null,
+        polled: bool = false,
+        drifted: bool = false,
+        waiters: usize = 0,
+        cond: Io.Condition = .init,
+    };
+
+    alloc: Allocator,
+    io: Io,
+    mu: Io.Mutex = .init,
+    inflight: std.StringHashMapUnmanaged(*Call) = .empty,
+    coalesced_total: std.atomic.Value(usize) = .init(0),
+
+    pub fn init(alloc: Allocator, io: Io) ReadSingleflight {
+        return .{ .alloc = alloc, .io = io };
+    }
+
+    pub fn deinit(self: *ReadSingleflight) void {
+        var it = self.inflight.iterator();
+        while (it.next()) |e| {
+            self.alloc.free(e.key_ptr.*);
+            self.alloc.destroy(e.value_ptr.*);
+        }
+        self.inflight.deinit(self.alloc);
+    }
+
+    pub fn do(
+        self: *ReadSingleflight,
+        node_id: []const u8,
+        ctx: anytype,
+        comptime workFn: fn (@TypeOf(ctx)) anyerror!ReadOutcome,
+    ) !ReadOutcome {
+        self.mu.lockUncancelable(self.io);
+        if (self.inflight.get(node_id)) |call| {
+            call.waiters += 1;
+            _ = self.coalesced_total.fetchAdd(1, .monotonic);
+            while (!call.done) {
+                call.cond.waitUncancelable(self.io, &self.mu);
+            }
+            const res = ReadOutcome{
+                .polled = call.polled,
+                .drifted = call.drifted,
+                .coalesced = true,
+            };
+            const err = call.err;
+            call.waiters -= 1;
+            if (call.waiters == 0) {
+                self.alloc.destroy(call);
+            }
+            self.mu.unlock(self.io);
+            if (err) |e| return e;
+            return res;
+        }
+
+        const call = self.alloc.create(Call) catch |err| {
+            self.mu.unlock(self.io);
+            return err;
+        };
+        call.* = .{};
+        const key = self.alloc.dupe(u8, node_id) catch |err| {
+            self.alloc.destroy(call);
+            self.mu.unlock(self.io);
+            return err;
+        };
+        self.inflight.put(self.alloc, key, call) catch |err| {
+            self.alloc.free(key);
+            self.alloc.destroy(call);
+            self.mu.unlock(self.io);
+            return err;
+        };
+        self.mu.unlock(self.io);
+
+        const result = workFn(ctx);
+
+        self.mu.lockUncancelable(self.io);
+        if (self.inflight.fetchRemove(key)) |kv| {
+            self.alloc.free(kv.key);
+        }
+        if (result) |ok| {
+            call.polled = ok.polled;
+            call.drifted = ok.drifted;
+        } else |e| {
+            call.err = e;
+        }
+        call.done = true;
+        if (call.waiters == 0) {
+            self.alloc.destroy(call);
+        } else {
+            call.cond.broadcast(self.io);
+        }
+        self.mu.unlock(self.io);
+
+        return result;
+    }
 };
 
 /// Ingests an AWS EventBridge / CloudTrail JSON event and marks matching resource nodes
@@ -196,13 +306,21 @@ pub fn runObserveSweep(
         providers: *planner.ProviderManager,
         nodes_by_id: *const std.StringHashMapUnmanaged(*const gs.NodeRecord),
         live_states: *const std.StringHashMapUnmanaged([]const u8),
+        singleflight: ?*ReadSingleflight = null,
         polled: std.atomic.Value(usize) = .init(0),
         drifted: std.atomic.Value(usize) = .init(0),
         clean: std.atomic.Value(usize) = .init(0),
+        coalesced: std.atomic.Value(usize) = .init(0),
 
-        fn pollOne(task: scheduler.AdaptiveScheduler.Task) !void {
-            const self: *@This() = @ptrCast(@alignCast(task.ctx));
-            const node = self.nodes_by_id.get(task.id).?;
+        const Self = @This();
+        const OneCtx = struct {
+            sweep: *Self,
+            node: *const gs.NodeRecord,
+        };
+
+        fn executeRead(c: OneCtx) !ReadOutcome {
+            const self = c.sweep;
+            const node = c.node;
 
             _ = try self.providers.ensureOpen(node.provider_key);
             var rres = try self.providers.client.resourceRead(.{
@@ -213,7 +331,7 @@ pub fn runObserveSweep(
                 .current_identity_json = node.identity_json,
             });
             defer rres.deinit();
-            if (rres.has_error_diag) return;
+            if (rres.has_error_diag) return .{ .polled = false, .drifted = false };
 
             var is_drifted = if (rres.new_state_json) |ns|
                 !ir_mod.jsonEqual(self.alloc, node.live_state_json.?, ns)
@@ -256,9 +374,25 @@ pub fn runObserveSweep(
                 next_status,
                 executor.nowUnixSeconds(self.io),
             );
+            return .{ .polled = true, .drifted = is_drifted };
+        }
 
+        fn pollOne(task: scheduler.AdaptiveScheduler.Task) !void {
+            const self: *@This() = @ptrCast(@alignCast(task.ctx));
+            const node = self.nodes_by_id.get(task.id).?;
+            const one_ctx = OneCtx{ .sweep = self, .node = node };
+            const outcome = if (self.singleflight) |sf|
+                try sf.do(node.node_id, one_ctx, executeRead)
+            else
+                try executeRead(one_ctx);
+
+            if (outcome.coalesced) {
+                _ = self.coalesced.fetchAdd(1, .monotonic);
+                return;
+            }
+            if (!outcome.polled) return;
             _ = self.polled.fetchAdd(1, .monotonic);
-            if (is_drifted) {
+            if (outcome.drifted) {
                 _ = self.drifted.fetchAdd(1, .monotonic);
             } else {
                 _ = self.clean.fetchAdd(1, .monotonic);
@@ -286,6 +420,7 @@ pub fn runObserveSweep(
         .providers = providers,
         .nodes_by_id = &by_id,
         .live_states = &live_states,
+        .singleflight = opts.singleflight,
     };
 
     for (candidates.items[0..limit], 0..) |node, i| {
@@ -304,6 +439,7 @@ pub fn runObserveSweep(
         .polled = ctx.polled.load(.acquire),
         .drifted = ctx.drifted.load(.acquire),
         .clean = ctx.clean.load(.acquire),
+        .coalesced = ctx.coalesced.load(.acquire),
     };
 }
 
@@ -611,4 +747,43 @@ test "SQS ReceiveMessage batch parses EventBridge CloudTrail payload and returns
     var node = (try store.getNode(alloc, "s3/drift-target")).?;
     defer node.deinit(alloc);
     try std.testing.expectEqual(gs.NodeStatus.DRIFTED, node.status);
+}
+
+test "ReadSingleflight coalesces concurrent observer reads for the same node_id into a single execution" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var sf = ReadSingleflight.init(alloc, io);
+    defer sf.deinit();
+
+    const Shared = struct {
+        sf: *ReadSingleflight,
+        io: Io,
+        exec_calls: std.atomic.Value(usize) = .init(0),
+        coalesced: std.atomic.Value(usize) = .init(0),
+        drifted_seen: std.atomic.Value(usize) = .init(0),
+
+        fn work(self: *@This()) !ReadOutcome {
+            _ = self.exec_calls.fetchAdd(1, .monotonic);
+            Io.sleep(self.io, Io.Duration.fromMilliseconds(80), .awake) catch {};
+            return .{ .polled = true, .drifted = true };
+        }
+
+        fn worker(self: *@This()) void {
+            const out = self.sf.do("s3/hot-bucket", self, work) catch return;
+            if (out.coalesced) _ = self.coalesced.fetchAdd(1, .monotonic);
+            if (out.drifted) _ = self.drifted_seen.fetchAdd(1, .monotonic);
+        }
+    };
+
+    var shared = Shared{ .sf = &sf, .io = io };
+    var threads: [6]std.Thread = undefined;
+    for (&threads) |*t| {
+        t.* = try std.Thread.spawn(.{}, Shared.worker, .{&shared});
+    }
+    for (&threads) |t| t.join();
+
+    try std.testing.expectEqual(@as(usize, 1), shared.exec_calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 5), shared.coalesced.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 6), shared.drifted_seen.load(.acquire));
 }

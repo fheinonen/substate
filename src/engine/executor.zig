@@ -111,6 +111,12 @@ pub fn nowUnixSeconds(io: Io) i64 {
     return @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, 1_000_000_000));
 }
 
+const IdempotencyRenewCtx = struct {
+    key: []const u8,
+    run_id: []const u8,
+    ttl_sec: i64,
+};
+
 /// Crash-Safe Step 4 (Startup Reconciliation):
 /// Finds any node stuck in `IN_FLIGHT` or `RECONCILE_NEEDED` whose lease has expired,
 /// acquires a short per-node lease to fence out concurrent runners, invokes `resource.read`,
@@ -121,6 +127,16 @@ pub fn reconcileInFlight(
     io: Io,
     store: gs.GraphStore,
     providers: *planner.ProviderManager,
+) !usize {
+    return reconcileInFlightInternal(alloc, io, store, providers, null);
+}
+
+fn reconcileInFlightInternal(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    providers: *planner.ProviderManager,
+    idem_renew: ?IdempotencyRenewCtx,
 ) !usize {
     const now = nowUnixSeconds(io);
     const stuck = try store.listExpiredInFlight(alloc, now);
@@ -136,6 +152,14 @@ pub fn reconcileInFlight(
         if (shutdown_requested.load(.acquire)) {
             first_err = first_err orelse error.Interrupted;
             break;
+        }
+        // Keep the caller's IN_PROGRESS idempotency key alive during long startup reconciliations
+        // before HeartbeatCtx is spawned.
+        if (idem_renew) |rc| {
+            store.renewIdempotencyKey(rc.key, rc.run_id, nowUnixSeconds(io), rc.ttl_sec) catch |err| {
+                first_err = first_err orelse err;
+                break;
+            };
         }
 
         const rec_run_id = try std.fmt.allocPrint(alloc, "reconcile-{d}-{d}", .{ now, idx });
@@ -350,6 +374,7 @@ pub fn applyPlan(
     //    - Uses short `opts.lease_ttl_sec` while IN_PROGRESS (heartbeated) so SIGKILL/OOM
     //      never locks retries out for 24h; expands to `opts.idempotency_ttl_sec` on COMPLETED.
     var idem_acquired = false;
+    const in_progress_ttl = @max(opts.lease_ttl_sec, 2);
     if (opts.idempotency_key) |ikey| {
         var fp_buf: [64]u8 = undefined;
         const fp: []const u8 = if (opts.idempotency_fingerprint) |explicit_fp|
@@ -358,7 +383,6 @@ pub fn applyPlan(
             fp_buf = try plan.computeDigestHex(alloc);
             break :blk &fp_buf;
         };
-        const in_progress_ttl = @max(opts.lease_ttl_sec, 10);
         var begin_res = try store.beginIdempotencyKey(
             alloc,
             ikey,
@@ -386,7 +410,14 @@ pub fn applyPlan(
     try plan.enforcePolicy(opts.policy);
 
     var summary = ApplySummary{};
-    summary.reconciled = try reconcileInFlight(alloc, io, store, providers);
+    const idem_renew_ctx: ?IdempotencyRenewCtx = if (idem_acquired)
+        .{ .key = opts.idempotency_key.?, .run_id = opts.run_id, .ttl_sec = in_progress_ttl }
+    else
+        null;
+    summary.reconciled = try reconcileInFlightInternal(alloc, io, store, providers, idem_renew_ctx);
+    if (idem_renew_ctx) |rc| {
+        try store.renewIdempotencyKey(rc.key, rc.run_id, nowUnixSeconds(io), rc.ttl_sec);
+    }
 
     // Count noops, collect mutating nodes, and seal baseline desired_config_json for verified
     // NOOP nodes (e.g., freshly imported from .tfstate) so subsequent plans hit the local fast path.
@@ -951,12 +982,18 @@ pub fn applyPlan(
         }
 
         const wave_failures = exec_ctx.failed_ops.load(.acquire) - before_failed;
-        if (wave_err != null or wave_failures > opts.rollout.max_wave_failures) {
+        const fatal_err = if (wave_err) |e| (e == error.LeaseLost or e == error.Interrupted) else false;
+        const breaker_exceeded = wave_failures > opts.rollout.max_wave_failures or
+            (wave_err != null and opts.rollout.max_wave_failures == 0);
+        if (fatal_err or breaker_exceeded) {
             first_err = wave_err orelse error.CircuitBreakerTripped;
-            if (opts.rollout.mode != .all and opts.rollout.halt_on_failure and rw_idx + 1 < rollout_waves.len) {
+            if (!fatal_err and opts.rollout.mode != .all and opts.rollout.halt_on_failure and rw_idx + 1 < rollout_waves.len) {
                 halted_by_breaker = true;
             }
             break;
+        }
+        if (wave_err != null and first_err == null) {
+            first_err = wave_err;
         }
         summary.waves_completed += 1;
     }

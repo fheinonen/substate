@@ -113,6 +113,43 @@ pub const LeaseResult = struct {
     }
 };
 
+pub const WalIntentRecord = struct {
+    intent_id: []const u8,
+    run_id: []const u8,
+    node_id: []const u8,
+    operation: WalOperation,
+    planned_state_json: ?[]const u8 = null,
+    started_at: i64 = 0,
+    completed_at: ?i64 = null,
+
+    pub fn deinit(self: *WalIntentRecord, alloc: Allocator) void {
+        alloc.free(self.intent_id);
+        alloc.free(self.run_id);
+        alloc.free(self.node_id);
+        if (self.planned_state_json) |s| alloc.free(s);
+    }
+};
+
+pub const IdempotencyRecord = struct {
+    idempotency_key: []const u8,
+    request_fingerprint: []const u8,
+    status: []const u8,
+    recovery_point: []const u8,
+    run_id: []const u8,
+    response_json: ?[]const u8 = null,
+    created_at: i64 = 0,
+    expires_at: i64 = 0,
+
+    pub fn deinit(self: *IdempotencyRecord, alloc: Allocator) void {
+        alloc.free(self.idempotency_key);
+        alloc.free(self.request_fingerprint);
+        alloc.free(self.status);
+        alloc.free(self.recovery_point);
+        alloc.free(self.run_id);
+        if (self.response_json) |s| alloc.free(s);
+    }
+};
+
 /// Result of attempting to begin a Stripe-style idempotent mutation run.
 pub const IdempotencyBeginResult = union(enum) {
     /// Lock acquired (fresh key, expired key, or crashed prior key ready to resume).
@@ -150,6 +187,7 @@ pub const GraphStore = struct {
         upsertNode: *const fn (ptr: *anyopaque, node: NodeRecord) StoreError!void,
         upsertNodesBatch: *const fn (ptr: *anyopaque, nodes: []const NodeRecord) StoreError!void,
         getNode: *const fn (ptr: *anyopaque, alloc: Allocator, node_id: []const u8) StoreError!?NodeRecord,
+        getNodesByIds: *const fn (ptr: *anyopaque, alloc: Allocator, node_ids: []const []const u8) StoreError![]NodeRecord,
         listNodes: *const fn (ptr: *anyopaque, alloc: Allocator) StoreError![]NodeRecord,
         listNodesByAccount: *const fn (ptr: *anyopaque, alloc: Allocator, account_id: []const u8) StoreError![]NodeRecord,
         replaceEdgesForNode: *const fn (ptr: *anyopaque, to_node_id: []const u8, edges: []const EdgeRecord) StoreError!void,
@@ -243,6 +281,10 @@ pub const GraphStore = struct {
             retention_ttl_sec: i64,
         ) StoreError!void,
         hasActiveLeases: *const fn (ptr: *anyopaque, now_sec: i64) StoreError!bool,
+        listWalIntents: *const fn (ptr: *anyopaque, alloc: Allocator) StoreError![]WalIntentRecord,
+        upsertWalIntentsBatch: *const fn (ptr: *anyopaque, intents: []const WalIntentRecord) StoreError!void,
+        listIdempotencyKeys: *const fn (ptr: *anyopaque, alloc: Allocator) StoreError![]IdempotencyRecord,
+        upsertIdempotencyKeysBatch: *const fn (ptr: *anyopaque, keys: []const IdempotencyRecord) StoreError!void,
     };
 
     pub fn deinit(self: GraphStore) void {
@@ -259,6 +301,10 @@ pub const GraphStore = struct {
 
     pub fn getNode(self: GraphStore, alloc: Allocator, node_id: []const u8) StoreError!?NodeRecord {
         return self.vtable.getNode(self.ptr, alloc, node_id);
+    }
+
+    pub fn getNodesByIds(self: GraphStore, alloc: Allocator, node_ids: []const []const u8) StoreError![]NodeRecord {
+        return self.vtable.getNodesByIds(self.ptr, alloc, node_ids);
     }
 
     pub fn listNodes(self: GraphStore, alloc: Allocator) StoreError![]NodeRecord {
@@ -403,5 +449,21 @@ pub const GraphStore = struct {
 
     pub fn hasActiveLeases(self: GraphStore, now_sec: i64) StoreError!bool {
         return self.vtable.hasActiveLeases(self.ptr, now_sec);
+    }
+
+    pub fn listWalIntents(self: GraphStore, alloc: Allocator) StoreError![]WalIntentRecord {
+        return self.vtable.listWalIntents(self.ptr, alloc);
+    }
+
+    pub fn upsertWalIntentsBatch(self: GraphStore, intents: []const WalIntentRecord) StoreError!void {
+        return self.vtable.upsertWalIntentsBatch(self.ptr, intents);
+    }
+
+    pub fn listIdempotencyKeys(self: GraphStore, alloc: Allocator) StoreError![]IdempotencyRecord {
+        return self.vtable.listIdempotencyKeys(self.ptr, alloc);
+    }
+
+    pub fn upsertIdempotencyKeysBatch(self: GraphStore, keys: []const IdempotencyRecord) StoreError!void {
+        return self.vtable.upsertIdempotencyKeysBatch(self.ptr, keys);
     }
 };

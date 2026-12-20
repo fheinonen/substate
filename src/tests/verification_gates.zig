@@ -1611,4 +1611,508 @@ test "Verification Gate 9: Resilience Hardening Regression Suite (Findings 1-12)
     }
 }
 
+// ============================================================================
+// Verification Gate 8 (R-08 & Bug 2/3 Regressions):
+// 1. Real OS SIGKILL subprocess with IN_PROGRESS idempotency key -> expires after
+//    short lease TTL (NOT 24h), recovers cleanly with zero duplicates, then replays!
+// 2. Warm Unix-socket `tfshim --listen` daemon crash/SIGKILL & restart recovery,
+//    plus `--metrics-out` JSONL & Prometheus SLI export verification!
+// 3. Bug 2 regression: REPLACE parent + DELETE/REPLACE child cross-wave ordering.
+// 4. Bug 3 regression: max_wave_failures > 0 tolerates bounded wave failures before
+//    tripping CircuitBreakerTripped.
+// ============================================================================
+test "Verification Gate 8 (R-08): Real OS SIGKILL idempotency recovery, warm daemon restart, and Bug 2/3 regressions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp = try makeTempDir(alloc, io, "r08");
+    defer alloc.free(tmp);
+
+    // ------------------------------------------------------------------------
+    // Part A: Real OS SIGKILL subprocess with IN_PROGRESS idempotency key
+    // ------------------------------------------------------------------------
+    {
+        const db_path = try std.fmt.allocPrint(alloc, "{s}/sigkill-idem.db", .{tmp});
+        defer alloc.free(db_path);
+        const cloud_path = try std.fmt.allocPrint(alloc, "{s}/sigkill-cloud.json", .{tmp});
+        defer alloc.free(cloud_path);
+        const ir_path = try std.fmt.allocPrint(alloc, "{s}/sigkill-ir.json", .{tmp});
+        defer alloc.free(ir_path);
+        const jsonl_path = try std.fmt.allocPrint(alloc, "{s}/sli.jsonl", .{tmp});
+        defer alloc.free(jsonl_path);
+
+        const ir_json = try std.fmt.allocPrint(alloc,
+            \\{{
+            \\  "ir_version": 1,
+            \\  "providers": {{
+            \\    "aws:111122223333": {{
+            \\      "binary": "{s}",
+            \\      "args": ["-protocol", "6"],
+            \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+            \\    }}
+            \\  }},
+            \\  "nodes": [
+            \\    {{
+            \\      "id": "r08/s3-1",
+            \\      "account_id": "111122223333",
+            \\      "region": "eu-north-1",
+            \\      "type": "aws_s3_bucket",
+            \\      "config": {{ "bucket": "r08-sigkill-b1", "region": "eu-north-1" }}
+            \\    }},
+            \\    {{
+            \\      "id": "r08/s3-2",
+            \\      "account_id": "111122223333",
+            \\      "region": "eu-north-1",
+            \\      "type": "aws_s3_bucket",
+            \\      "config": {{ "bucket": "r08-sigkill-b2", "region": "eu-north-1" }}
+            \\    }}
+            \\  ]
+            \\}}
+        , .{ testproviderBin(), cloud_path });
+        defer alloc.free(ir_json);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = ir_path, .data = ir_json });
+
+        // 1. Spawn real `substate apply` with SUBSTATE_CHAOS_KILL_AFTER_APPLY=1 and an idempotency key.
+        //    It will SIGKILL itself mid-apply after writing IN_FLIGHT WAL + IN_PROGRESS idempotency lock!
+        {
+            var child = try std.process.spawn(io, .{
+                .argv = &.{
+                    "/usr/bin/env",
+                    "SUBSTATE_CHAOS_KILL_AFTER_APPLY=1",
+                    substateBin(),
+                    "apply",
+                    ir_path,
+                    "--db",
+                    db_path,
+                    "--tfshim",
+                    tfshimBin(),
+                    "--idempotency-key",
+                    "r08-sigkill-key",
+                    "--lease-ttl",
+                    "2",
+                    "--run-id",
+                    "r08-kill-1",
+                },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            });
+            const term = try child.wait(io);
+            switch (term) {
+                .signal => {},
+                else => return error.TestUnexpectedResult,
+            }
+        }
+
+        // 2. Immediately attempting the same idempotency key while lease is still active MUST fail
+        //    (IdempotencyKeyInProgress -> non-zero exit).
+        {
+            var child = try std.process.spawn(io, .{
+                .argv = &.{
+                    substateBin(),
+                    "apply",
+                    ir_path,
+                    "--db",
+                    db_path,
+                    "--tfshim",
+                    tfshimBin(),
+                    "--idempotency-key",
+                    "r08-sigkill-key",
+                    "--lease-ttl",
+                    "2",
+                    "--run-id",
+                    "r08-kill-too-early",
+                },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            });
+            const term = try child.wait(io);
+            switch (term) {
+                .exited => |code| try std.testing.expect(code != 0),
+                else => {},
+            }
+        }
+
+        // 3. Wait ~2.5s for the short IN_PROGRESS TTL (~2s, NOT 24h!) to expire, then retry with the
+        //    EXACT same idempotency key and `--metrics-out` -> must reconcile cleanly with 0 duplicates!
+        Io.sleep(io, Io.Duration.fromMilliseconds(2600), .awake) catch {};
+        {
+            var child = try std.process.spawn(io, .{
+                .argv = &.{
+                    substateBin(),
+                    "apply",
+                    ir_path,
+                    "--db",
+                    db_path,
+                    "--tfshim",
+                    tfshimBin(),
+                    "--idempotency-key",
+                    "r08-sigkill-key",
+                    "--lease-ttl",
+                    "2",
+                    "--run-id",
+                    "r08-recover-2",
+                    "--metrics-out",
+                    jsonl_path,
+                },
+                .stdin = .ignore,
+                .stdout = .pipe,
+                .stderr = .ignore,
+            });
+            var out_buf: std.ArrayList(u8) = .empty;
+            defer out_buf.deinit(alloc);
+            if (child.stdout) |sf| {
+                var tmp_b: [4096]u8 = undefined;
+                while (true) {
+                    var sl = [_][]u8{&tmp_b};
+                    const n = sf.readStreaming(io, &sl) catch break;
+                    if (n == 0) break;
+                    try out_buf.appendSlice(alloc, tmp_b[0..n]);
+                }
+                sf.close(io);
+                child.stdout = null;
+            }
+            const term = try child.wait(io);
+            switch (term) {
+                .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+                else => return error.TestUnexpectedResult,
+            }
+            try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "Apply complete") != null);
+        }
+        try std.testing.expectEqual(@as(usize, 2), try countCloudResources(alloc, io, cloud_path));
+
+        // 4. Third run with the same key MUST return `[IDEMPOTENT REPLAY]` and append a 2nd JSONL SLI line.
+        {
+            var child = try std.process.spawn(io, .{
+                .argv = &.{
+                    substateBin(),
+                    "apply",
+                    ir_path,
+                    "--db",
+                    db_path,
+                    "--tfshim",
+                    tfshimBin(),
+                    "--idempotency-key",
+                    "r08-sigkill-key",
+                    "--lease-ttl",
+                    "2",
+                    "--run-id",
+                    "r08-replay-3",
+                    "--metrics-out",
+                    jsonl_path,
+                },
+                .stdin = .ignore,
+                .stdout = .pipe,
+                .stderr = .ignore,
+            });
+            var out_buf: std.ArrayList(u8) = .empty;
+            defer out_buf.deinit(alloc);
+            if (child.stdout) |sf| {
+                var tmp_b: [4096]u8 = undefined;
+                while (true) {
+                    var sl = [_][]u8{&tmp_b};
+                    const n = sf.readStreaming(io, &sl) catch break;
+                    if (n == 0) break;
+                    try out_buf.appendSlice(alloc, tmp_b[0..n]);
+                }
+                sf.close(io);
+                child.stdout = null;
+            }
+            const term = try child.wait(io);
+            switch (term) {
+                .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+                else => return error.TestUnexpectedResult,
+            }
+            try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "[IDEMPOTENT REPLAY]") != null);
+        }
+
+        const sli_bytes = try Io.Dir.cwd().readFileAlloc(io, jsonl_path, alloc, .limited(1024 * 1024));
+        defer alloc.free(sli_bytes);
+        try std.testing.expect(std.mem.indexOf(u8, sli_bytes, "\"replayed\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, sli_bytes, "\"replayed\":true") != null);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part B: Warm Unix-socket `tfshim --listen` daemon crash/restart recovery + .prom metrics
+    // ------------------------------------------------------------------------
+    {
+        const sock_path = try std.fmt.allocPrint(alloc, "{s}/warm.sock", .{tmp});
+        defer alloc.free(sock_path);
+        defer Io.Dir.cwd().deleteFile(io, sock_path) catch {};
+        const db_path = try std.fmt.allocPrint(alloc, "{s}/warm.db", .{tmp});
+        defer alloc.free(db_path);
+        const cloud_path = try std.fmt.allocPrint(alloc, "{s}/warm-cloud.json", .{tmp});
+        defer alloc.free(cloud_path);
+        const ir_path = try std.fmt.allocPrint(alloc, "{s}/warm-ir.json", .{tmp});
+        defer alloc.free(ir_path);
+        const prom_path = try std.fmt.allocPrint(alloc, "{s}/warm.prom", .{tmp});
+        defer alloc.free(prom_path);
+
+        const ir_json = try std.fmt.allocPrint(alloc,
+            \\{{
+            \\  "ir_version": 1,
+            \\  "providers": {{
+            \\    "aws:111122223333": {{
+            \\      "binary": "{s}",
+            \\      "args": ["-protocol", "6"],
+            \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+            \\    }}
+            \\  }},
+            \\  "nodes": [
+            \\    {{
+            \\      "id": "warm/s3",
+            \\      "account_id": "111122223333",
+            \\      "region": "eu-north-1",
+            \\      "type": "aws_s3_bucket",
+            \\      "config": {{ "bucket": "r08-warm-bucket", "region": "eu-north-1" }}
+            \\    }}
+            \\  ]
+            \\}}
+        , .{ testproviderBin(), cloud_path });
+        defer alloc.free(ir_json);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = ir_path, .data = ir_json });
+
+        // Start warm daemon #1.
+        var daemon1 = try std.process.spawn(io, .{
+            .argv = &.{ tfshimBin(), "--listen", sock_path },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        var daemon1_alive = true;
+        defer if (daemon1_alive) daemon1.kill(io);
+
+        // Wait for Unix socket to appear.
+        var waited: usize = 0;
+        while (waited < 50) : (waited += 1) {
+            if (Io.Dir.cwd().statFile(io, sock_path, .{})) |_| break else |_| {}
+            Io.sleep(io, Io.Duration.fromMilliseconds(40), .awake) catch {};
+        }
+
+        // Run `substate plan` against warm daemon #1 with `--metrics-out warm.prom`.
+        {
+            var c = try std.process.spawn(io, .{
+                .argv = &.{ substateBin(), "plan", ir_path, "--db", db_path, "--tfshim-socket", sock_path, "--metrics-out", prom_path },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            });
+            const term = try c.wait(io);
+            switch (term) {
+                .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        const prom_bytes = try Io.Dir.cwd().readFileAlloc(io, prom_path, alloc, .limited(256 * 1024));
+        defer alloc.free(prom_bytes);
+        try std.testing.expect(std.mem.indexOf(u8, prom_bytes, "substate_run_success{command=\"plan\",outcome=\"success\"} 1\n") != null);
+
+        // Hard-SIGKILL warm daemon #1 to simulate daemon crash!
+        if (daemon1.id) |pid| {
+            if (@import("builtin").os.tag != .windows) {
+                _ = std.posix.system.kill(pid, .KILL);
+            }
+        }
+        _ = daemon1.wait(io) catch {};
+        daemon1_alive = false;
+
+        // Restart fresh warm daemon #2 on the exact same socket path (must unlink stale socket & bind).
+        var daemon2 = try std.process.spawn(io, .{
+            .argv = &.{ tfshimBin(), "--listen", sock_path },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        defer daemon2.kill(io);
+
+        // Give daemon #2 a moment to remove stale socket and bind fresh listener.
+        Io.sleep(io, Io.Duration.fromMilliseconds(200), .awake) catch {};
+
+        // Run `substate apply` against restarted warm daemon #2 -> must succeed!
+        {
+            var c = try std.process.spawn(io, .{
+                .argv = &.{ substateBin(), "apply", ir_path, "--db", db_path, "--tfshim-socket", sock_path, "--run-id", "warm-apply-2" },
+                .stdin = .ignore,
+                .stdout = .ignore,
+                .stderr = .ignore,
+            });
+            const term = try c.wait(io);
+            switch (term) {
+                .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), try countCloudResources(alloc, io, cloud_path));
+    }
+
+    // ------------------------------------------------------------------------
+    // Part C: Bug 2 regression — REPLACE parent + DELETE/REPLACE child wave ordering
+    // ------------------------------------------------------------------------
+    {
+        const rep_ir_json =
+            \\{
+            \\  "ir_version": 1,
+            \\  "nodes": [
+            \\    { "id": "a/parent", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_vpc", "config": {} },
+            \\    { "id": "z/child", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_subnet", "config": { "vpc_id": { "$ref": "a/parent", "attr": "id" } } }
+            \\  ]
+            \\}
+        ;
+        var rep_ir = try ir_mod.parseGraphIR(alloc, rep_ir_json);
+        defer rep_ir.deinit();
+
+        var p_items = [_]planner.PlannedNode{
+            .{
+                .node_id = "a/parent",
+                .account_id = "111122223333",
+                .region = "eu-north-1",
+                .provider_key = "aws:111122223333",
+                .type_name = "aws_vpc",
+                .kind = .resource,
+                .action = .REPLACE,
+                .prior_state_json = "{\"id\":\"vpc-old\"}",
+                .planned_state_json = "{\"id\":\"vpc-new\"}",
+                .schema_version = 1,
+            },
+            .{
+                .node_id = "z/child",
+                .account_id = "111122223333",
+                .region = "eu-north-1",
+                .provider_key = "aws:111122223333",
+                .type_name = "aws_subnet",
+                .kind = .resource,
+                .action = .DELETE,
+                .prior_state_json = "{\"id\":\"sub-old\"}",
+                .schema_version = 1,
+            },
+        };
+        const mock_plan = planner.GraphPlan{
+            .alloc = alloc,
+            .items = &p_items,
+            .dirty_node_ids = &.{},
+            .touched_accounts = &.{},
+            .refreshed_count = 0,
+            .local_eval_ns = 0,
+        };
+        const rev_edges = [_]dag.Edge{
+            .{ .from = "z/child", .to = "a/parent" },
+        };
+        const waves = try resilience.buildRolloutWaves(alloc, &mock_plan, &.{}, &rev_edges, .{ .mode = .canary, .canary_count = 1 });
+        defer {
+            for (waves) |*w| w.deinit(alloc);
+            alloc.free(waves);
+        }
+
+        var parent_wave: usize = 999;
+        var child_wave: usize = 999;
+        for (waves, 0..) |w, wi| {
+            for (w.node_ids) |nid| {
+                if (std.mem.eql(u8, nid, "a/parent")) parent_wave = wi;
+                if (std.mem.eql(u8, nid, "z/child")) child_wave = wi;
+            }
+        }
+        // Child DELETE must NOT occur in a later wave than its REPLACE parent!
+        try std.testing.expect(child_wave <= parent_wave);
+    }
+
+    // ------------------------------------------------------------------------
+    // Part D: Bug 3 regression — max_wave_failures > 0 tolerates bounded failures
+    // ------------------------------------------------------------------------
+    {
+        const b3_db = try std.fmt.allocPrint(alloc, "{s}/bug3.db", .{tmp});
+        defer alloc.free(b3_db);
+        const b3_cloud = try std.fmt.allocPrint(alloc, "{s}/bug3-cloud.json", .{tmp});
+        defer alloc.free(b3_cloud);
+
+        const b3_ir_json = try std.fmt.allocPrint(alloc,
+            \\{{
+            \\  "ir_version": 1,
+            \\  "providers": {{
+            \\    "aws:111122223333": {{
+            \\      "binary": "{s}",
+            \\      "args": ["-protocol", "6"],
+            \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+            \\    }}
+            \\  }},
+            \\  "nodes": [
+            \\    {{
+            \\      "id": "w0/fail-node",
+            \\      "account_id": "111122223333",
+            \\      "region": "eu-north-1",
+            \\      "type": "aws_s3_bucket",
+            \\      "config": {{ "bucket": "fail-apply-partial-b3", "region": "eu-north-1", "tags": {{ "__test_partial_error": "true" }} }}
+            \\    }},
+            \\    {{
+            \\      "id": "w1/good-node",
+            \\      "account_id": "111122223333",
+            \\      "region": "eu-west-1",
+            \\      "type": "aws_s3_bucket",
+            \\      "config": {{ "bucket": "good-b3-bucket", "region": "eu-west-1" }}
+            \\    }}
+            \\  ]
+            \\}}
+        , .{ testproviderBin(), b3_cloud });
+        defer alloc.free(b3_ir_json);
+
+        const sq = try sqlite_mod.SqliteStore.open(alloc, io, b3_db);
+        const st = sq.graphStore();
+        defer st.deinit();
+
+        const cli = try shim_mod.Client.init(alloc, io, tfshimBin());
+        defer cli.deinit();
+
+        var b3_ir = try ir_mod.parseGraphIR(alloc, b3_ir_json);
+        defer b3_ir.deinit();
+
+        var b3_pm = planner.ProviderManager.init(alloc, io, cli, &b3_ir, testproviderBin());
+        defer b3_pm.deinit();
+
+        var b3_plan = try planner.planGraph(alloc, io, st, &b3_pm, &b3_ir, .{});
+        defer b3_plan.deinit();
+
+        // First: with `max_wave_failures = 0`, 1 failure in Wave 0 MUST trip CircuitBreakerTripped
+        // and leave Wave 1 untouched!
+        try std.testing.expectError(
+            error.CircuitBreakerTripped,
+            executor.applyPlan(alloc, io, st, &b3_pm, &b3_ir, &b3_plan, .{
+                .run_id = "bug3-trip-0",
+                .rollout = .{
+                    .mode = .by_region,
+                    .max_wave_failures = 0,
+                },
+            }),
+        );
+        if (try st.getNode(alloc, "w1/good-node")) |w1_before| {
+            var n = w1_before;
+            defer n.deinit(alloc);
+            try std.testing.expect(n.live_state_json == null);
+        }
+
+        // Second: on a fresh store with `max_wave_failures = 1`, Wave 0 (eu-north-1) has 1 failure,
+        // so the breaker MUST NOT trip — Wave 1 (eu-west-1) MUST execute and succeed!
+        const sq2 = try sqlite_mod.SqliteStore.open(alloc, io, ":memory:");
+        const st2 = sq2.graphStore();
+        defer st2.deinit();
+
+        var b3_plan2 = try planner.planGraph(alloc, io, st2, &b3_pm, &b3_ir, .{});
+        defer b3_plan2.deinit();
+        try std.testing.expectError(
+            error.ProviderDiagnosticError,
+            executor.applyPlan(alloc, io, st2, &b3_pm, &b3_ir, &b3_plan2, .{
+                .run_id = "bug3-tolerate-1",
+                .rollout = .{
+                    .mode = .by_region,
+                    .max_wave_failures = 1,
+                },
+            }),
+        );
+        // Verify Wave 1's good node WAS actually created (breaker did NOT trip after 1 wave failure)!
+        var good_node = (try st2.getNode(alloc, "w1/good-node")).?;
+        defer good_node.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.CLEAN, good_node.status);
+        try std.testing.expect(good_node.live_state_json != null);
+    }
+}
+
 

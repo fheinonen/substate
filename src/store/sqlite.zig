@@ -36,6 +36,7 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_nodes_account ON nodes(account_id);
     \\CREATE INDEX IF NOT EXISTS idx_nodes_acct_status ON nodes(account_id, status);
+    \\CREATE INDEX IF NOT EXISTS idx_nodes_acct_region_status ON nodes(account_id, region, status);
     \\CREATE INDEX IF NOT EXISTS idx_nodes_status_obs ON nodes(status, last_observed_at);
     \\
     \\CREATE TABLE IF NOT EXISTS edges (
@@ -58,6 +59,7 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\    completed_at INTEGER
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_wal_node_open ON wal_intents(node_id, completed_at);
+    \\CREATE INDEX IF NOT EXISTS idx_wal_node_comp_start ON wal_intents(node_id, completed_at, started_at DESC);
     \\
     \\CREATE TABLE IF NOT EXISTS leases (
     \\    node_id TEXT PRIMARY KEY,
@@ -67,6 +69,7 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_leases_run ON leases(run_id);
     \\CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
+    \\CREATE INDEX IF NOT EXISTS idx_leases_run_fence_exp ON leases(run_id, fencing_token, expires_at);
     \\
     \\CREATE TABLE IF NOT EXISTS idempotency_keys (
     \\    idempotency_key TEXT PRIMARY KEY,
@@ -79,6 +82,7 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\    expires_at INTEGER NOT NULL
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_idem_expires ON idempotency_keys(expires_at);
+    \\CREATE INDEX IF NOT EXISTS idx_idem_status_exp ON idempotency_keys(status, expires_at);
 ;
 
 const SQLITE_TRANSIENT: c.sqlite3_destructor_type = @ptrFromInt(std.math.maxInt(usize));
@@ -127,6 +131,7 @@ pub const SqliteStore = struct {
         .upsertNode = upsertNodeImpl,
         .upsertNodesBatch = upsertNodesBatchImpl,
         .getNode = getNodeImpl,
+        .getNodesByIds = getNodesByIdsImpl,
         .listNodes = listNodesImpl,
         .listNodesByAccount = listNodesByAccountImpl,
         .replaceEdgesForNode = replaceEdgesForNodeImpl,
@@ -146,6 +151,10 @@ pub const SqliteStore = struct {
         .renewIdempotencyKey = renewIdempotencyKeyImpl,
         .completeIdempotencyKey = completeIdempotencyKeyImpl,
         .hasActiveLeases = hasActiveLeasesImpl,
+        .listWalIntents = listWalIntentsImpl,
+        .upsertWalIntentsBatch = upsertWalIntentsBatchImpl,
+        .listIdempotencyKeys = listIdempotencyKeysImpl,
+        .upsertIdempotencyKeysBatch = upsertIdempotencyKeysBatchImpl,
     };
 
     fn fromPtr(ptr: *anyopaque) *SqliteStore {
@@ -1162,6 +1171,235 @@ pub const SqliteStore = struct {
         if (rc == c.SQLITE_ROW) return true;
         if (rc == c.SQLITE_DONE) return false;
         return error.DatabaseError;
+    }
+
+    fn getNodesByIdsImpl(ptr: *anyopaque, alloc: Allocator, node_ids: []const []const u8) StoreError![]NodeRecord {
+        if (node_ids.len == 0) return try alloc.alloc(NodeRecord, 0);
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        var list: std.ArrayList(NodeRecord) = .empty;
+        errdefer {
+            for (list.items) |*n| n.deinit(alloc);
+            list.deinit(alloc);
+        }
+
+        const chunk_size: usize = 500;
+        var offset: usize = 0;
+        while (offset < node_ids.len) : (offset += chunk_size) {
+            const chunk = node_ids[offset..@min(offset + chunk_size, node_ids.len)];
+            var sql_buf: std.ArrayList(u8) = .empty;
+            defer sql_buf.deinit(self.alloc);
+            try sql_buf.appendSlice(
+                self.alloc,
+                "SELECT node_id, account_id, region, provider_key, type_name, schema_version, " ++
+                    "desired_config_json, live_state_json, private_state_blob, identity_json, " ++
+                    "status, fencing_token, last_observed_at FROM nodes WHERE node_id IN (",
+            );
+            for (0..chunk.len) |idx| {
+                if (idx > 0) try sql_buf.append(self.alloc, ',');
+                try sql_buf.append(self.alloc, '?');
+            }
+            try sql_buf.appendSlice(self.alloc, ") ORDER BY node_id;");
+
+            const stmt = try prepare(self.db, sql_buf.items);
+            defer _ = c.sqlite3_finalize(stmt);
+            for (chunk, 0..) |id, idx| {
+                try bindText(stmt, @intCast(idx + 1), id);
+            }
+            while (true) {
+                const rc = c.sqlite3_step(stmt);
+                if (rc == c.SQLITE_DONE) break;
+                if (rc != c.SQLITE_ROW) return error.DatabaseError;
+                try list.append(alloc, try readNodeRow(alloc, stmt, 0));
+            }
+        }
+        return try list.toOwnedSlice(alloc);
+    }
+
+    fn listWalIntentsImpl(ptr: *anyopaque, alloc: Allocator) StoreError![]gs.WalIntentRecord {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "SELECT intent_id, run_id, node_id, operation, planned_state_json, started_at, completed_at " ++
+                "FROM wal_intents ORDER BY intent_id;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+
+        var out: std.ArrayList(gs.WalIntentRecord) = .empty;
+        errdefer {
+            for (out.items) |*w| w.deinit(alloc);
+            out.deinit(alloc);
+        }
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+
+            const intent_id = try colText(alloc, stmt, 0);
+            errdefer alloc.free(intent_id);
+            const run_id = try colText(alloc, stmt, 1);
+            errdefer alloc.free(run_id);
+            const node_id = try colText(alloc, stmt, 2);
+            errdefer alloc.free(node_id);
+            const op_s = try colText(self.alloc, stmt, 3);
+            defer self.alloc.free(op_s);
+            const planned = try colOptText(alloc, stmt, 4);
+            errdefer if (planned) |s| alloc.free(s);
+            const started_at = c.sqlite3_column_int64(stmt, 5);
+            const completed_at: ?i64 = if (c.sqlite3_column_type(stmt, 6) == c.SQLITE_NULL)
+                null
+            else
+                c.sqlite3_column_int64(stmt, 6);
+
+            try out.append(alloc, .{
+                .intent_id = intent_id,
+                .run_id = run_id,
+                .node_id = node_id,
+                .operation = WalOperation.fromString(op_s),
+                .planned_state_json = planned,
+                .started_at = started_at,
+                .completed_at = completed_at,
+            });
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
+    fn upsertWalIntentsBatchImpl(ptr: *anyopaque, intents: []const gs.WalIntentRecord) StoreError!void {
+        if (intents.len == 0) return;
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const sql =
+            \\INSERT INTO wal_intents (intent_id, run_id, node_id, operation, planned_state_json, started_at, completed_at)
+            \\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            \\ON CONFLICT(intent_id) DO UPDATE SET
+            \\  run_id = excluded.run_id,
+            \\  node_id = excluded.node_id,
+            \\  operation = excluded.operation,
+            \\  planned_state_json = excluded.planned_state_json,
+            \\  started_at = excluded.started_at,
+            \\  completed_at = excluded.completed_at;
+        ;
+
+        try execSimple(self.db, "BEGIN IMMEDIATE;");
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        const stmt = try prepare(self.db, sql);
+        defer _ = c.sqlite3_finalize(stmt);
+
+        for (intents) |w| {
+            _ = c.sqlite3_reset(stmt);
+            try bindText(stmt, 1, w.intent_id);
+            try bindText(stmt, 2, w.run_id);
+            try bindText(stmt, 3, w.node_id);
+            try bindText(stmt, 4, w.operation.toString());
+            try bindText(stmt, 5, w.planned_state_json);
+            _ = c.sqlite3_bind_int64(stmt, 6, w.started_at);
+            if (w.completed_at) |comp| {
+                _ = c.sqlite3_bind_int64(stmt, 7, comp);
+            } else {
+                _ = c.sqlite3_bind_null(stmt, 7);
+            }
+            if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+        try execSimple(self.db, "COMMIT;");
+    }
+
+    fn listIdempotencyKeysImpl(ptr: *anyopaque, alloc: Allocator) StoreError![]gs.IdempotencyRecord {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "SELECT idempotency_key, request_fingerprint, status, recovery_point, run_id, response_json, created_at, expires_at " ++
+                "FROM idempotency_keys ORDER BY idempotency_key;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+
+        var out: std.ArrayList(gs.IdempotencyRecord) = .empty;
+        errdefer {
+            for (out.items) |*k| k.deinit(alloc);
+            out.deinit(alloc);
+        }
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+
+            const key = try colText(alloc, stmt, 0);
+            errdefer alloc.free(key);
+            const fp = try colText(alloc, stmt, 1);
+            errdefer alloc.free(fp);
+            const status = try colText(alloc, stmt, 2);
+            errdefer alloc.free(status);
+            const rp = try colText(alloc, stmt, 3);
+            errdefer alloc.free(rp);
+            const run_id = try colText(alloc, stmt, 4);
+            errdefer alloc.free(run_id);
+            const resp = try colOptText(alloc, stmt, 5);
+            errdefer if (resp) |s| alloc.free(s);
+            const created_at = c.sqlite3_column_int64(stmt, 6);
+            const expires_at = c.sqlite3_column_int64(stmt, 7);
+
+            try out.append(alloc, .{
+                .idempotency_key = key,
+                .request_fingerprint = fp,
+                .status = status,
+                .recovery_point = rp,
+                .run_id = run_id,
+                .response_json = resp,
+                .created_at = created_at,
+                .expires_at = expires_at,
+            });
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
+    fn upsertIdempotencyKeysBatchImpl(ptr: *anyopaque, keys: []const gs.IdempotencyRecord) StoreError!void {
+        if (keys.len == 0) return;
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const sql =
+            \\INSERT INTO idempotency_keys (idempotency_key, request_fingerprint, status, recovery_point, run_id, response_json, created_at, expires_at)
+            \\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            \\ON CONFLICT(idempotency_key) DO UPDATE SET
+            \\  request_fingerprint = excluded.request_fingerprint,
+            \\  status = excluded.status,
+            \\  recovery_point = excluded.recovery_point,
+            \\  run_id = excluded.run_id,
+            \\  response_json = excluded.response_json,
+            \\  created_at = excluded.created_at,
+            \\  expires_at = excluded.expires_at;
+        ;
+
+        try execSimple(self.db, "BEGIN IMMEDIATE;");
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        const stmt = try prepare(self.db, sql);
+        defer _ = c.sqlite3_finalize(stmt);
+
+        for (keys) |k| {
+            _ = c.sqlite3_reset(stmt);
+            try bindText(stmt, 1, k.idempotency_key);
+            try bindText(stmt, 2, k.request_fingerprint);
+            try bindText(stmt, 3, k.status);
+            try bindText(stmt, 4, k.recovery_point);
+            try bindText(stmt, 5, k.run_id);
+            try bindText(stmt, 6, k.response_json);
+            _ = c.sqlite3_bind_int64(stmt, 7, k.created_at);
+            _ = c.sqlite3_bind_int64(stmt, 8, k.expires_at);
+            if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+        try execSimple(self.db, "COMMIT;");
     }
 };
 
