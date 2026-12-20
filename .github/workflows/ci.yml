@@ -8,19 +8,40 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
+    env:
+      ZIG_VERSION: '0.17.1'
+      ZIG_SHA256: '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Go 1.26
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.26.x'
           cache-dependency-path: tfshim/go.sum
 
-      - name: Set up Zig 0.17.1
-        uses: mlugg/setup-zig@v2
+      - name: Cache Zig 0.17.1
+        id: zig-cache
+        uses: actions/cache@v6
         with:
-          version: '0.17.1'
+          path: ~/.local/zig-0.17.1
+          key: zig-x86_64-linux-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+
+      - name: Set up Zig 0.17.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_DIR="${HOME}/.local/zig-${ZIG_VERSION}"
+          if [[ ! -x "${ZIG_DIR}/zig" ]]; then
+            TARBALL="/tmp/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o "${TARBALL}"
+            echo "${ZIG_SHA256}  ${TARBALL}" | sha256sum -c -
+            mkdir -p "${ZIG_DIR}"
+            tar -xJf "${TARBALL}" -C "${ZIG_DIR}" --strip-components=1
+            rm -f "${TARBALL}"
+          fi
+          echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
+          "${ZIG_DIR}/zig" version
 
       - name: Install libpq-dev (PostgreSQL C bindings)
         run: sudo apt-get update && sudo apt-get install -y libpq-dev
