@@ -81,9 +81,25 @@ fn parsePgUrl(url: []const u8) !ConnParams {
         return error.InvalidPostgresUrl;
     }
 
-    // Strip query string (?sslmode=...)
+    // Parse query string (?sslmode=...) and refuse silent downgrade when TLS is required.
     if (std.mem.indexOfScalar(u8, rest, '?')) |q| {
+        const query = rest[q + 1 ..];
         rest = rest[0..q];
+        var it = std.mem.splitScalar(u8, query, '&');
+        while (it.next()) |kv| {
+            if (std.mem.indexOfScalar(u8, kv, '=')) |eq| {
+                const k = kv[0..eq];
+                const v = kv[eq + 1 ..];
+                if (std.mem.eql(u8, k, "sslmode")) {
+                    if (std.mem.eql(u8, v, "require") or
+                        std.mem.eql(u8, v, "verify-ca") or
+                        std.mem.eql(u8, v, "verify-full"))
+                    {
+                        return error.TlsRequiredButUnsupported;
+                    }
+                }
+            }
+        }
     }
 
     var out = ConnParams{};
@@ -167,6 +183,14 @@ const PgConn = struct {
             break :blk try hn.connect(io, params.port, .{ .mode = .stream });
         };
         errdefer stream.close(io);
+
+        // Enable TCP keepalive and bounded read/write timeouts (35s, above Postgres 30s statement_timeout)
+        // so dead networks or half-open sockets fail fast instead of hanging forever.
+        const keepalive: i32 = 1;
+        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE, std.mem.asBytes(&keepalive)) catch {};
+        const sock_tv = std.posix.timeval{ .sec = 35, .usec = 0 };
+        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, std.mem.asBytes(&sock_tv)) catch {};
+        std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, std.mem.asBytes(&sock_tv)) catch {};
 
         var conn = PgConn{
             .alloc = alloc,
@@ -560,27 +584,28 @@ const PgConn = struct {
 pub const PostgresStore = struct {
     alloc: Allocator,
     io: Io,
+    url: []u8,
     conn: PgConn,
+    clock_skew_sec: i64 = 0,
     mu: Io.Mutex = .init,
 
     pub fn init(alloc: Allocator, io: Io, url: []const u8) !*PostgresStore {
         const self = try alloc.create(PostgresStore);
         errdefer alloc.destroy(self);
 
-        const conn = try PgConn.connect(alloc, io, url);
+        const url_copy = try alloc.dupe(u8, url);
+        errdefer alloc.free(url_copy);
+
+        const conn = try PgConn.connect(alloc, io, url_copy);
         self.* = .{
             .alloc = alloc,
             .io = io,
+            .url = url_copy,
             .conn = conn,
         };
         errdefer self.conn.deinit();
 
-        // Figma Postgres scaling hygiene: always bound lock waits and query execution time
-        // so a single slow query or lock pile-up never exhausts connection capacity.
-        {
-            var rto = try self.conn.execSimple("SET lock_timeout = '5s'; SET statement_timeout = '30s';");
-            defer rto.deinit();
-        }
+        try self.configureSessionAndClock();
 
         var res = try self.conn.execSimple(schema_sql);
         defer res.deinit();
@@ -591,7 +616,61 @@ pub const PostgresStore = struct {
 
     pub fn deinit(self: *PostgresStore) void {
         self.conn.deinit();
+        self.alloc.free(self.url);
         self.alloc.destroy(self);
+    }
+
+    fn localNowSeconds(io: Io) i64 {
+        const ts = Io.Clock.real.now(io);
+        return @intCast(@divTrunc(ts.nanoseconds, std.time.ns_per_s));
+    }
+
+    fn configureSessionAndClock(self: *PostgresStore) !void {
+        // Figma Postgres scaling hygiene: always bound lock waits and query execution time
+        // so a single slow query or lock pile-up never exhausts connection capacity.
+        {
+            var rto = try self.conn.execSimple("SET lock_timeout = '5s'; SET statement_timeout = '30s';");
+            defer rto.deinit();
+        }
+        // Calibrate server-vs-client clock skew so leases and idempotency expiries follow
+        // PostgreSQL's authoritative clock even if a runner host drifts.
+        if (self.conn.execSimple("SELECT EXTRACT(EPOCH FROM clock_timestamp())::bigint")) |res_val| {
+            var rclk = res_val;
+            defer rclk.deinit();
+            if (rclk.sqlstate == null and rclk.rows.len > 0 and rclk.rows[0].len > 0 and rclk.rows[0][0] != null) {
+                const srv_now = std.fmt.parseInt(i64, rclk.rows[0][0].?, 10) catch 0;
+                if (srv_now >= 1_000_000_000) {
+                    const loc_now = localNowSeconds(self.io);
+                    self.clock_skew_sec = srv_now - loc_now;
+                }
+            }
+        } else |_| {}
+    }
+
+    /// Compensates client-clock skew for real epoch timestamps while preserving synthetic test timestamps.
+    fn adjustNow(self: *const PostgresStore, now_sec: i64) i64 {
+        if (now_sec >= 1_000_000_000) return now_sec + self.clock_skew_sec;
+        return now_sec;
+    }
+
+    fn reconnectLocked(self: *PostgresStore) !void {
+        self.conn.deinit();
+        self.conn = try PgConn.connect(self.alloc, self.io, self.url);
+        try self.configureSessionAndClock();
+    }
+
+    fn execSimpleRetry(self: *PostgresStore, sql: []const u8) !PgResult {
+        return self.conn.execSimple(sql) catch {
+            try self.reconnectLocked();
+            return try self.conn.execSimple(sql);
+        };
+    }
+
+    fn queryParamsRetry(self: *PostgresStore, sql: []const u8, params: []const ?[]const u8) !PgResult {
+        return self.conn.queryParams(sql, params) catch {
+            try self.reconnectLocked();
+            return try self.conn.queryParams(sql, params);
+        };
     }
 
     pub fn graphStore(self: *PostgresStore) gs.GraphStore {
@@ -622,7 +701,9 @@ pub const PostgresStore = struct {
         .markNodeStatus = markNodeStatusImpl,
         .updateObservedState = updateObservedStateImpl,
         .beginIdempotencyKey = beginIdempotencyKeyImpl,
+        .renewIdempotencyKey = renewIdempotencyKeyImpl,
         .completeIdempotencyKey = completeIdempotencyKeyImpl,
+        .hasActiveLeases = hasActiveLeasesImpl,
     };
 
     fn deinitImpl(ptr: *anyopaque) void {
@@ -710,10 +791,11 @@ pub const PostgresStore = struct {
         \\  private_state_blob = COALESCE(EXCLUDED.private_state_blob, nodes.private_state_blob),
         \\  identity_json = COALESCE(EXCLUDED.identity_json, nodes.identity_json),
         \\  status = CASE WHEN nodes.status = 'IN_FLIGHT' THEN nodes.status ELSE EXCLUDED.status END,
+        \\  fencing_token = GREATEST(nodes.fencing_token, EXCLUDED.fencing_token),
         \\  last_observed_at = CASE WHEN EXCLUDED.last_observed_at > 0 THEN EXCLUDED.last_observed_at ELSE nodes.last_observed_at END
     ;
 
-    fn execUpsertNodeUnlocked(self: *PostgresStore, node: gs.NodeRecord) gs.StoreError!void {
+    fn execUpsertNodeUnlocked(self: *PostgresStore, node: gs.NodeRecord, allow_retry: bool) gs.StoreError!void {
         var b1: [32]u8 = undefined;
         var b2: [32]u8 = undefined;
         var b3: [32]u8 = undefined;
@@ -732,7 +814,10 @@ pub const PostgresStore = struct {
             fmtInt(&b2, node.fencing_token),
             fmtInt(&b3, node.last_observed_at),
         };
-        var res = self.conn.queryParams(upsert_node_sql, &params) catch return error.DatabaseError;
+        var res = (if (allow_retry)
+            self.queryParamsRetry(upsert_node_sql, &params)
+        else
+            self.conn.queryParams(upsert_node_sql, &params)) catch return error.DatabaseError;
         defer res.deinit();
         if (res.sqlstate != null) return error.DatabaseError;
     }
@@ -741,7 +826,7 @@ pub const PostgresStore = struct {
         const self: *PostgresStore = @ptrCast(@alignCast(ptr));
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
-        return self.execUpsertNodeUnlocked(node);
+        return self.execUpsertNodeUnlocked(node, true);
     }
 
     fn upsertNodesBatchImpl(ptr: *anyopaque, nodes: []const gs.NodeRecord) gs.StoreError!void {
@@ -750,13 +835,10 @@ pub const PostgresStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
-        var rbeg = self.conn.execSimple("BEGIN") catch return error.DatabaseError;
+        var rbeg = self.execSimpleRetry("BEGIN") catch return error.DatabaseError;
         defer rbeg.deinit();
-        errdefer {
-            var rrb = self.conn.execSimple("ROLLBACK") catch null;
-            if (rrb) |*r| r.deinit();
-        }
-        for (nodes) |n| try self.execUpsertNodeUnlocked(n);
+        errdefer self.rollbackQuiet();
+        for (nodes) |n| try self.execUpsertNodeUnlocked(n, false);
         var rcom = self.conn.execSimple("COMMIT") catch return error.DatabaseError;
         defer rcom.deinit();
         if (rcom.sqlstate != null) return error.DatabaseError;
@@ -774,7 +856,7 @@ pub const PostgresStore = struct {
             \\FROM nodes WHERE node_id = $1
         ;
         const params = [_]?[]const u8{node_id};
-        var res = self.conn.queryParams(sql, &params) catch return error.DatabaseError;
+        var res = self.queryParamsRetry(sql, &params) catch return error.DatabaseError;
         defer res.deinit();
         if (res.sqlstate != null) return error.DatabaseError;
         if (res.rows.len == 0) return null;
@@ -792,7 +874,7 @@ pub const PostgresStore = struct {
             \\       status, fencing_token, last_observed_at
             \\FROM nodes ORDER BY node_id
         ;
-        var res = self.conn.execSimple(sql) catch return error.DatabaseError;
+        var res = self.execSimpleRetry(sql) catch return error.DatabaseError;
         defer res.deinit();
         if (res.sqlstate != null) return error.DatabaseError;
 
@@ -817,7 +899,7 @@ pub const PostgresStore = struct {
             \\FROM nodes WHERE account_id = $1 ORDER BY node_id
         ;
         const params = [_]?[]const u8{account_id};
-        var res = self.conn.queryParams(sql, &params) catch return error.DatabaseError;
+        var res = self.queryParamsRetry(sql, &params) catch return error.DatabaseError;
         defer res.deinit();
         if (res.sqlstate != null) return error.DatabaseError;
 
@@ -841,12 +923,9 @@ pub const PostgresStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
-        var rbeg = self.conn.execSimple("BEGIN") catch return error.DatabaseError;
+        var rbeg = self.execSimpleRetry("BEGIN") catch return error.DatabaseError;
         defer rbeg.deinit();
-        errdefer {
-            var rrb = self.conn.execSimple("ROLLBACK") catch null;
-            if (rrb) |*r| r.deinit();
-        }
+        errdefer self.rollbackQuiet();
 
         if (to_node_ids.len > 0) {
             const arr = buildPgTextArrayLiteral(self.alloc, to_node_ids) catch return error.OutOfMemory;
@@ -875,7 +954,7 @@ pub const PostgresStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
-        var res = self.conn.execSimple("SELECT from_node_id, to_node_id, edge_kind, ref_path FROM edges ORDER BY from_node_id, to_node_id") catch return error.DatabaseError;
+        var res = self.execSimpleRetry("SELECT from_node_id, to_node_id, edge_kind, ref_path FROM edges ORDER BY from_node_id, to_node_id") catch return error.DatabaseError;
         defer res.deinit();
         if (res.sqlstate != null) return error.DatabaseError;
 
@@ -952,15 +1031,16 @@ pub const PostgresStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
-        const expires_at = now_sec + ttl_sec;
+        const eff_now = self.adjustNow(now_sec);
+        const expires_at = eff_now + ttl_sec;
         var now_buf: [32]u8 = undefined;
         var exp_buf: [32]u8 = undefined;
-        const now_s = fmtInt(&now_buf, now_sec);
+        const now_s = fmtInt(&now_buf, eff_now);
         const exp_s = fmtInt(&exp_buf, expires_at);
 
         var attempt: usize = 0;
         while (attempt < 6) : (attempt += 1) {
-            var rbeg = self.conn.execSimple("BEGIN ISOLATION LEVEL SERIALIZABLE") catch return error.DatabaseError;
+            var rbeg = self.execSimpleRetry("BEGIN ISOLATION LEVEL SERIALIZABLE") catch return error.DatabaseError;
             defer rbeg.deinit();
             if (rbeg.sqlstate != null) return error.DatabaseError;
 
@@ -1151,11 +1231,12 @@ pub const PostgresStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        const eff_now = self.adjustNow(now_sec);
         var exp_b: [32]u8 = undefined;
         var tok_b: [32]u8 = undefined;
         var now_b: [32]u8 = undefined;
-        const p = [_]?[]const u8{ fmtInt(&exp_b, now_sec + ttl_sec), run_id, fmtInt(&tok_b, fencing_token), fmtInt(&now_b, now_sec) };
-        var res = self.conn.queryParams(
+        const p = [_]?[]const u8{ fmtInt(&exp_b, eff_now + ttl_sec), run_id, fmtInt(&tok_b, fencing_token), fmtInt(&now_b, eff_now) };
+        var res = self.queryParamsRetry(
             "UPDATE leases SET expires_at = $1::bigint WHERE run_id = $2 AND fencing_token = $3::bigint AND expires_at > $4::bigint",
             &p,
         ) catch return error.DatabaseError;
@@ -1170,7 +1251,7 @@ pub const PostgresStore = struct {
         defer self.mu.unlock(self.io);
 
         const p = [_]?[]const u8{run_id};
-        var res = self.conn.queryParams("DELETE FROM leases WHERE run_id = $1", &p) catch return error.DatabaseError;
+        var res = self.queryParamsRetry("DELETE FROM leases WHERE run_id = $1", &p) catch return error.DatabaseError;
         defer res.deinit();
         if (res.sqlstate != null) return error.DatabaseError;
     }
@@ -1189,12 +1270,13 @@ pub const PostgresStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        const eff_now = self.adjustNow(now_sec);
         var tok_b: [32]u8 = undefined;
         var now_b: [32]u8 = undefined;
         const tok_s = fmtInt(&tok_b, fencing_token);
-        const now_s = fmtInt(&now_b, now_sec);
+        const now_s = fmtInt(&now_b, eff_now);
 
-        var rbeg = self.conn.execSimple("BEGIN") catch return error.DatabaseError;
+        var rbeg = self.execSimpleRetry("BEGIN") catch return error.DatabaseError;
         defer rbeg.deinit();
         errdefer self.rollbackQuiet();
 
@@ -1260,14 +1342,15 @@ pub const PostgresStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        const eff_now = self.adjustNow(now_sec);
         var tok_b: [32]u8 = undefined;
         var sv_b: [32]u8 = undefined;
         var now_b: [32]u8 = undefined;
         const tok_s = fmtInt(&tok_b, fencing_token);
         const sv_s = fmtInt(&sv_b, schema_version);
-        const now_s = fmtInt(&now_b, now_sec);
+        const now_s = fmtInt(&now_b, eff_now);
 
-        var rbeg = self.conn.execSimple("BEGIN") catch return error.DatabaseError;
+        var rbeg = self.execSimpleRetry("BEGIN") catch return error.DatabaseError;
         defer rbeg.deinit();
         errdefer self.rollbackQuiet();
 
@@ -1316,20 +1399,26 @@ pub const PostgresStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        const eff_now = self.adjustNow(now_sec);
         var now_b: [32]u8 = undefined;
-        const p = [_]?[]const u8{fmtInt(&now_b, now_sec)};
+        const p = [_]?[]const u8{fmtInt(&now_b, eff_now)};
         const sql =
             \\SELECT n.node_id, n.account_id, n.region, n.provider_key, n.type_name, n.schema_version,
             \\       n.desired_config_json, n.live_state_json, n.private_state_blob, n.identity_json,
             \\       n.status, n.fencing_token, n.last_observed_at,
-            \\       w.intent_id, w.run_id, w.operation, w.planned_state_json, w.started_at
+            \\       w.intent_id, w.run_id, w.operation, w.planned_state_json, COALESCE(w.started_at, 0)
             \\FROM nodes n
             \\LEFT JOIN leases l ON l.node_id = n.node_id
-            \\LEFT JOIN wal_intents w ON w.node_id = n.node_id AND w.completed_at IS NULL
-            \\WHERE n.status = 'IN_FLIGHT' AND (l.expires_at IS NULL OR l.expires_at <= $1::bigint)
+            \\LEFT JOIN wal_intents w ON w.intent_id = (
+            \\    SELECT w2.intent_id FROM wal_intents w2
+            \\    WHERE w2.node_id = n.node_id AND w2.completed_at IS NULL
+            \\    ORDER BY w2.started_at DESC LIMIT 1
+            \\)
+            \\WHERE n.status IN ('IN_FLIGHT', 'RECONCILE_NEEDED')
+            \\  AND (l.expires_at IS NULL OR l.expires_at <= $1::bigint)
             \\ORDER BY n.node_id
         ;
-        var res = self.conn.queryParams(sql, &p) catch return error.DatabaseError;
+        var res = self.queryParamsRetry(sql, &p) catch return error.DatabaseError;
         defer res.deinit();
         if (res.sqlstate != null) return error.DatabaseError;
 
@@ -1367,6 +1456,7 @@ pub const PostgresStore = struct {
         ptr: *anyopaque,
         node_id: []const u8,
         intent_id: ?[]const u8,
+        owner_run_id: ?[]const u8,
         live_state_json: ?[]const u8,
         private_state_blob: ?[]const u8,
         identity_json: ?[]const u8,
@@ -1377,43 +1467,122 @@ pub const PostgresStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        const eff_now = self.adjustNow(now_sec);
         var now_b: [32]u8 = undefined;
-        const now_s = fmtInt(&now_b, now_sec);
+        const now_s = fmtInt(&now_b, eff_now);
 
-        var rbeg = self.conn.execSimple("BEGIN") catch return error.DatabaseError;
-        defer rbeg.deinit();
-        errdefer self.rollbackQuiet();
+        var attempt: usize = 0;
+        while (attempt < 6) : (attempt += 1) {
+            var rbeg = self.execSimpleRetry("BEGIN ISOLATION LEVEL SERIALIZABLE") catch return error.DatabaseError;
+            defer rbeg.deinit();
+            if (rbeg.sqlstate != null) return error.DatabaseError;
 
-        {
-            const p = [_]?[]const u8{ live_state_json, private_state_blob, identity_json, status.toString(), now_s, node_id };
-            var rupd = self.conn.queryParams(
-                "UPDATE nodes SET live_state_json = $1, private_state_blob = $2, identity_json = $3, status = $4, last_observed_at = $5::bigint WHERE node_id = $6",
-                &p,
-            ) catch return error.DatabaseError;
-            defer rupd.deinit();
-            if (rupd.sqlstate != null) return error.DatabaseError;
-        }
-        if (intent_id) |iid| {
-            const p = [_]?[]const u8{ now_s, iid };
-            var rwal = self.conn.queryParams("UPDATE wal_intents SET completed_at = $1::bigint WHERE intent_id = $2", &p) catch return error.DatabaseError;
-            defer rwal.deinit();
-            if (rwal.sqlstate != null) return error.DatabaseError;
-        } else {
-            const p = [_]?[]const u8{ now_s, node_id };
-            var rwal = self.conn.queryParams("UPDATE wal_intents SET completed_at = $1::bigint WHERE node_id = $2 AND completed_at IS NULL", &p) catch return error.DatabaseError;
-            defer rwal.deinit();
-            if (rwal.sqlstate != null) return error.DatabaseError;
-        }
-        {
-            const p = [_]?[]const u8{node_id};
-            var rl = self.conn.queryParams("DELETE FROM leases WHERE node_id = $1", &p) catch return error.DatabaseError;
-            defer rl.deinit();
-            if (rl.sqlstate != null) return error.DatabaseError;
-        }
+            // Refuse to reconcile if another active runner currently holds a lease on this node.
+            {
+                const p = [_]?[]const u8{ node_id, now_s, owner_run_id };
+                var rchk = self.conn.queryParams(
+                    "SELECT 1 FROM leases WHERE node_id = $1 AND expires_at > $2::bigint AND ($3::text IS NULL OR run_id <> $3) LIMIT 1",
+                    &p,
+                ) catch {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                };
+                defer rchk.deinit();
+                if (rchk.isSerializationRetry()) {
+                    self.rollbackQuiet();
+                    continue;
+                }
+                if (rchk.sqlstate != null) {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                }
+                if (rchk.rows.len > 0) {
+                    self.rollbackQuiet();
+                    return error.SubgraphLocked;
+                }
+            }
 
-        var rcom = self.conn.execSimple("COMMIT") catch return error.DatabaseError;
-        defer rcom.deinit();
-        if (rcom.sqlstate != null) return error.DatabaseError;
+            {
+                const p = [_]?[]const u8{ live_state_json, private_state_blob, identity_json, status.toString(), now_s, node_id, owner_run_id };
+                var rupd = self.conn.queryParams(
+                    "UPDATE nodes SET live_state_json = $1, private_state_blob = COALESCE($2, private_state_blob), " ++
+                        "identity_json = COALESCE($3, identity_json), status = $4, last_observed_at = $5::bigint " ++
+                        "WHERE node_id = $6 AND (status IN ('IN_FLIGHT', 'RECONCILE_NEEDED') " ++
+                        "OR ($7::text IS NOT NULL AND EXISTS (SELECT 1 FROM leases WHERE node_id = $6 AND run_id = $7 AND expires_at > $5::bigint)))",
+                    &p,
+                ) catch {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                };
+                defer rupd.deinit();
+                if (rupd.isSerializationRetry()) {
+                    self.rollbackQuiet();
+                    continue;
+                }
+                if (rupd.sqlstate != null) {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                }
+            }
+            if (intent_id) |iid| {
+                const p = [_]?[]const u8{ now_s, iid };
+                var rwal = self.conn.queryParams("UPDATE wal_intents SET completed_at = $1::bigint WHERE intent_id = $2", &p) catch {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                };
+                defer rwal.deinit();
+                if (rwal.isSerializationRetry()) {
+                    self.rollbackQuiet();
+                    continue;
+                }
+                if (rwal.sqlstate != null) {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                }
+            } else {
+                const p = [_]?[]const u8{ now_s, node_id };
+                var rwal = self.conn.queryParams("UPDATE wal_intents SET completed_at = $1::bigint WHERE node_id = $2 AND completed_at IS NULL", &p) catch {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                };
+                defer rwal.deinit();
+                if (rwal.isSerializationRetry()) {
+                    self.rollbackQuiet();
+                    continue;
+                }
+                if (rwal.sqlstate != null) {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                }
+            }
+            // Clear ONLY expired leases for the reconciled node (never delete an active lease!).
+            {
+                const p = [_]?[]const u8{ node_id, now_s };
+                var rl = self.conn.queryParams("DELETE FROM leases WHERE node_id = $1 AND expires_at <= $2::bigint", &p) catch {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                };
+                defer rl.deinit();
+                if (rl.isSerializationRetry()) {
+                    self.rollbackQuiet();
+                    continue;
+                }
+                if (rl.sqlstate != null) {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                }
+            }
+
+            var rcom = self.conn.execSimple("COMMIT") catch {
+                self.rollbackQuiet();
+                return error.DatabaseError;
+            };
+            defer rcom.deinit();
+            if (rcom.isSerializationRetry()) continue;
+            if (rcom.sqlstate != null) return error.DatabaseError;
+            return;
+        }
+        return error.SubgraphLocked;
     }
 
     fn markNodeStatusImpl(ptr: *anyopaque, node_id: []const u8, status: gs.NodeStatus, now_sec: i64) gs.StoreError!void {
@@ -1421,10 +1590,13 @@ pub const PostgresStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        const eff_now = self.adjustNow(now_sec);
         var now_b: [32]u8 = undefined;
-        const p = [_]?[]const u8{ status.toString(), fmtInt(&now_b, now_sec), node_id };
-        var res = self.conn.queryParams(
-            "UPDATE nodes SET status = $1, last_observed_at = $2::bigint WHERE node_id = $3",
+        const p = [_]?[]const u8{ status.toString(), fmtInt(&now_b, eff_now), node_id };
+        var res = self.queryParamsRetry(
+            "UPDATE nodes SET status = $1, last_observed_at = $2::bigint " ++
+                "WHERE node_id = $3 AND status <> 'IN_FLIGHT' " ++
+                "AND NOT EXISTS (SELECT 1 FROM leases WHERE node_id = $3 AND expires_at > $2::bigint)",
             &p,
         ) catch return error.DatabaseError;
         defer res.deinit();
@@ -1444,10 +1616,14 @@ pub const PostgresStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        const eff_now = self.adjustNow(now_sec);
         var now_b: [32]u8 = undefined;
-        const p = [_]?[]const u8{ live_state_json, private_state_blob, identity_json, status.toString(), fmtInt(&now_b, now_sec), node_id };
-        var res = self.conn.queryParams(
-            "UPDATE nodes SET live_state_json = $1, private_state_blob = $2, identity_json = $3, status = $4, last_observed_at = $5::bigint WHERE node_id = $6",
+        const p = [_]?[]const u8{ live_state_json, private_state_blob, identity_json, status.toString(), fmtInt(&now_b, eff_now), node_id };
+        var res = self.queryParamsRetry(
+            "UPDATE nodes SET live_state_json = $1, private_state_blob = COALESCE($2, private_state_blob), " ++
+                "identity_json = COALESCE($3, identity_json), status = $4, last_observed_at = $5::bigint " ++
+                "WHERE node_id = $6 AND status <> 'IN_FLIGHT' " ++
+                "AND NOT EXISTS (SELECT 1 FROM leases WHERE node_id = $6 AND expires_at > $5::bigint)",
             &p,
         ) catch return error.DatabaseError;
         defer res.deinit();
@@ -1461,20 +1637,21 @@ pub const PostgresStore = struct {
         fingerprint: []const u8,
         run_id: []const u8,
         now_sec: i64,
-        ttl_sec: i64,
+        in_progress_ttl_sec: i64,
     ) gs.StoreError!gs.IdempotencyBeginResult {
         const self: *PostgresStore = @ptrCast(@alignCast(ptr));
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        const eff_now = self.adjustNow(now_sec);
         var now_b: [32]u8 = undefined;
         var exp_b: [32]u8 = undefined;
-        const now_s = fmtInt(&now_b, now_sec);
-        const exp_s = fmtInt(&exp_b, now_sec + ttl_sec);
+        const now_s = fmtInt(&now_b, eff_now);
+        const exp_s = fmtInt(&exp_b, eff_now + in_progress_ttl_sec);
 
         var attempt: usize = 0;
         while (attempt < 16) : (attempt += 1) {
-            var rbeg = self.conn.execSimple("BEGIN ISOLATION LEVEL SERIALIZABLE") catch return error.DatabaseError;
+            var rbeg = self.execSimpleRetry("BEGIN ISOLATION LEVEL SERIALIZABLE") catch return error.DatabaseError;
             defer rbeg.deinit();
             if (rbeg.sqlstate != null) return error.DatabaseError;
 
@@ -1503,7 +1680,7 @@ pub const PostgresStore = struct {
                 const existing_resp = row[2];
                 const existing_exp = std.fmt.parseInt(i64, row[3] orelse "0", 10) catch 0;
 
-                if (existing_exp > now_sec) {
+                if (existing_exp > eff_now) {
                     if (!std.mem.eql(u8, existing_fp, fingerprint)) {
                         self.rollbackQuiet();
                         return error.IdempotencyKeyConflict;
@@ -1578,6 +1755,31 @@ pub const PostgresStore = struct {
         return error.DatabaseError;
     }
 
+    fn renewIdempotencyKeyImpl(
+        ptr: *anyopaque,
+        key: []const u8,
+        run_id: []const u8,
+        now_sec: i64,
+        in_progress_ttl_sec: i64,
+    ) gs.StoreError!void {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const eff_now = self.adjustNow(now_sec);
+        var exp_b: [32]u8 = undefined;
+        var now_b: [32]u8 = undefined;
+        const p = [_]?[]const u8{ fmtInt(&exp_b, eff_now + in_progress_ttl_sec), key, run_id, fmtInt(&now_b, eff_now) };
+        var res = self.queryParamsRetry(
+            "UPDATE idempotency_keys SET expires_at = $1::bigint " ++
+                "WHERE idempotency_key = $2 AND run_id = $3 AND status = 'IN_PROGRESS' AND expires_at > $4::bigint",
+            &p,
+        ) catch return error.DatabaseError;
+        defer res.deinit();
+        if (res.sqlstate != null) return error.DatabaseError;
+        if (res.rowsAffected() == 0) return error.LeaseExpiredOrMissing;
+    }
+
     fn completeIdempotencyKeyImpl(
         ptr: *anyopaque,
         key: []const u8,
@@ -1586,20 +1788,37 @@ pub const PostgresStore = struct {
         recovery_point: []const u8,
         response_json: ?[]const u8,
         now_sec: i64,
+        retention_ttl_sec: i64,
     ) gs.StoreError!void {
         const self: *PostgresStore = @ptrCast(@alignCast(ptr));
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        const eff_now = self.adjustNow(now_sec);
+        const exp = if (std.mem.eql(u8, status, "FAILED")) eff_now else eff_now + retention_ttl_sec;
         var exp_b: [32]u8 = undefined;
-        const p = [_]?[]const u8{ status, recovery_point, response_json, fmtInt(&exp_b, now_sec + 86400), key, run_id };
-        var res = self.conn.queryParams(
+        const p = [_]?[]const u8{ status, recovery_point, response_json, fmtInt(&exp_b, exp), key, run_id };
+        var res = self.queryParamsRetry(
             "UPDATE idempotency_keys SET status = $1, recovery_point = $2, response_json = $3, " ++
-                "expires_at = GREATEST(expires_at, $4::bigint) WHERE idempotency_key = $5 AND run_id = $6",
+                "expires_at = $4::bigint WHERE idempotency_key = $5 AND run_id = $6",
             &p,
         ) catch return error.DatabaseError;
         defer res.deinit();
         if (res.sqlstate != null) return error.DatabaseError;
+    }
+
+    fn hasActiveLeasesImpl(ptr: *anyopaque, now_sec: i64) gs.StoreError!bool {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const eff_now = self.adjustNow(now_sec);
+        var now_b: [32]u8 = undefined;
+        const p = [_]?[]const u8{fmtInt(&now_b, eff_now)};
+        var res = self.queryParamsRetry("SELECT 1 FROM leases WHERE expires_at > $1::bigint LIMIT 1", &p) catch return error.DatabaseError;
+        defer res.deinit();
+        if (res.sqlstate != null) return error.DatabaseError;
+        return res.rows.len > 0;
     }
 };
 
@@ -1617,6 +1836,11 @@ test "parsePgUrl parses postgres and postgresql URLs" {
     try std.testing.expectEqualStrings("localhost", p2.host);
     try std.testing.expectEqual(@as(u16, 5432), p2.port);
     try std.testing.expectEqualStrings("mydb", p2.database);
+
+    // Finding 10: refuse silent plaintext downgrade when TLS is required.
+    try std.testing.expectError(error.TlsRequiredButUnsupported, parsePgUrl("postgres://u:p@db.internal:5432/app?sslmode=require"));
+    try std.testing.expectError(error.TlsRequiredButUnsupported, parsePgUrl("postgres://u:p@db.internal:5432/app?sslmode=verify-ca"));
+    try std.testing.expectError(error.TlsRequiredButUnsupported, parsePgUrl("postgres://u:p@db.internal:5432/app?foo=1&sslmode=verify-full"));
 }
 
 test "PostgresStore live integration (gated on SUBSTATE_TEST_PG_URL)" {
@@ -1637,7 +1861,7 @@ test "PostgresStore live integration (gated on SUBSTATE_TEST_PG_URL)" {
     defer store_b.deinit();
 
     // Clean any leftover test rows from prior runs.
-    var rclean = try pg_a.conn.execSimple("TRUNCATE nodes, edges, wal_intents, leases");
+    var rclean = try pg_a.conn.execSimple("TRUNCATE nodes, edges, wal_intents, leases, idempotency_keys");
     defer rclean.deinit();
 
     // Upsert a 2-subgraph topology:
@@ -1670,6 +1894,7 @@ test "PostgresStore live integration (gated on SUBSTATE_TEST_PG_URL)" {
     var lease_a = try store_a.acquireSubgraphLease(alloc, &.{"team-a/vpc"}, "pg-run-a", 1000, 30);
     defer lease_a.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), lease_a.locked_node_ids.len);
+    try std.testing.expect(try store_a.hasActiveLeases(1005));
 
     // 3. Runner B acquires disjoint team-b/vpc simultaneously -> MUST SUCCEED with zero lock wait!
     var lease_b = try store_b.acquireSubgraphLease(alloc, &.{"team-b/vpc"}, "pg-run-b", 1000, 30);
@@ -1683,9 +1908,24 @@ test "PostgresStore live integration (gated on SUBSTATE_TEST_PG_URL)" {
         store_b.acquireSubgraphLease(alloc, &.{"team-a/subnet"}, "pg-run-b-collide", 1010, 30),
     );
 
-    // 5. Zombie Writer Test against real PostgreSQL:
-    //    Runner A starts an apply intent on team-a/vpc, then pauses until lease expires (t=1035).
+    // 5. Zombie Writer + Finding 1 Guards against real PostgreSQL:
+    //    Runner A starts an apply intent on team-a/vpc -> IN_FLIGHT while lease is active (t=1005).
     try store_a.beginApplyIntent("pg-intent-a", "pg-run-a", "team-a/vpc", lease_a.fencing_token, .UPDATE, "{}", 1005);
+
+    //    Finding 1: Unfenced reconcileNodeState MUST reject with SubgraphLocked while lease_a is active,
+    //    and background observer writes MUST NOT overwrite IN_FLIGHT/leased nodes!
+    try std.testing.expectError(
+        error.SubgraphLocked,
+        store_b.reconcileNodeState("team-a/vpc", null, null, "{\"id\":\"clobbered\"}", null, null, .CLEAN, 1010),
+    );
+    try store_b.updateObservedState("team-a/vpc", "{\"id\":\"observer-clobber\"}", null, null, .DRIFTED, 1010);
+    try store_b.markNodeStatus("team-a/vpc", .DRIFTED, 1010);
+    {
+        var check_inf = (try store_b.getNode(alloc, "team-a/vpc")).?;
+        defer check_inf.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.IN_FLIGHT, check_inf.status);
+        try std.testing.expect(check_inf.live_state_json == null);
+    }
 
     //    Runner B acquires expired team-a/vpc at t=1035 with a higher monotonic fencing token and commits!
     var lease_b2 = try store_b.acquireSubgraphLease(alloc, &.{"team-a/vpc"}, "pg-run-b2", 1035, 30);
@@ -1707,7 +1947,28 @@ test "PostgresStore live integration (gated on SUBSTATE_TEST_PG_URL)" {
     try std.testing.expectEqualStrings("{\"id\":\"vpc-fresh\"}", final_vpc.live_state_json.?);
     try std.testing.expectEqual(gs.NodeStatus.CLEAN, final_vpc.status);
 
+    // 6. Finding 3 & 11: Short IN_PROGRESS TTL + renewal + short COMPLETED retention TTL!
+    var r_idem1 = try store_a.beginIdempotencyKey(alloc, "pg-idem-short", "fp-1", "run-1", 2000, 30);
+    defer r_idem1.deinit(alloc);
+    try std.testing.expect(r_idem1 == .acquired);
+    try store_a.renewIdempotencyKey("pg-idem-short", "run-1", 2020, 30);
+    // Still IN_PROGRESS at t=2045 (renewed to 2050)
+    try std.testing.expectError(error.IdempotencyKeyInProgress, store_b.beginIdempotencyKey(alloc, "pg-idem-short", "fp-1", "run-2", 2045, 30));
+    // Expires at t=2055 (NOT locked for 24h!) -> run-2 can take over
+    var r_idem2 = try store_b.beginIdempotencyKey(alloc, "pg-idem-short", "fp-1", "run-2", 2055, 30);
+    defer r_idem2.deinit(alloc);
+    try std.testing.expect(r_idem2 == .acquired);
+    // Complete with short retention_ttl_sec=60 -> replays at t=2100, expires at t=2120 (NOT 86400s!)
+    try store_b.completeIdempotencyKey("pg-idem-short", "run-2", "COMPLETED", "COMPLETED", "{\"ok\":true}", 2056, 60);
+    var r_rep = try store_a.beginIdempotencyKey(alloc, "pg-idem-short", "fp-1", "run-3", 2100, 30);
+    defer r_rep.deinit(alloc);
+    try std.testing.expect(r_rep == .replayed);
+    var r_exp = try store_a.beginIdempotencyKey(alloc, "pg-idem-short", "fp-1", "run-4", 2120, 30);
+    defer r_exp.deinit(alloc);
+    try std.testing.expect(r_exp == .acquired);
+
     try store_b.releaseLease("pg-run-b");
     try store_b.releaseLease("pg-run-b2");
+    try std.testing.expect(!(try store_b.hasActiveLeases(1040)));
 }
 

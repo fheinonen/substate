@@ -78,11 +78,29 @@ type ProviderInstance struct {
 
 	inFlight atomic.Int64
 	lastUsed atomic.Int64
+	draining atomic.Bool
+}
+
+func (inst *ProviderInstance) isAlive() bool {
+	if inst == nil || inst.draining.Load() {
+		return false
+	}
+	if inst.client != nil && inst.client.Exited() {
+		return false
+	}
+	return true
+}
+
+type openCall struct {
+	done chan struct{}
+	res  *OpenResult
+	err  error
 }
 
 type ProviderPool struct {
 	mu          sync.RWMutex
 	instances   map[string]*ProviderInstance
+	opening     map[string]*openCall
 	savedParams map[string]OpenParams
 	maxOpen     int // 0 = unlimited; >0 enforces LRU eviction of idle providers
 	evictions   atomic.Int64
@@ -98,6 +116,7 @@ func NewProviderPool() *ProviderPool {
 	}
 	return &ProviderPool{
 		instances:   make(map[string]*ProviderInstance),
+		opening:     make(map[string]*openCall),
 		savedParams: make(map[string]OpenParams),
 		maxOpen:     maxOpen,
 		logger: hclog.New(&hclog.LoggerOptions{
@@ -125,7 +144,7 @@ type OpenResult struct {
 	Diagnostics     []Diagnostic `json:"diagnostics,omitempty"`
 }
 
-func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult, error) {
+func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (res *OpenResult, retErr error) {
 	if params.ProviderKey == "" {
 		return nil, fmt.Errorf("provider_key is required")
 	}
@@ -133,22 +152,55 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult
 		return nil, fmt.Errorf("binary_path is required")
 	}
 
-	// Reuse if already open under this provider_key with matching binary and non-schema-only mode.
-	p.mu.RLock()
-	if existing, ok := p.instances[params.ProviderKey]; ok {
-		if existing.binaryPath == params.BinaryPath && (!existing.schemaOnly || params.SchemaOnly) {
-			existing.lastUsed.Store(time.Now().UnixNano())
-			res := &OpenResult{
-				ProviderKey:     existing.Key,
-				ProtocolVersion: existing.ProtocolVersion,
-				Resources:       sortedKeys(existing.resourceSchemas),
-				DataSources:     sortedKeys(existing.dataSchemas),
+	// Per-key singleflight + liveness check: concurrent Open calls for the same provider_key
+	// share one spawn instead of racing and killing each other's provider processes.
+	var call *openCall
+	for {
+		p.mu.Lock()
+		if existing, ok := p.instances[params.ProviderKey]; ok {
+			if !existing.isAlive() {
+				delete(p.instances, params.ProviderKey)
+				go stopInstance(context.Background(), existing)
+			} else if existing.binaryPath == params.BinaryPath && (!existing.schemaOnly || params.SchemaOnly) {
+				existing.lastUsed.Store(time.Now().UnixNano())
+				reuse := &OpenResult{
+					ProviderKey:     existing.Key,
+					ProtocolVersion: existing.ProtocolVersion,
+					Resources:       sortedKeys(existing.resourceSchemas),
+					DataSources:     sortedKeys(existing.dataSchemas),
+				}
+				p.mu.Unlock()
+				return reuse, nil
 			}
-			p.mu.RUnlock()
-			return res, nil
 		}
+		if inflight, waiting := p.opening[params.ProviderKey]; waiting {
+			p.mu.Unlock()
+			select {
+			case <-inflight.done:
+				if inflight.err != nil {
+					return nil, inflight.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		call = &openCall{done: make(chan struct{})}
+		p.opening[params.ProviderKey] = call
+		p.mu.Unlock()
+		break
 	}
-	p.mu.RUnlock()
+
+	defer func() {
+		call.res = res
+		call.err = retErr
+		p.mu.Lock()
+		if p.opening[params.ProviderKey] == call {
+			delete(p.opening, params.ProviderKey)
+		}
+		p.mu.Unlock()
+		close(call.done)
+	}()
 
 	p.evictIdleLRUIfNeeded(ctx)
 
@@ -216,13 +268,20 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult
 		return nil, err
 	}
 
+	var replaced *ProviderInstance
 	p.mu.Lock()
 	p.savedParams[params.ProviderKey] = params
 	if prev, ok := p.instances[params.ProviderKey]; ok {
-		prev.client.Kill()
+		prev.draining.Store(true)
+		replaced = prev
 	}
 	p.instances[params.ProviderKey] = inst
 	p.mu.Unlock()
+
+	if replaced != nil {
+		// Drain in-flight RPCs on the replaced instance before stopping it.
+		go stopInstance(context.Background(), replaced)
+	}
 
 	return &OpenResult{
 		ProviderKey:     inst.Key,
@@ -234,31 +293,39 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult
 }
 
 func (p *ProviderPool) evictIdleLRUIfNeeded(ctx context.Context) {
-	if p.maxOpen <= 0 {
-		return
-	}
 	p.mu.Lock()
 	var victims []*ProviderInstance
-	for len(p.instances) >= p.maxOpen {
-		var oldestKey string
-		var oldestInst *ProviderInstance
-		var oldestTs int64 = 1<<63 - 1
-		for k, inst := range p.instances {
-			if inst.inFlight.Load() > 0 {
-				continue
-			}
-			ts := inst.lastUsed.Load()
-			if ts < oldestTs {
-				oldestTs = ts
-				oldestKey = k
-				oldestInst = inst
-			}
+	// Always reap any exited/dead provider instances first.
+	for k, inst := range p.instances {
+		if !inst.isAlive() {
+			inst.draining.Store(true)
+			delete(p.instances, k)
+			victims = append(victims, inst)
 		}
-		if oldestInst == nil {
-			break // all open providers are actively serving RPCs
+	}
+	if p.maxOpen > 0 {
+		for len(p.instances) >= p.maxOpen {
+			var oldestKey string
+			var oldestInst *ProviderInstance
+			var oldestTs int64 = 1<<63 - 1
+			for k, inst := range p.instances {
+				if inst.inFlight.Load() > 0 {
+					continue
+				}
+				ts := inst.lastUsed.Load()
+				if ts < oldestTs {
+					oldestTs = ts
+					oldestKey = k
+					oldestInst = inst
+				}
+			}
+			if oldestInst == nil {
+				break // all open providers are actively serving RPCs
+			}
+			oldestInst.draining.Store(true)
+			delete(p.instances, oldestKey)
+			victims = append(victims, oldestInst)
 		}
-		delete(p.instances, oldestKey)
-		victims = append(victims, oldestInst)
 	}
 	p.mu.Unlock()
 
@@ -426,34 +493,37 @@ func (inst *ProviderInstance) initV6(ctx context.Context, cfg map[string]any, sc
 }
 
 func (p *ProviderPool) acquire(ctx context.Context, key string) (*ProviderInstance, error) {
-	p.mu.RLock()
-	inst, ok := p.instances[key]
-	if ok {
-		inst.inFlight.Add(1)
-		inst.lastUsed.Store(time.Now().UnixNano())
+	for attempt := 0; attempt < 3; attempt++ {
+		p.mu.RLock()
+		inst, ok := p.instances[key]
+		if ok && inst.isAlive() {
+			inst.inFlight.Add(1)
+			inst.lastUsed.Store(time.Now().UnixNano())
+			p.mu.RUnlock()
+			return inst, nil
+		}
+		saved, hasSaved := p.savedParams[key]
 		p.mu.RUnlock()
-		return inst, nil
-	}
-	saved, hasSaved := p.savedParams[key]
-	p.mu.RUnlock()
 
-	if !hasSaved {
-		return nil, fmt.Errorf("provider %q is not open", key)
+		// If the cached provider process exited unexpectedly, remove it so Open() spawns a clean replacement.
+		if ok && !inst.isAlive() {
+			p.mu.Lock()
+			if cur, exists := p.instances[key]; exists && cur == inst {
+				cur.draining.Store(true)
+				delete(p.instances, key)
+				go stopInstance(context.Background(), cur)
+			}
+			p.mu.Unlock()
+		}
+
+		if !hasSaved {
+			return nil, fmt.Errorf("provider %q is not open", key)
+		}
+		if _, err := p.Open(ctx, saved); err != nil {
+			return nil, err
+		}
 	}
-	if _, err := p.Open(ctx, saved); err != nil {
-		return nil, err
-	}
-	p.mu.RLock()
-	inst, ok = p.instances[key]
-	if ok {
-		inst.inFlight.Add(1)
-		inst.lastUsed.Store(time.Now().UnixNano())
-	}
-	p.mu.RUnlock()
-	if !ok {
-		return nil, fmt.Errorf("provider %q failed to reopen after LRU eviction", key)
-	}
-	return inst, nil
+	return nil, fmt.Errorf("provider %q failed to reopen cleanly", key)
 }
 
 // --- resource.read ---
@@ -891,6 +961,7 @@ func (p *ProviderPool) Close(ctx context.Context, params CloseParams) (*CloseRes
 	p.mu.Lock()
 	inst, ok := p.instances[params.ProviderKey]
 	if ok {
+		inst.draining.Store(true)
 		delete(p.instances, params.ProviderKey)
 	}
 	p.mu.Unlock()
@@ -906,6 +977,7 @@ func (p *ProviderPool) CloseAll(ctx context.Context) []string {
 	items := make([]*ProviderInstance, 0, len(p.instances))
 	keys := make([]string, 0, len(p.instances))
 	for k, inst := range p.instances {
+		inst.draining.Store(true)
 		keys = append(keys, k)
 		items = append(items, inst)
 	}
@@ -917,11 +989,24 @@ func (p *ProviderPool) CloseAll(ctx context.Context) []string {
 	return keys
 }
 
-func stopInstance(ctx context.Context, inst *ProviderInstance) {
-	if inst.ProtocolVersion == 6 && inst.v6 != nil {
-		_, _ = inst.v6.StopProvider(ctx, &tfplugin6.StopProvider_Request{})
-	} else if inst.v5 != nil {
-		_, _ = inst.v5.Stop(ctx, &tfplugin5.Stop_Request{})
+func stopInstance(_ context.Context, inst *ProviderInstance) {
+	if inst == nil {
+		return
+	}
+	inst.draining.Store(true)
+	// Wait briefly for any active in-flight RPCs to finish before killing the provider.
+	if inst.client == nil || !inst.client.Exited() {
+		deadline := time.Now().Add(5 * time.Second)
+		for inst.inFlight.Load() > 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if inst.ProtocolVersion == 6 && inst.v6 != nil {
+			_, _ = inst.v6.StopProvider(stopCtx, &tfplugin6.StopProvider_Request{})
+		} else if inst.v5 != nil {
+			_, _ = inst.v5.Stop(stopCtx, &tfplugin5.Stop_Request{})
+		}
 	}
 	if inst.client != nil {
 		inst.client.Kill()

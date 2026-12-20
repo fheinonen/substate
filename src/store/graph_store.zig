@@ -199,6 +199,7 @@ pub const GraphStore = struct {
             ptr: *anyopaque,
             node_id: []const u8,
             intent_id: ?[]const u8,
+            owner_run_id: ?[]const u8,
             live_state_json: ?[]const u8,
             private_state_blob: ?[]const u8,
             identity_json: ?[]const u8,
@@ -222,8 +223,15 @@ pub const GraphStore = struct {
             fingerprint: []const u8,
             run_id: []const u8,
             now_sec: i64,
-            ttl_sec: i64,
+            in_progress_ttl_sec: i64,
         ) StoreError!IdempotencyBeginResult,
+        renewIdempotencyKey: *const fn (
+            ptr: *anyopaque,
+            key: []const u8,
+            run_id: []const u8,
+            now_sec: i64,
+            in_progress_ttl_sec: i64,
+        ) StoreError!void,
         completeIdempotencyKey: *const fn (
             ptr: *anyopaque,
             key: []const u8,
@@ -232,7 +240,9 @@ pub const GraphStore = struct {
             recovery_point: []const u8,
             response_json: ?[]const u8,
             now_sec: i64,
+            retention_ttl_sec: i64,
         ) StoreError!void,
+        hasActiveLeases: *const fn (ptr: *anyopaque, now_sec: i64) StoreError!bool,
     };
 
     pub fn deinit(self: GraphStore) void {
@@ -330,13 +340,14 @@ pub const GraphStore = struct {
         self: GraphStore,
         node_id: []const u8,
         intent_id: ?[]const u8,
+        owner_run_id: ?[]const u8,
         live_state_json: ?[]const u8,
         private_state_blob: ?[]const u8,
         identity_json: ?[]const u8,
         status: NodeStatus,
         now_sec: i64,
     ) StoreError!void {
-        return self.vtable.reconcileNodeState(self.ptr, node_id, intent_id, live_state_json, private_state_blob, identity_json, status, now_sec);
+        return self.vtable.reconcileNodeState(self.ptr, node_id, intent_id, owner_run_id, live_state_json, private_state_blob, identity_json, status, now_sec);
     }
 
     pub fn markNodeStatus(self: GraphStore, node_id: []const u8, status: NodeStatus, now_sec: i64) StoreError!void {
@@ -362,9 +373,19 @@ pub const GraphStore = struct {
         fingerprint: []const u8,
         run_id: []const u8,
         now_sec: i64,
-        ttl_sec: i64,
+        in_progress_ttl_sec: i64,
     ) StoreError!IdempotencyBeginResult {
-        return self.vtable.beginIdempotencyKey(self.ptr, alloc, key, fingerprint, run_id, now_sec, ttl_sec);
+        return self.vtable.beginIdempotencyKey(self.ptr, alloc, key, fingerprint, run_id, now_sec, in_progress_ttl_sec);
+    }
+
+    pub fn renewIdempotencyKey(
+        self: GraphStore,
+        key: []const u8,
+        run_id: []const u8,
+        now_sec: i64,
+        in_progress_ttl_sec: i64,
+    ) StoreError!void {
+        return self.vtable.renewIdempotencyKey(self.ptr, key, run_id, now_sec, in_progress_ttl_sec);
     }
 
     pub fn completeIdempotencyKey(
@@ -375,7 +396,12 @@ pub const GraphStore = struct {
         recovery_point: []const u8,
         response_json: ?[]const u8,
         now_sec: i64,
+        retention_ttl_sec: i64,
     ) StoreError!void {
-        return self.vtable.completeIdempotencyKey(self.ptr, key, run_id, status, recovery_point, response_json, now_sec);
+        return self.vtable.completeIdempotencyKey(self.ptr, key, run_id, status, recovery_point, response_json, now_sec, retention_ttl_sec);
+    }
+
+    pub fn hasActiveLeases(self: GraphStore, now_sec: i64) StoreError!bool {
+        return self.vtable.hasActiveLeases(self.ptr, now_sec);
     }
 };

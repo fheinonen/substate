@@ -11,13 +11,24 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/zclconf/go-cty/cty"
 )
 
 type ctyTypeAlias = cty.Type
+
+func defaultRpcTimeout() time.Duration {
+	if raw := os.Getenv("SUBSTATE_RPC_TIMEOUT_SEC"); raw != "" {
+		if sec, err := strconv.Atoi(raw); err == nil && sec > 0 {
+			return time.Duration(sec) * time.Second
+		}
+	}
+	return 300 * time.Second
+}
 
 type RPCRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -44,6 +55,7 @@ type Server struct {
 	out            io.Writer
 	sem            chan struct{}
 	closePoolOnEOF bool
+	rpcTimeout     time.Duration
 }
 
 func NewServer(out io.Writer) *Server {
@@ -56,6 +68,7 @@ func NewServerWithPool(pool *ProviderPool, out io.Writer, closePoolOnEOF bool) *
 		out:            out,
 		sem:            make(chan struct{}, 128),
 		closePoolOnEOF: closePoolOnEOF,
+		rpcTimeout:     defaultRpcTimeout(),
 	}
 }
 
@@ -86,6 +99,12 @@ func decodeParams[T any](raw json.RawMessage, dst *T) error {
 }
 
 func (s *Server) handleRequest(ctx context.Context, req RPCRequest) {
+	if s.rpcTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, s.rpcTimeout)
+		defer cancel()
+	}
+
 	var (
 		res any
 		err error
@@ -195,7 +214,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	return scanner.Err()
 }
 
-func serveUnixDaemon(ctx context.Context, sockPath string, pool *ProviderPool) error {
+func serveUnixDaemon(ctx context.Context, sockPath string, pool *ProviderPool, rpcTimeout time.Duration) error {
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -213,7 +232,7 @@ func serveUnixDaemon(ctx context.Context, sockPath string, pool *ProviderPool) e
 		_ = ln.Close()
 	}()
 
-	fmt.Fprintf(os.Stderr, "tfshim warm daemon listening on unix://%s (max_open_providers=%d)\n", sockPath, pool.maxOpen)
+	fmt.Fprintf(os.Stderr, "tfshim warm daemon listening on unix://%s (max_open_providers=%d, rpc_timeout=%s)\n", sockPath, pool.maxOpen, rpcTimeout)
 
 	var connWG sync.WaitGroup
 	for {
@@ -229,6 +248,7 @@ func serveUnixDaemon(ctx context.Context, sockPath string, pool *ProviderPool) e
 			defer connWG.Done()
 			defer c.Close()
 			srv := NewServerWithPool(pool, c, false)
+			srv.rpcTimeout = rpcTimeout
 			_ = srv.Serve(ctx, c)
 		}(conn)
 	}
@@ -238,14 +258,17 @@ func serveUnixDaemon(ctx context.Context, sockPath string, pool *ProviderPool) e
 
 func main() {
 	listenSock := flag.String("listen", "", "Listen on a Unix domain socket path as a warm shared provider daemon")
+	rpcTimeoutSec := flag.Int("rpc-timeout", int(defaultRpcTimeout()/time.Second), "Per-RPC timeout in seconds (0 = unlimited)")
 	flag.Parse()
+
+	rpcTimeout := time.Duration(*rpcTimeoutSec) * time.Second
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
 	if *listenSock != "" {
 		pool := NewProviderPool()
-		if err := serveUnixDaemon(ctx, *listenSock, pool); err != nil {
+		if err := serveUnixDaemon(ctx, *listenSock, pool, rpcTimeout); err != nil {
 			fmt.Fprintf(os.Stderr, "tfshim daemon error: %v\n", err)
 			os.Exit(1)
 		}
@@ -253,6 +276,7 @@ func main() {
 	}
 
 	srv := NewServer(os.Stdout)
+	srv.rpcTimeout = rpcTimeout
 	go func() {
 		<-ctx.Done()
 		srv.pool.CloseAll(context.Background())

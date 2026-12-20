@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const planner = @import("planner.zig");
+const dag = @import("dag.zig");
 
 /// ============================================================================
 /// 1. Stripe Idempotency Fingerprinting
@@ -98,10 +99,14 @@ fn envLabel(rank: u8) []const u8 {
     };
 }
 
-/// Partitions mutating planned nodes into ordered rollout waves (Cloudflare staged-deployment model).
+/// Partitions mutating planned nodes into ordered rollout waves (Cloudflare staged-deployment model),
+/// while strictly preserving forward-DAG (`$ref` / `depends_on`) and reverse-DAG (`DELETE`) ordering
+/// across wave boundaries.
 pub fn buildRolloutWaves(
     alloc: Allocator,
     plan: *const planner.GraphPlan,
+    fwd_edges: []const dag.Edge,
+    rev_edges: []const dag.Edge,
     cfg: RolloutConfig,
 ) ![]RolloutWave {
     var muts: std.ArrayList(*const planner.PlannedNode) = .empty;
@@ -111,76 +116,92 @@ pub fn buildRolloutWaves(
     }
     if (muts.items.len == 0) return try alloc.alloc(RolloutWave, 0);
 
-    var waves: std.ArrayList(RolloutWave) = .empty;
-    errdefer {
-        for (waves.items) |*w| w.deinit(alloc);
-        waves.deinit(alloc);
+    var id_to_idx: std.StringHashMapUnmanaged(usize) = .{};
+    defer id_to_idx.deinit(alloc);
+    for (muts.items, 0..) |m, i| {
+        try id_to_idx.put(alloc, m.node_id, i);
+    }
+
+    const wave_of = try alloc.alloc(usize, muts.items.len);
+    defer alloc.free(wave_of);
+    @memset(wave_of, 0);
+
+    var labels: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (labels.items) |l| alloc.free(l);
+        labels.deinit(alloc);
     }
 
     switch (cfg.mode) {
         .all => {
-            var ids = try alloc.alloc([]const u8, muts.items.len);
-            var filled: usize = 0;
-            errdefer {
-                for (ids[0..filled]) |s| alloc.free(s);
-                alloc.free(ids);
-            }
-            for (muts.items, 0..) |m, i| {
-                ids[i] = try alloc.dupe(u8, m.node_id);
-                filled = i + 1;
-            }
-            try waves.append(alloc, .{ .label = try alloc.dupe(u8, "all"), .node_ids = ids });
+            try labels.append(alloc, try alloc.dupe(u8, "all"));
         },
         .canary => {
-            const c_cnt = @min(@max(cfg.canary_count, 1), muts.items.len);
-            // Wave 0: canary slice
-            {
-                var ids = try alloc.alloc([]const u8, c_cnt);
-                var filled: usize = 0;
-                errdefer {
-                    for (ids[0..filled]) |s| alloc.free(s);
-                    alloc.free(ids);
+            // Order candidate nodes in valid DAG order (leaves first for pure DELETEs,
+            // roots first for CREATE/UPDATE/REPLACE) before slicing Wave 0 canary nodes.
+            var ordered_indices: std.ArrayList(usize) = .empty;
+            defer ordered_indices.deinit(alloc);
+
+            var del_ids: std.ArrayList([]const u8) = .empty;
+            defer del_ids.deinit(alloc);
+            var fwd_ids: std.ArrayList([]const u8) = .empty;
+            defer fwd_ids.deinit(alloc);
+
+            for (muts.items) |m| {
+                if (m.action == .DELETE) {
+                    try del_ids.append(alloc, m.node_id);
+                } else {
+                    try fwd_ids.append(alloc, m.node_id);
                 }
-                for (muts.items[0..c_cnt], 0..) |m, i| {
-                    ids[i] = try alloc.dupe(u8, m.node_id);
-                    filled = i + 1;
-                }
-                try waves.append(alloc, .{ .label = try alloc.dupe(u8, "canary"), .node_ids = ids });
             }
-            // Wave 1: remaining fleet
-            if (c_cnt < muts.items.len) {
-                const rem = muts.items[c_cnt..];
-                var ids = try alloc.alloc([]const u8, rem.len);
-                var filled: usize = 0;
-                errdefer {
-                    for (ids[0..filled]) |s| alloc.free(s);
-                    alloc.free(ids);
+
+            if (del_ids.items.len > 0) {
+                const dw = try dag.computeWaves(alloc, del_ids.items, rev_edges);
+                defer {
+                    for (dw) |w| alloc.free(w);
+                    alloc.free(dw);
                 }
-                for (rem, 0..) |m, i| {
-                    ids[i] = try alloc.dupe(u8, m.node_id);
-                    filled = i + 1;
+                for (dw) |w| {
+                    for (w) |nid| {
+                        if (id_to_idx.get(nid)) |idx| try ordered_indices.append(alloc, idx);
+                    }
                 }
-                try waves.append(alloc, .{ .label = try alloc.dupe(u8, "fleet"), .node_ids = ids });
+            }
+            if (fwd_ids.items.len > 0) {
+                const fw = try dag.computeWaves(alloc, fwd_ids.items, fwd_edges);
+                defer {
+                    for (fw) |w| alloc.free(w);
+                    alloc.free(fw);
+                }
+                for (fw) |w| {
+                    for (w) |nid| {
+                        if (id_to_idx.get(nid)) |idx| try ordered_indices.append(alloc, idx);
+                    }
+                }
+            }
+
+            const c_cnt = @min(@max(cfg.canary_count, 1), ordered_indices.items.len);
+            try labels.append(alloc, try alloc.dupe(u8, "canary"));
+            if (c_cnt < ordered_indices.items.len) {
+                try labels.append(alloc, try alloc.dupe(u8, "fleet"));
+                for (ordered_indices.items[c_cnt..]) |idx| {
+                    wave_of[idx] = 1;
+                }
             }
         },
         .by_region, .by_account => {
-            var buckets: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .{};
-            defer {
-                var it = buckets.iterator();
-                while (it.next()) |e| e.value_ptr.deinit(alloc);
-                buckets.deinit(alloc);
-            }
+            var key_to_wave: std.StringHashMapUnmanaged(usize) = .{};
+            defer key_to_wave.deinit(alloc);
             var keys: std.ArrayList([]const u8) = .empty;
             defer keys.deinit(alloc);
 
             for (muts.items) |m| {
                 const key = if (cfg.mode == .by_region) m.region else m.account_id;
-                const gop = try buckets.getOrPut(alloc, key);
+                const gop = try key_to_wave.getOrPut(alloc, key);
                 if (!gop.found_existing) {
-                    gop.value_ptr.* = .empty;
+                    gop.value_ptr.* = 0;
                     try keys.append(alloc, key);
                 }
-                try gop.value_ptr.append(alloc, m.node_id);
             }
             std.mem.sort([]const u8, keys.items, {}, struct {
                 fn lt(_: void, a: []const u8, b: []const u8) bool {
@@ -188,49 +209,91 @@ pub fn buildRolloutWaves(
                 }
             }.lt);
 
-            for (keys.items) |k| {
-                const list = buckets.get(k).?;
-                var ids = try alloc.alloc([]const u8, list.items.len);
-                var filled: usize = 0;
-                errdefer {
-                    for (ids[0..filled]) |s| alloc.free(s);
-                    alloc.free(ids);
-                }
-                for (list.items, 0..) |nid, i| {
-                    ids[i] = try alloc.dupe(u8, nid);
-                    filled = i + 1;
-                }
-                const pfx = if (cfg.mode == .by_region) "region:" else "account:";
-                const lbl = try std.fmt.allocPrint(alloc, "{s}{s}", .{ pfx, k });
-                try waves.append(alloc, .{ .label = lbl, .node_ids = ids });
+            const pfx = if (cfg.mode == .by_region) "region:" else "account:";
+            for (keys.items, 0..) |k, wi| {
+                try key_to_wave.put(alloc, k, wi);
+                try labels.append(alloc, try std.fmt.allocPrint(alloc, "{s}{s}", .{ pfx, k }));
+            }
+            for (muts.items, 0..) |m, i| {
+                const key = if (cfg.mode == .by_region) m.region else m.account_id;
+                wave_of[i] = key_to_wave.get(key).?;
             }
         },
         .by_env => {
-            var buckets: [4]std.ArrayList([]const u8) = .{ .empty, .empty, .empty, .empty };
-            defer for (&buckets) |*b| b.deinit(alloc);
-
-            for (muts.items) |m| {
-                const r = envRank(m.node_id);
-                try buckets[r].append(alloc, m.node_id);
-            }
+            var present: [4]bool = .{ false, false, false, false };
+            for (muts.items) |m| present[envRank(m.node_id)] = true;
+            var rank_to_wave: [4]usize = .{ 0, 0, 0, 0 };
             for (0..4) |r_idx| {
-                if (buckets[r_idx].items.len == 0) continue;
-                var ids = try alloc.alloc([]const u8, buckets[r_idx].items.len);
-                var filled: usize = 0;
-                errdefer {
-                    for (ids[0..filled]) |s| alloc.free(s);
-                    alloc.free(ids);
-                }
-                for (buckets[r_idx].items, 0..) |nid, i| {
-                    ids[i] = try alloc.dupe(u8, nid);
-                    filled = i + 1;
-                }
-                try waves.append(alloc, .{
-                    .label = try alloc.dupe(u8, envLabel(@intCast(r_idx))),
-                    .node_ids = ids,
-                });
+                if (!present[r_idx]) continue;
+                rank_to_wave[r_idx] = labels.items.len;
+                try labels.append(alloc, try alloc.dupe(u8, envLabel(@intCast(r_idx))));
+            }
+            for (muts.items, 0..) |m, i| {
+                wave_of[i] = rank_to_wave[envRank(m.node_id)];
             }
         },
+    }
+
+    // Fixed-point cross-wave DAG relaxation:
+    // - Forward edges (u -> v): dependent v must run in a wave >= upstream u (when neither is pure DELETE).
+    // - Reverse edges (dep -> upstream): upstream DELETE must run in a wave >= dependent dep.
+    if (labels.items.len > 1) {
+        var iter: usize = 0;
+        while (iter < muts.items.len) : (iter += 1) {
+            var changed = false;
+            for (fwd_edges) |e| {
+                const u = id_to_idx.get(e.from) orelse continue;
+                const v = id_to_idx.get(e.to) orelse continue;
+                if (muts.items[u].action != .DELETE and muts.items[v].action != .DELETE) {
+                    if (wave_of[v] < wave_of[u]) {
+                        wave_of[v] = wave_of[u];
+                        changed = true;
+                    }
+                }
+            }
+            for (rev_edges) |e| {
+                const dep = id_to_idx.get(e.from) orelse continue;
+                const upstream = id_to_idx.get(e.to) orelse continue;
+                if (muts.items[upstream].action == .DELETE) {
+                    if (wave_of[upstream] < wave_of[dep]) {
+                        wave_of[upstream] = wave_of[dep];
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+    }
+
+    var waves: std.ArrayList(RolloutWave) = .empty;
+    errdefer {
+        for (waves.items) |*w| w.deinit(alloc);
+        waves.deinit(alloc);
+    }
+
+    for (labels.items, 0..) |lbl, wi| {
+        var count: usize = 0;
+        for (wave_of) |w| {
+            if (w == wi) count += 1;
+        }
+        if (count == 0) continue;
+
+        var ids = try alloc.alloc([]const u8, count);
+        var filled: usize = 0;
+        errdefer {
+            for (ids[0..filled]) |s| alloc.free(s);
+            alloc.free(ids);
+        }
+        for (muts.items, 0..) |m, i| {
+            if (wave_of[i] == wi) {
+                ids[filled] = try alloc.dupe(u8, m.node_id);
+                filled += 1;
+            }
+        }
+        try waves.append(alloc, .{
+            .label = try alloc.dupe(u8, lbl),
+            .node_ids = ids,
+        });
     }
 
     return try waves.toOwnedSlice(alloc);

@@ -6,6 +6,8 @@ const ir_mod = @import("../ir/graph_ir.zig");
 const shim_mod = @import("../shim/client.zig");
 const gs = @import("../store/graph_store.zig");
 const sqlite_mod = @import("../store/sqlite.zig");
+const migrate_mod = @import("../store/migrate.zig");
+const dag = @import("../engine/dag.zig");
 const planner = @import("../engine/planner.zig");
 const executor = @import("../engine/executor.zig");
 const scheduler = @import("../engine/scheduler.zig");
@@ -1268,6 +1270,345 @@ test "Verification Gate 8: Netflix Chaos Monkey (Transient RPC Retries + Crash S
     var p_final = try planner.planGraph(alloc, io, store, &pm, &ir_v2, .{ .force_refresh = true });
     defer p_final.deinit();
     try std.testing.expectEqual(@as(usize, 0), p_final.mutationCount());
+}
+
+// ============================================================================
+// Verification Gate 9: Resilience Hardening Regression Suite (Findings 1–12)
+// ============================================================================
+test "Verification Gate 9: Resilience Hardening Regression Suite (Findings 1-12)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = Io.Clock.real.now(io).nanoseconds;
+    const db_path = try std.fmt.allocPrint(alloc, "/tmp/substate-gate10-{d}.db", .{tag});
+    defer alloc.free(db_path);
+    defer Io.Dir.cwd().deleteFile(io, db_path) catch {};
+
+    const cloud_file = try std.fmt.allocPrint(alloc, "/tmp/substate-gate10-cloud-{d}.json", .{tag});
+    defer alloc.free(cloud_file);
+    defer Io.Dir.cwd().deleteFile(io, cloud_file) catch {};
+
+    const sqlite = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    // ------------------------------------------------------------------------
+    // Finding 1: Fenced reconcileNodeState & observer guards vs active leases/IN_FLIGHT
+    // ------------------------------------------------------------------------
+    try store.upsertNode(.{
+        .node_id = "f1/node",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:1",
+        .type_name = "aws_s3_bucket",
+    });
+    const t0 = executor.nowUnixSeconds(io);
+    var lease1 = try store.acquireSubgraphLease(alloc, &.{"f1/node"}, "run-active", t0, 30);
+    defer lease1.deinit(alloc);
+    try store.beginApplyIntent("f1-int-1", "run-active", "f1/node", lease1.fencing_token, .CREATE, "{}", t0 + 1);
+
+    // Unfenced reconcile while lease is active MUST return SubgraphLocked!
+    try std.testing.expectError(
+        error.SubgraphLocked,
+        store.reconcileNodeState("f1/node", null, null, "{\"id\":\"evil\"}", null, null, .CLEAN, t0 + 2),
+    );
+    // Background observer writes MUST NOT overwrite IN_FLIGHT or actively leased nodes!
+    try store.updateObservedState("f1/node", "{\"id\":\"observer\"}", null, null, .DRIFTED, t0 + 2);
+    try store.markNodeStatus("f1/node", .DRIFTED, t0 + 2);
+    {
+        var n = (try store.getNode(alloc, "f1/node")).?;
+        defer n.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.IN_FLIGHT, n.status);
+        try std.testing.expect(n.live_state_json == null);
+    }
+
+    // ------------------------------------------------------------------------
+    // Finding 2: HeartbeatCtx sets lease_lost on renewLease failure (fail-closed)
+    // ------------------------------------------------------------------------
+    try store.releaseLease("run-active");
+    var hb = executor.HeartbeatCtx{
+        .io = io,
+        .store = store,
+        .run_id = "run-active",
+        .fencing_token = lease1.fencing_token,
+        .ttl_sec = 3, // interval_sec = 1s
+    };
+    const hb_thread = try std.Thread.spawn(.{}, executor.HeartbeatCtx.run, .{&hb});
+    hb_thread.join();
+    try std.testing.expect(hb.lease_lost.load(.acquire));
+
+    // Reconcile f1/node cleanly after lease release so we can proceed.
+    try store.reconcileNodeState("f1/node", "f1-int-1", null, null, null, null, .CLEAN, t0 + 40);
+
+    // ------------------------------------------------------------------------
+    // Findings 3 & 11: Short IN_PROGRESS idempotency TTL (no 24h SIGKILL lockout)
+    //                  & completeIdempotencyKey honors short retention TTL
+    // ------------------------------------------------------------------------
+    {
+        var b1 = try store.beginIdempotencyKey(alloc, "f3-key", "fp-a", "run-1", 5000, 30);
+        defer b1.deinit(alloc);
+        try std.testing.expect(b1 == .acquired);
+        // Active renewal extends IN_PROGRESS lease to 5050
+        try store.renewIdempotencyKey("f3-key", "run-1", 5020, 30);
+        try std.testing.expectError(error.IdempotencyKeyInProgress, store.beginIdempotencyKey(alloc, "f3-key", "fp-a", "run-2", 5045, 30));
+        // After simulated SIGKILL (no renewal), key unlocks at t=5055 instead of 24h later!
+        var b2 = try store.beginIdempotencyKey(alloc, "f3-key", "fp-a", "run-2", 5055, 30);
+        defer b2.deinit(alloc);
+        try std.testing.expect(b2 == .acquired);
+        // Completing with short retention_ttl_sec = 60 replays at 5100 and expires at 5120 (NOT 86400s!).
+        try store.completeIdempotencyKey("f3-key", "run-2", "COMPLETED", "COMPLETED", "{\"created\":1}", 5056, 60);
+        var b3 = try store.beginIdempotencyKey(alloc, "f3-key", "fp-a", "run-3", 5100, 30);
+        defer b3.deinit(alloc);
+        try std.testing.expect(b3 == .replayed);
+        var b4 = try store.beginIdempotencyKey(alloc, "f3-key", "fp-a", "run-4", 5120, 30);
+        defer b4.deinit(alloc);
+        try std.testing.expect(b4 == .acquired);
+    }
+
+    // ------------------------------------------------------------------------
+    // Finding 5: Partial apply error preserves new_state_json with RECONCILE_NEEDED
+    //            + expanded naturalIdAttrForType & arn fallback
+    // ------------------------------------------------------------------------
+    {
+        const probe_lambda = try executor.buildReconcileProbeState(
+            alloc,
+            "aws_lambda_function",
+            "{\"id\":{\"$unknown\":true},\"function_name\":\"my-fn\"}",
+        );
+        defer alloc.free(probe_lambda);
+        try std.testing.expect(std.mem.indexOf(u8, probe_lambda, "\"id\":\"my-fn\"") != null);
+
+        const probe_arn = try executor.buildReconcileProbeState(
+            alloc,
+            "aws_custom_resource",
+            "{\"id\":null,\"arn\":\"arn:aws:svc:eu-north-1:111122223333:res/x\"}",
+        );
+        defer alloc.free(probe_arn);
+        try std.testing.expect(std.mem.indexOf(u8, probe_arn, "\"id\":\"arn:aws:svc:eu-north-1:111122223333:res/x\"") != null);
+
+        const partial_db_path = try std.fmt.allocPrint(alloc, "/tmp/substate-partial-{d}.db", .{tag});
+        defer alloc.free(partial_db_path);
+        defer Io.Dir.cwd().deleteFile(io, partial_db_path) catch {};
+
+        const partial_sq = try sqlite_mod.SqliteStore.open(alloc, io, partial_db_path);
+        const partial_store = partial_sq.graphStore();
+        defer partial_store.deinit();
+
+        const shim = try shim_mod.Client.init(alloc, io, tfshimBin());
+        defer shim.deinit();
+
+        const partial_ir_json = try std.fmt.allocPrint(alloc,
+            \\{{
+            \\  "ir_version": 1,
+            \\  "providers": {{
+            \\    "aws:111122223333": {{
+            \\      "binary": "{s}",
+            \\      "args": ["-protocol", "5"],
+            \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+            \\    }}
+            \\  }},
+            \\  "nodes": [
+            \\    {{
+            \\      "id": "partial/bucket",
+            \\      "account_id": "111122223333",
+            \\      "region": "eu-north-1",
+            \\      "type": "aws_s3_bucket",
+            \\      "config": {{ "bucket": "partial-err-bucket", "tags": {{ "__test_partial_error": "true" }} }}
+            \\    }}
+            \\  ]
+            \\}}
+        , .{ testproviderBin(), cloud_file });
+        defer alloc.free(partial_ir_json);
+
+        var partial_ir = try ir_mod.parseGraphIR(alloc, partial_ir_json);
+        defer partial_ir.deinit();
+        var pm = planner.ProviderManager.init(alloc, io, shim, &partial_ir, null);
+        defer pm.deinit();
+
+        var p_part = try planner.planGraph(alloc, io, partial_store, &pm, &partial_ir, .{});
+        defer p_part.deinit();
+        try std.testing.expectError(
+            error.ProviderDiagnosticError,
+            executor.applyPlan(alloc, io, partial_store, &pm, &partial_ir, &p_part, .{ .run_id = "partial-run-1" }),
+        );
+        // Partial state MUST have been persisted with status = RECONCILE_NEEDED (not dropped!).
+        var pnode = (try partial_store.getNode(alloc, "partial/bucket")).?;
+        defer pnode.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.RECONCILE_NEEDED, pnode.status);
+        try std.testing.expect(pnode.live_state_json != null);
+        try std.testing.expect(std.mem.indexOf(u8, pnode.live_state_json.?, "partial-err-bucket") != null);
+
+        // Startup reconcileInFlight recovers RECONCILE_NEEDED -> CLEAN!
+        const rec_cnt = try executor.reconcileInFlight(alloc, io, partial_store, &pm);
+        try std.testing.expectEqual(@as(usize, 1), rec_cnt);
+        var pnode2 = (try partial_store.getNode(alloc, "partial/bucket")).?;
+        defer pnode2.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.CLEAN, pnode2.status);
+
+        // Finding 12: Graceful shutdown_requested stops apply cleanly with error.Interrupted!
+        executor.shutdown_requested.store(true, .release);
+        defer executor.shutdown_requested.store(false, .release);
+        try std.testing.expectError(
+            error.Interrupted,
+            executor.applyPlan(alloc, io, partial_store, &pm, &partial_ir, &p_part, .{ .run_id = "sigint-run" }),
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Finding 7: DAG-aware buildRolloutWaves across cross-wave $ref & DELETE edges
+    // ------------------------------------------------------------------------
+    {
+        var items = try alloc.alloc(planner.PlannedNode, 2);
+        items[0] = .{
+            .node_id = try alloc.dupe(u8, "dev/subnet"),
+            .account_id = try alloc.dupe(u8, "111122223333"),
+            .region = try alloc.dupe(u8, "eu-north-1"),
+            .provider_key = try alloc.dupe(u8, "aws:1"),
+            .type_name = try alloc.dupe(u8, "aws_subnet"),
+            .kind = .resource,
+            .action = .CREATE,
+        };
+        items[1] = .{
+            .node_id = try alloc.dupe(u8, "prod/vpc"),
+            .account_id = try alloc.dupe(u8, "111122223333"),
+            .region = try alloc.dupe(u8, "eu-north-1"),
+            .provider_key = try alloc.dupe(u8, "aws:1"),
+            .type_name = try alloc.dupe(u8, "aws_vpc"),
+            .kind = .resource,
+            .action = .CREATE,
+        };
+        var mock_plan = planner.GraphPlan{
+            .alloc = alloc,
+            .items = items,
+            .dirty_node_ids = try alloc.alloc([]const u8, 0),
+            .touched_accounts = try alloc.alloc([]const u8, 0),
+            .refreshed_count = 0,
+            .local_eval_ns = 0,
+        };
+        defer mock_plan.deinit();
+
+        const fwd = [_]dag.Edge{.{ .from = "prod/vpc", .to = "dev/subnet" }};
+        // Even though dev/subnet is env:dev (wave 0) and prod/vpc is env:prod (wave 1),
+        // cross-wave DAG relaxation MUST keep prod/vpc's wave <= dev/subnet's wave!
+        const by_env_waves = try resilience.buildRolloutWaves(alloc, &mock_plan, &fwd, &.{}, .{ .mode = .by_env });
+        defer {
+            for (by_env_waves) |*w| w.deinit(alloc);
+            alloc.free(by_env_waves);
+        }
+        var vpc_w: usize = 99;
+        var sub_w: usize = 99;
+        for (by_env_waves, 0..) |w, wi| {
+            for (w.node_ids) |nid| {
+                if (std.mem.eql(u8, nid, "prod/vpc")) vpc_w = wi;
+                if (std.mem.eql(u8, nid, "dev/subnet")) sub_w = wi;
+            }
+        }
+        try std.testing.expect(vpc_w <= sub_w);
+
+        // Under canary (count=1), even though dev/subnet appeared first in plan.items,
+        // topological canary selection MUST put upstream prod/vpc in Wave 0 and dev/subnet in Wave 1!
+        const canary_waves = try resilience.buildRolloutWaves(alloc, &mock_plan, &fwd, &.{}, .{ .mode = .canary, .canary_count = 1 });
+        defer {
+            for (canary_waves) |*w| w.deinit(alloc);
+            alloc.free(canary_waves);
+        }
+        try std.testing.expectEqual(@as(usize, 2), canary_waves.len);
+        try std.testing.expectEqualStrings("prod/vpc", canary_waves[0].node_ids[0]);
+        try std.testing.expectEqualStrings("dev/subnet", canary_waves[1].node_ids[0]);
+    }
+
+    // ------------------------------------------------------------------------
+    // Finding 8: Bounded Client.callRaw RPC timeout returns error.RpcTimeout
+    // ------------------------------------------------------------------------
+    {
+        const sock_path = try std.fmt.allocPrint(alloc, "/tmp/substate-hung-rpc-{d}.sock", .{tag});
+        defer alloc.free(sock_path);
+        defer Io.Dir.cwd().deleteFile(io, sock_path) catch {};
+
+        const ua = try Io.net.UnixAddress.init(sock_path);
+        var server = try ua.listen(io, .{});
+        defer server.deinit(io);
+
+        const AcceptCtx = struct {
+            io: Io,
+            srv: *Io.net.Server,
+            done: std.atomic.Value(bool) = .init(false),
+            fn run(ctx: *@This()) void {
+                var conn = ctx.srv.accept(ctx.io) catch return;
+                defer conn.close(ctx.io);
+                // Intentionally hold connection open silently without replying until test exits.
+                while (!ctx.done.load(.acquire)) {
+                    Io.sleep(ctx.io, Io.Duration.fromMilliseconds(20), .awake) catch break;
+                }
+            }
+        };
+        var actx = AcceptCtx{ .io = io, .srv = &server };
+        const athread = try std.Thread.spawn(.{}, AcceptCtx.run, .{&actx});
+        defer {
+            actx.done.store(true, .release);
+            athread.join();
+        }
+
+        const hung_client = try shim_mod.Client.initUnix(alloc, io, sock_path);
+        defer hung_client.deinit();
+        hung_client.setRpcTimeoutSec(1);
+
+        try std.testing.expectError(error.RpcTimeout, hung_client.callRaw("resource.read", "{}"));
+    }
+
+    // ------------------------------------------------------------------------
+    // Finding 9: migrateStore safety guards & full-field verifyStoreParity
+    // ------------------------------------------------------------------------
+    {
+        const src_sq = try sqlite_mod.SqliteStore.open(alloc, io, ":memory:");
+        const src = src_sq.graphStore();
+        defer src.deinit();
+        const dst_sq = try sqlite_mod.SqliteStore.open(alloc, io, ":memory:");
+        const dst = dst_sq.graphStore();
+        defer dst.deinit();
+
+        try src.upsertNode(.{
+            .node_id = "m/n1",
+            .account_id = "111122223333",
+            .region = "eu-north-1",
+            .provider_key = "aws:1",
+            .type_name = "aws_s3_bucket",
+            .schema_version = 3,
+            .desired_config_json = "{\"bucket\":\"b\"}",
+            .live_state_json = "{\"id\":\"b\"}",
+            .private_state_blob = "cHJpdjE=",
+            .identity_json = "{\"id\":\"b\"}",
+            .fencing_token = 9,
+        });
+
+        // Active lease on src MUST block migration with ActiveOperationsInProgress!
+        var mlease = try src.acquireSubgraphLease(alloc, &.{"m/n1"}, "mig-active", executor.nowUnixSeconds(io), 60);
+        defer mlease.deinit(alloc);
+        try std.testing.expectError(error.ActiveOperationsInProgress, migrate_mod.migrateStore(alloc, io, src, dst));
+        try src.releaseLease("mig-active");
+
+        // Now migrate cleanly -> parity in_sync == true
+        const mrep = try migrate_mod.migrateStore(alloc, io, src, dst);
+        try std.testing.expect(mrep.parity.in_sync);
+
+        // Mutate private_state_blob on dst -> verifyStoreParity MUST catch the mismatch!
+        try dst.upsertNode(.{
+            .node_id = "m/n1",
+            .account_id = "111122223333",
+            .region = "eu-north-1",
+            .provider_key = "aws:1",
+            .type_name = "aws_s3_bucket",
+            .schema_version = 3,
+            .desired_config_json = "{\"bucket\":\"b\"}",
+            .live_state_json = "{\"id\":\"b\"}",
+            .private_state_blob = "RElGRkVSRU5U",
+            .identity_json = "{\"id\":\"b\"}",
+            .fencing_token = 9,
+        });
+        const par_bad = try migrate_mod.verifyStoreParity(alloc, src, dst);
+        try std.testing.expect(!par_bad.in_sync);
+        try std.testing.expectEqual(@as(usize, 1), par_bad.mismatched_nodes);
+    }
 }
 
 

@@ -165,6 +165,11 @@ pub const Client = struct {
     closed: std.atomic.Value(bool) = .init(false),
     reader_thread: ?std.Thread = null,
     stdin_closed: bool = false,
+    rpc_timeout_sec: i64 = 300,
+
+    pub fn setRpcTimeoutSec(self: *Client, sec: i64) void {
+        self.rpc_timeout_sec = sec;
+    }
 
     pub fn init(alloc: Allocator, io: Io, tfshim_bin: []const u8) !*Client {
         const self = try alloc.create(Client);
@@ -351,6 +356,8 @@ pub const Client = struct {
             if (self.closed.load(.acquire)) return error.ShimClosed;
             try self.pending.put(self.alloc, id, &slot);
         }
+        // Guarantee the stack slot pointer is removed from `self.pending` on any early error (including OOM).
+        errdefer self.removePending(id);
 
         const req_line = try std.fmt.allocPrint(
             self.alloc,
@@ -365,34 +372,46 @@ pub const Client = struct {
             if (self.unix_stream) |s| {
                 var wbuf: [4096]u8 = undefined;
                 var sw = s.writer(self.io, &wbuf);
-                sw.interface.writeAll(req_line) catch {
-                    self.removePending(id);
-                    return error.ShimClosed;
-                };
-                sw.interface.flush() catch {
-                    self.removePending(id);
-                    return error.ShimClosed;
-                };
+                sw.interface.writeAll(req_line) catch return error.ShimClosed;
+                sw.interface.flush() catch return error.ShimClosed;
             } else if (self.child) |c| {
-                const stdin_file = c.stdin orelse {
-                    self.removePending(id);
-                    return error.ShimClosed;
-                };
-                stdin_file.writeStreamingAll(self.io, req_line) catch {
-                    self.removePending(id);
-                    return error.ShimClosed;
-                };
+                const stdin_file = c.stdin orelse return error.ShimClosed;
+                stdin_file.writeStreamingAll(self.io, req_line) catch return error.ShimClosed;
             } else {
-                self.removePending(id);
                 return error.ShimClosed;
             }
         }
 
-        self.pending_mu.lockUncancelable(self.io);
-        while (!slot.done) {
-            slot.cond.waitUncancelable(self.io, &self.pending_mu);
+        {
+            self.pending_mu.lockUncancelable(self.io);
+            defer self.pending_mu.unlock(self.io);
+            if (self.rpc_timeout_sec > 0) {
+                const deadline = Io.Clock.Timestamp.fromNow(self.io, .{
+                    .raw = Io.Duration.fromSeconds(self.rpc_timeout_sec),
+                    .clock = .awake,
+                });
+                while (!slot.done) {
+                    slot.cond.waitTimeout(self.io, &self.pending_mu, .{ .deadline = deadline }) catch |err| switch (err) {
+                        error.Timeout => {
+                            if (slot.done) break;
+                            _ = self.pending.remove(id);
+                            slot.done = true;
+                            return error.RpcTimeout;
+                        },
+                        error.Canceled => {
+                            if (slot.done) break;
+                            _ = self.pending.remove(id);
+                            slot.done = true;
+                            return error.ShimClosed;
+                        },
+                    };
+                }
+            } else {
+                while (!slot.done) {
+                    slot.cond.waitUncancelable(self.io, &self.pending_mu);
+                }
+            }
         }
-        self.pending_mu.unlock(self.io);
 
         return slot.response_line orelse error.ShimClosed;
     }

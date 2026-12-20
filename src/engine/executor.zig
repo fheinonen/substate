@@ -102,14 +102,20 @@ pub const ApplySummary = struct {
     }
 };
 
+/// Process-wide graceful shutdown flag set by SIGINT/SIGTERM handlers in `main.zig`.
+/// Workers check this before starting new waves or cloud mutations so in-flight commits
+/// finish and subgraph leases are released cleanly.
+pub var shutdown_requested: std.atomic.Value(bool) = .init(false);
+
 pub fn nowUnixSeconds(io: Io) i64 {
     return @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, 1_000_000_000));
 }
 
 /// Crash-Safe Step 4 (Startup Reconciliation):
 /// Finds any node stuck in `IN_FLIGHT` or `RECONCILE_NEEDED` whose lease has expired,
-/// invokes `resource.read` (using live state or planned identifiers from `wal_intents`),
+/// acquires a short per-node lease to fence out concurrent runners, invokes `resource.read`,
 /// adopts the real cloud state into `nodes`, and marks incomplete WAL intents complete.
+/// Continues reconciling remaining stuck nodes even if one node fails, returning the first error.
 pub fn reconcileInFlight(
     alloc: Allocator,
     io: Io,
@@ -124,43 +130,80 @@ pub fn reconcileInFlight(
     }
 
     var reconciled: usize = 0;
-    for (stuck) |rec| {
-        _ = try providers.ensureOpen(rec.node.provider_key);
+    var first_err: ?anyerror = null;
 
-        // Probe remote resource using prior live_state if present, or planned_state with $unknown->null
-        // plus natural-key planned identifier hydration so real providers (e.g. aws_s3_bucket) can
-        // look up an already-created resource whose ID was not committed before a crash.
-        const probe_src = rec.node.live_state_json orelse rec.planned_state_json orelse "{}";
-        const probe_state = try buildReconcileProbeState(alloc, rec.node.type_name, probe_src);
-        defer alloc.free(probe_state);
+    for (stuck, 0..) |rec, idx| {
+        if (shutdown_requested.load(.acquire)) {
+            first_err = first_err orelse error.Interrupted;
+            break;
+        }
 
-        var rres = try providers.client.resourceRead(.{
-            .provider_key = rec.node.provider_key,
-            .type_name = rec.node.type_name,
-            .current_state_json = probe_state,
-            .private_b64 = rec.node.private_state_blob,
-            .current_identity_json = rec.node.identity_json,
-        });
-        defer rres.deinit();
-        if (rres.has_error_diag) return error.ProviderDiagnosticError;
+        const rec_run_id = try std.fmt.allocPrint(alloc, "reconcile-{d}-{d}", .{ now, idx });
+        defer alloc.free(rec_run_id);
 
-        try store.reconcileNodeState(
-            rec.node.node_id,
-            rec.intent_id,
-            rres.new_state_json,
-            rres.private_b64 orelse rec.node.private_state_blob,
-            rres.new_identity_json orelse rec.node.identity_json,
-            .CLEAN,
-            nowUnixSeconds(io),
-        );
+        const seed = [_][]const u8{rec.node.node_id};
+        var lease = store.acquireSubgraphLease(alloc, &seed, rec_run_id, nowUnixSeconds(io), 30) catch |err| {
+            // Another active runner owns this node/subgraph; skip cleanly without clobbering it.
+            if (err == error.SubgraphLocked) continue;
+            first_err = first_err orelse err;
+            continue;
+        };
+        defer lease.deinit(alloc);
+        defer store.releaseLease(rec_run_id) catch {};
+
+        reconcileSingleNode(alloc, io, store, providers, rec, rec_run_id) catch |err| {
+            first_err = first_err orelse err;
+            continue;
+        };
         reconciled += 1;
     }
+
+    if (first_err) |err| return err;
     return reconciled;
 }
 
+fn reconcileSingleNode(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    providers: *planner.ProviderManager,
+    rec: gs.InFlightRecord,
+    rec_run_id: []const u8,
+) !void {
+    _ = try providers.ensureOpen(rec.node.provider_key);
+
+    // Probe remote resource using prior live_state if present, or planned_state with $unknown->null
+    // plus natural-key planned identifier hydration so real providers (e.g. aws_s3_bucket) can
+    // look up an already-created resource whose ID was not committed before a crash.
+    const probe_src = rec.node.live_state_json orelse rec.planned_state_json orelse "{}";
+    const probe_state = try buildReconcileProbeState(alloc, rec.node.type_name, probe_src);
+    defer alloc.free(probe_state);
+
+    var rres = try providers.client.resourceRead(.{
+        .provider_key = rec.node.provider_key,
+        .type_name = rec.node.type_name,
+        .current_state_json = probe_state,
+        .private_b64 = rec.node.private_state_blob,
+        .current_identity_json = rec.node.identity_json,
+    });
+    defer rres.deinit();
+    if (rres.has_error_diag) return error.ProviderDiagnosticError;
+
+    try store.reconcileNodeState(
+        rec.node.node_id,
+        rec.intent_id,
+        rec_run_id,
+        rres.new_state_json,
+        rres.private_b64 orelse rec.node.private_state_blob,
+        rres.new_identity_json orelse rec.node.identity_json,
+        .CLEAN,
+        nowUnixSeconds(io),
+    );
+}
+
 /// Replaces any `{"$unknown": true}` object with JSON `null` and hydrates `id` from
-/// known natural-key planned identifiers when `id` is null, enabling real provider
-/// `ReadResource` lookup after a crash between `resource.apply` and DB commit.
+/// known natural-key planned identifiers (or `arn` fallback) when `id` is null, enabling
+/// real provider `ReadResource` lookup after a crash between `resource.apply` and DB commit.
 pub fn buildReconcileProbeState(alloc: Allocator, type_name: []const u8, input_json: []const u8) ![]const u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -174,10 +217,19 @@ pub fn buildReconcileProbeState(alloc: Allocator, type_name: []const u8, input_j
         else
             false;
         if (!has_id) {
+            var hydrated = false;
             if (naturalIdAttrForType(type_name)) |nat_attr| {
                 if (cleaned.object.get(nat_attr)) |nv| {
                     if (nv == .string and nv.string.len > 0) {
                         try cleaned.object.put(a, "id", nv);
+                        hydrated = true;
+                    }
+                }
+            }
+            if (!hydrated) {
+                if (cleaned.object.get("arn")) |av| {
+                    if (av == .string and av.string.len > 0) {
+                        try cleaned.object.put(a, "id", av);
                     }
                 }
             }
@@ -190,9 +242,19 @@ fn naturalIdAttrForType(type_name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, type_name, "aws_s3_bucket")) return "bucket";
     if (std.mem.eql(u8, type_name, "aws_iam_role")) return "name";
     if (std.mem.eql(u8, type_name, "aws_iam_user")) return "name";
+    if (std.mem.eql(u8, type_name, "aws_iam_group")) return "name";
+    if (std.mem.eql(u8, type_name, "aws_iam_policy")) return "arn";
     if (std.mem.eql(u8, type_name, "aws_dynamodb_table")) return "name";
     if (std.mem.eql(u8, type_name, "aws_cloudwatch_log_group")) return "name";
     if (std.mem.eql(u8, type_name, "aws_ssm_parameter")) return "name";
+    if (std.mem.eql(u8, type_name, "aws_lambda_function")) return "function_name";
+    if (std.mem.eql(u8, type_name, "aws_ecr_repository")) return "name";
+    if (std.mem.eql(u8, type_name, "aws_kinesis_stream")) return "name";
+    if (std.mem.eql(u8, type_name, "aws_sqs_queue")) return "url";
+    if (std.mem.eql(u8, type_name, "aws_sns_topic")) return "arn";
+    if (std.mem.eql(u8, type_name, "aws_secretsmanager_secret")) return "arn";
+    if (std.mem.eql(u8, type_name, "aws_ecs_cluster")) return "arn";
+    if (std.mem.eql(u8, type_name, "aws_sfn_state_machine")) return "arn";
     return null;
 }
 
@@ -223,15 +285,19 @@ fn stripUnknownVal(a: Allocator, val: std.json.Value) !std.json.Value {
     };
 }
 
-const HeartbeatCtx = struct {
+pub const HeartbeatCtx = struct {
     io: Io,
     store: gs.GraphStore,
     run_id: []const u8,
     fencing_token: i64,
     ttl_sec: i64,
+    idempotency_key: ?[]const u8 = null,
     stop: std.atomic.Value(bool) = .init(false),
+    /// Set atomically if lease or idempotency renewal fails so workers abort immediately
+    /// instead of issuing split-brain cloud mutations after lease loss.
+    lease_lost: std.atomic.Value(bool) = .init(false),
 
-    fn run(self: *HeartbeatCtx) void {
+    pub fn run(self: *HeartbeatCtx) void {
         const interval_sec: i64 = @max(@divTrunc(self.ttl_sec, 3), 1);
         const sleep_chunk_ns: i96 = 100_000_000; // 100ms polling for fast shutdown
         const chunks_per_beat: usize = @intCast(interval_sec * 10);
@@ -242,21 +308,28 @@ const HeartbeatCtx = struct {
                 Io.sleep(self.io, Io.Duration.fromNanoseconds(sleep_chunk_ns), .awake) catch {};
             }
             if (self.stop.load(.acquire)) return;
-            self.store.renewLease(self.run_id, self.fencing_token, nowUnixSeconds(self.io), self.ttl_sec) catch {
+            const now = nowUnixSeconds(self.io);
+            self.store.renewLease(self.run_id, self.fencing_token, now, self.ttl_sec) catch {
+                self.lease_lost.store(true, .release);
                 return;
             };
+            if (self.idempotency_key) |ikey| {
+                self.store.renewIdempotencyKey(ikey, self.run_id, now, self.ttl_sec) catch {
+                    self.lease_lost.store(true, .release);
+                    return;
+                };
+            }
         }
     }
 };
 
 /// Executes a GraphPlan using:
-/// 1. Stripe idempotency key verification / cached replay
-/// 2. Google SRE rolling-window error-budget enforcement & immutable run_history audit
-/// 3. Automatic startup reconciliation of expired `IN_FLIGHT` nodes
-/// 4. Policy guardrail verification (including Cloudflare shrinking-graph delete-ratio guardrail)
-/// 5. Atomic subgraph lease acquisition + background TTL heartbeat
-/// 6. Cloudflare staged rollout waves & canary circuit breaker
-/// 7. Parallel DAG wave execution via AdaptiveScheduler with Netflix Chaos Monkey & exponential-backoff retries
+/// 1. Stripe idempotency key verification / cached replay (short IN_PROGRESS lease TTL + heartbeated renewal)
+/// 2. Automatic fenced startup reconciliation of expired `IN_FLIGHT` / `RECONCILE_NEEDED` nodes
+/// 3. Policy guardrail verification (including Cloudflare shrinking-graph delete-ratio guardrail)
+/// 4. Atomic subgraph lease acquisition + background TTL heartbeat with fail-closed lease-loss cancellation
+/// 5. DAG-aware Cloudflare staged rollout waves & canary circuit breaker
+/// 6. Parallel DAG wave execution via AdaptiveScheduler with Netflix Chaos Monkey fault injection
 pub fn applyPlan(
     alloc: Allocator,
     io: Io,
@@ -267,12 +340,15 @@ pub fn applyPlan(
     opts: ApplyOptions,
 ) !ApplySummary {
     if (opts.policy.shadow_mode) return error.ShadowModeMutationBlocked;
+    if (shutdown_requested.load(.acquire)) return error.Interrupted;
     const run_started_at = nowUnixSeconds(io);
 
     // 1. Stripe Idempotency Key Gate:
     //    - Rejects mismatched fingerprint with IdempotencyKeyConflict (422)
     //    - Rejects concurrent in-flight duplicate with IdempotencyKeyInProgress (409)
     //    - Returns cached ApplySummary immediately on COMPLETED replay (0 AWS calls!)
+    //    - Uses short `opts.lease_ttl_sec` while IN_PROGRESS (heartbeated) so SIGKILL/OOM
+    //      never locks retries out for 24h; expands to `opts.idempotency_ttl_sec` on COMPLETED.
     var idem_acquired = false;
     if (opts.idempotency_key) |ikey| {
         var fp_buf: [64]u8 = undefined;
@@ -282,13 +358,14 @@ pub fn applyPlan(
             fp_buf = try plan.computeDigestHex(alloc);
             break :blk &fp_buf;
         };
+        const in_progress_ttl = @max(opts.lease_ttl_sec, 10);
         var begin_res = try store.beginIdempotencyKey(
             alloc,
             ikey,
             fp,
             opts.run_id,
             run_started_at,
-            opts.idempotency_ttl_sec,
+            in_progress_ttl,
         );
         defer begin_res.deinit(alloc);
         switch (begin_res) {
@@ -302,7 +379,7 @@ pub fn applyPlan(
     }
     errdefer if (idem_acquired) {
         if (opts.idempotency_key) |ikey| {
-            store.completeIdempotencyKey(ikey, opts.run_id, "FAILED", "FAILED", null, nowUnixSeconds(io)) catch {};
+            store.completeIdempotencyKey(ikey, opts.run_id, "FAILED", "FAILED", null, nowUnixSeconds(io), 0) catch {};
         }
     };
 
@@ -368,7 +445,7 @@ pub fn applyPlan(
             if (opts.idempotency_key) |ikey| {
                 const sjson = try summary.toJson(alloc);
                 defer alloc.free(sjson);
-                try store.completeIdempotencyKey(ikey, opts.run_id, "COMPLETED", "COMPLETED", sjson, nowUnixSeconds(io));
+                try store.completeIdempotencyKey(ikey, opts.run_id, "COMPLETED", "COMPLETED", sjson, nowUnixSeconds(io), opts.idempotency_ttl_sec);
             }
         }
         return summary;
@@ -387,13 +464,14 @@ pub fn applyPlan(
 
     summary.fencing_token = lease.fencing_token;
 
-    // Start lease heartbeat thread.
+    // Start lease + idempotency heartbeat thread (fail-closed on renewal error).
     var hb = HeartbeatCtx{
         .io = io,
         .store = store,
         .run_id = opts.run_id,
         .fencing_token = lease.fencing_token,
         .ttl_sec = opts.lease_ttl_sec,
+        .idempotency_key = if (idem_acquired) opts.idempotency_key else null,
     };
     const hb_thread = try std.Thread.spawn(.{}, HeartbeatCtx.run, .{&hb});
     defer {
@@ -418,8 +496,24 @@ pub fn applyPlan(
         }
     }
 
-    // Partition mutations into Cloudflare-style staged rollout waves (or a single wave for .all).
-    const rollout_waves = try resilience.buildRolloutWaves(alloc, plan, opts.rollout);
+    const stored_edges = try store.listEdges(alloc);
+    defer {
+        for (stored_edges) |*e| e.deinit(alloc);
+        alloc.free(stored_edges);
+    }
+    var rev_edges: std.ArrayList(dag.Edge) = .empty;
+    defer rev_edges.deinit(alloc);
+    for (stored_edges) |e| {
+        try rev_edges.append(alloc, .{ .from = e.to_node_id, .to = e.from_node_id });
+    }
+    var fwd_edges: std.ArrayList(dag.Edge) = .empty;
+    defer fwd_edges.deinit(alloc);
+    for (graph_ir.edges) |e| {
+        try fwd_edges.append(alloc, .{ .from = e.from_node_id, .to = e.to_node_id });
+    }
+
+    // Partition mutations into DAG-aware Cloudflare staged rollout waves (or a single wave for .all).
+    const rollout_waves = try resilience.buildRolloutWaves(alloc, plan, fwd_edges.items, rev_edges.items, opts.rollout);
     defer {
         for (rollout_waves) |*w| w.deinit(alloc);
         alloc.free(rollout_waves);
@@ -438,6 +532,7 @@ pub fn applyPlan(
         providers: *planner.ProviderManager,
         opts: ApplyOptions,
         chaos: *resilience.ChaosMonkey,
+        lease_lost: *std.atomic.Value(bool),
         fencing_token: i64,
         live_mu: *Io.Mutex,
         live_states: *std.StringHashMapUnmanaged([]const u8),
@@ -449,12 +544,21 @@ pub fn applyPlan(
         deleted: std.atomic.Value(usize) = .init(0),
         failed_ops: std.atomic.Value(usize) = .init(0),
 
+        fn checkActive(self: *const @This()) !void {
+            if (self.lease_lost.load(.acquire)) return error.LeaseLost;
+            if (shutdown_requested.load(.acquire)) return error.Interrupted;
+        }
+
+        /// Executes `resource.apply` with exponential-backoff retry ONLY for pre-send transient faults
+        /// (e.g. Chaos Monkey pre-send fault injection). Never blindly retries after sending a mutation
+        /// over the wire (ShimClosed / RpcTimeout), leaving the node IN_FLIGHT for safe WAL reconciliation.
         fn resourceApplyWithRetry(
             self: *@This(),
             req: shim_mod.ResourceApplyParams,
         ) !shim_mod.ResourceApplyResult {
             var attempt: u8 = 0;
             while (true) : (attempt += 1) {
+                try self.checkActive();
                 self.chaos.maybeInjectLatency();
                 if (self.chaos.shouldInjectRpcFailure()) {
                     if (attempt < self.opts.chaos.max_retries) {
@@ -463,16 +567,7 @@ pub fn applyPlan(
                     }
                     return error.ChaosInjectedRpcFailure;
                 }
-                const res = self.providers.client.resourceApply(req) catch |err| {
-                    if (attempt < self.opts.chaos.max_retries and
-                        (err == error.BrokenPipe or err == error.ConnectionResetByPeer or err == error.EndOfStream))
-                    {
-                        self.chaos.backoffSleep(attempt);
-                        continue;
-                    }
-                    return err;
-                };
-                return res;
+                return try self.providers.client.resourceApply(req);
             }
         }
 
@@ -481,6 +576,7 @@ pub fn applyPlan(
         fn destroyPhaseNode(task: scheduler.AdaptiveScheduler.Task) !void {
             const self: *@This() = @ptrCast(@alignCast(task.ctx));
             errdefer _ = self.failed_ops.fetchAdd(1, .monotonic);
+            try self.checkActive();
             const pn = self.mutating_map.get(task.id).?;
             if (pn.prior_state_json == null) return;
 
@@ -515,6 +611,7 @@ pub fn applyPlan(
                 del_id = try self.alloc.dupe(u8, pi);
             }
 
+            try self.checkActive();
             try self.store.beginApplyIntent(
                 intent_id,
                 self.opts.run_id,
@@ -539,7 +636,21 @@ pub fn applyPlan(
                 .planned_identity_json = del_id,
             });
             defer del_res.deinit();
-            if (del_res.has_error_diag) return error.ProviderDiagnosticError;
+            if (del_res.has_error_diag) {
+                if (del_res.new_state_json != null) {
+                    self.store.reconcileNodeState(
+                        pn.node_id,
+                        intent_id,
+                        self.opts.run_id,
+                        del_res.new_state_json,
+                        del_res.private_b64 orelse del_priv,
+                        del_res.new_identity_json orelse del_id,
+                        .RECONCILE_NEEDED,
+                        nowUnixSeconds(self.io),
+                    ) catch {};
+                }
+                return error.ProviderDiagnosticError;
+            }
 
             if (self.opts.on_before_commit) |hook| {
                 try hook(pn.node_id, self.fencing_token, self.opts.hook_ctx);
@@ -559,11 +670,13 @@ pub fn applyPlan(
                 nowUnixSeconds(self.io),
             );
 
-            self.live_mu.lockUncancelable(self.io);
-            if (self.live_states.fetchRemove(pn.node_id)) |old| {
-                self.alloc.free(old.value);
+            {
+                self.live_mu.lockUncancelable(self.io);
+                defer self.live_mu.unlock(self.io);
+                if (self.live_states.fetchRemove(pn.node_id)) |old| {
+                    self.alloc.free(old.value);
+                }
             }
-            self.live_mu.unlock(self.io);
 
             if (pn.action == .DELETE) {
                 _ = self.deleted.fetchAdd(1, .monotonic);
@@ -575,6 +688,7 @@ pub fn applyPlan(
         fn executeNode(task: scheduler.AdaptiveScheduler.Task) !void {
             const self: *@This() = @ptrCast(@alignCast(task.ctx));
             errdefer _ = self.failed_ops.fetchAdd(1, .monotonic);
+            try self.checkActive();
             const pn = self.mutating_map.get(task.id).?;
 
             _ = try self.providers.ensureOpen(pn.provider_key);
@@ -597,9 +711,8 @@ pub fn applyPlan(
             if (pn.action != .DELETE) {
                 if (pn.raw_config_json) |raw_cfg| {
                     self.live_mu.lockUncancelable(self.io);
-                    const res_c = ir_mod.resolveConfigRefs(self.alloc, raw_cfg, self.live_states);
-                    self.live_mu.unlock(self.io);
-                    resolved_cfg = try res_c;
+                    defer self.live_mu.unlock(self.io);
+                    resolved_cfg = try ir_mod.resolveConfigRefs(self.alloc, raw_cfg, self.live_states);
                 } else if (pn.resolved_config_json) |rc| {
                     resolved_cfg = try self.alloc.dupe(u8, rc);
                 }
@@ -644,6 +757,7 @@ pub fn applyPlan(
             }
 
             // STEP 1 (WAL): Record IN_FLIGHT intent atomically before touching cloud API.
+            try self.checkActive();
             try self.store.beginApplyIntent(
                 intent_id,
                 self.opts.run_id,
@@ -658,7 +772,7 @@ pub fn applyPlan(
                 try hook(pn.node_id, self.fencing_token, self.opts.hook_ctx);
             }
 
-            // STEP 2 (Apply): Single cloud resource mutation via tfshim with backoff retry.
+            // STEP 2 (Apply): Single cloud resource mutation via tfshim.
             // (For REPLACE, the old resource was already destroyed in Phase 1 reverse-DAG waves.)
             var ares = try self.resourceApplyWithRetry(.{
                 .provider_key = pn.provider_key,
@@ -670,7 +784,23 @@ pub fn applyPlan(
                 .planned_identity_json = planned_id,
             });
             defer ares.deinit();
-            if (ares.has_error_diag) return error.ProviderDiagnosticError;
+            if (ares.has_error_diag) {
+                // Preserve any partial live state returned by the provider alongside error diagnostics
+                // so partially-created cloud resources are never orphaned.
+                if (ares.new_state_json != null) {
+                    self.store.reconcileNodeState(
+                        pn.node_id,
+                        intent_id,
+                        self.opts.run_id,
+                        ares.new_state_json,
+                        ares.private_b64 orelse planned_priv,
+                        ares.new_identity_json orelse planned_id,
+                        .RECONCILE_NEEDED,
+                        nowUnixSeconds(self.io),
+                    ) catch {};
+                }
+                return error.ProviderDiagnosticError;
+            }
 
             if (self.opts.on_before_commit) |hook| {
                 try hook(pn.node_id, self.fencing_token, self.opts.hook_ctx);
@@ -698,12 +828,14 @@ pub fn applyPlan(
 
             // Publish newly created/updated live state for downstream waves.
             if (ares.new_state_json) |ns| {
+                const dup_ns = try self.alloc.dupe(u8, ns);
+                errdefer self.alloc.free(dup_ns);
                 self.live_mu.lockUncancelable(self.io);
+                defer self.live_mu.unlock(self.io);
                 if (self.live_states.fetchRemove(pn.node_id)) |old| {
                     self.alloc.free(old.value);
                 }
-                try self.live_states.put(self.alloc, pn.node_id, try self.alloc.dupe(u8, ns));
-                self.live_mu.unlock(self.io);
+                try self.live_states.put(self.alloc, pn.node_id, dup_ns);
             }
 
             switch (pn.action) {
@@ -723,33 +855,27 @@ pub fn applyPlan(
         .providers = providers,
         .opts = opts,
         .chaos = &chaos_monkey,
+        .lease_lost = &hb.lease_lost,
         .fencing_token = lease.fencing_token,
         .live_mu = &live_mu,
         .live_states = &live_states,
         .mutating_map = &mutating_map,
     };
 
-    const stored_edges = try store.listEdges(alloc);
-    defer {
-        for (stored_edges) |*e| e.deinit(alloc);
-        alloc.free(stored_edges);
-    }
-    var rev_edges: std.ArrayList(dag.Edge) = .empty;
-    defer rev_edges.deinit(alloc);
-    for (stored_edges) |e| {
-        try rev_edges.append(alloc, .{ .from = e.to_node_id, .to = e.from_node_id });
-    }
-    var fwd_edges: std.ArrayList(dag.Edge) = .empty;
-    defer fwd_edges.deinit(alloc);
-    for (graph_ir.edges) |e| {
-        try fwd_edges.append(alloc, .{ .from = e.from_node_id, .to = e.to_node_id });
-    }
-
     // Execute staged rollout waves in order; trip circuit breaker immediately on wave failure!
     var first_err: ?anyerror = null;
     var halted_by_breaker = false;
 
     for (rollout_waves, 0..) |rw, rw_idx| {
+        if (hb.lease_lost.load(.acquire)) {
+            first_err = error.LeaseLost;
+            break;
+        }
+        if (shutdown_requested.load(.acquire)) {
+            first_err = error.Interrupted;
+            break;
+        }
+
         var pre_destroy_ids: std.ArrayList([]const u8) = .empty;
         defer pre_destroy_ids.deinit(alloc);
         var forward_ids: std.ArrayList([]const u8) = .empty;
@@ -849,7 +975,7 @@ pub fn applyPlan(
         if (opts.idempotency_key) |ikey| {
             const sjson = try summary.toJson(alloc);
             defer alloc.free(sjson);
-            try store.completeIdempotencyKey(ikey, opts.run_id, "COMPLETED", "COMPLETED", sjson, nowUnixSeconds(io));
+            try store.completeIdempotencyKey(ikey, opts.run_id, "COMPLETED", "COMPLETED", sjson, nowUnixSeconds(io), opts.idempotency_ttl_sec);
         }
     }
 

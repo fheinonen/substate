@@ -143,7 +143,9 @@ pub const SqliteStore = struct {
         .markNodeStatus = markNodeStatusImpl,
         .updateObservedState = updateObservedStateImpl,
         .beginIdempotencyKey = beginIdempotencyKeyImpl,
+        .renewIdempotencyKey = renewIdempotencyKeyImpl,
         .completeIdempotencyKey = completeIdempotencyKeyImpl,
+        .hasActiveLeases = hasActiveLeasesImpl,
     };
 
     fn fromPtr(ptr: *anyopaque) *SqliteStore {
@@ -274,6 +276,7 @@ pub const SqliteStore = struct {
             \\  private_state_blob = COALESCE(excluded.private_state_blob, nodes.private_state_blob),
             \\  identity_json = COALESCE(excluded.identity_json, nodes.identity_json),
             \\  status = CASE WHEN nodes.status = 'IN_FLIGHT' THEN nodes.status ELSE excluded.status END,
+            \\  fencing_token = MAX(nodes.fencing_token, excluded.fencing_token),
             \\  last_observed_at = CASE WHEN excluded.last_observed_at > 0 THEN excluded.last_observed_at ELSE nodes.last_observed_at END;
         ;
         const stmt = try prepare(self.db, sql);
@@ -319,6 +322,7 @@ pub const SqliteStore = struct {
             \\  private_state_blob = COALESCE(excluded.private_state_blob, nodes.private_state_blob),
             \\  identity_json = COALESCE(excluded.identity_json, nodes.identity_json),
             \\  status = CASE WHEN nodes.status = 'IN_FLIGHT' THEN nodes.status ELSE excluded.status END,
+            \\  fencing_token = MAX(nodes.fencing_token, excluded.fencing_token),
             \\  last_observed_at = CASE WHEN excluded.last_observed_at > 0 THEN excluded.last_observed_at ELSE nodes.last_observed_at END;
         ;
 
@@ -886,6 +890,7 @@ pub const SqliteStore = struct {
         ptr: *anyopaque,
         node_id: []const u8,
         intent_id: ?[]const u8,
+        owner_run_id: ?[]const u8,
         live_state_json: ?[]const u8,
         private_state_blob: ?[]const u8,
         identity_json: ?[]const u8,
@@ -899,11 +904,28 @@ pub const SqliteStore = struct {
         try execSimple(self.db, "BEGIN IMMEDIATE;");
         errdefer execSimple(self.db, "ROLLBACK;") catch {};
 
+        // Refuse to reconcile if another active runner currently holds a lease on this node.
+        {
+            const chk = try prepare(
+                self.db,
+                "SELECT 1 FROM leases WHERE node_id = ?1 AND expires_at > ?2 AND (?3 IS NULL OR run_id <> ?3) LIMIT 1;",
+            );
+            defer _ = c.sqlite3_finalize(chk);
+            try bindText(chk, 1, node_id);
+            _ = c.sqlite3_bind_int64(chk, 2, now_sec);
+            try bindText(chk, 3, owner_run_id);
+            const rc = c.sqlite3_step(chk);
+            if (rc == c.SQLITE_ROW) return error.SubgraphLocked;
+            if (rc != c.SQLITE_DONE) return error.DatabaseError;
+        }
+
         {
             const upd = try prepare(
                 self.db,
-                "UPDATE nodes SET live_state_json = ?1, private_state_blob = ?2, identity_json = ?3, " ++
-                    "status = ?4, last_observed_at = ?5 WHERE node_id = ?6;",
+                "UPDATE nodes SET live_state_json = ?1, private_state_blob = COALESCE(?2, private_state_blob), " ++
+                    "identity_json = COALESCE(?3, identity_json), status = ?4, last_observed_at = ?5 " ++
+                    "WHERE node_id = ?6 AND (status IN ('IN_FLIGHT', 'RECONCILE_NEEDED') " ++
+                    "OR (?7 IS NOT NULL AND EXISTS (SELECT 1 FROM leases WHERE node_id = ?6 AND run_id = ?7 AND expires_at > ?5)));",
             );
             defer _ = c.sqlite3_finalize(upd);
             try bindText(upd, 1, live_state_json);
@@ -912,6 +934,7 @@ pub const SqliteStore = struct {
             try bindText(upd, 4, status.toString());
             _ = c.sqlite3_bind_int64(upd, 5, now_sec);
             try bindText(upd, 6, node_id);
+            try bindText(upd, 7, owner_run_id);
             if (c.sqlite3_step(upd) != c.SQLITE_DONE) return error.DatabaseError;
         }
 
@@ -929,7 +952,7 @@ pub const SqliteStore = struct {
             if (c.sqlite3_step(wal) != c.SQLITE_DONE) return error.DatabaseError;
         }
 
-        // Clear any expired lease for the reconciled node.
+        // Clear only expired leases for the reconciled node (active owner leases are released via releaseLease).
         {
             const del = try prepare(self.db, "DELETE FROM leases WHERE node_id = ?1 AND expires_at <= ?2;");
             defer _ = c.sqlite3_finalize(del);
@@ -946,7 +969,13 @@ pub const SqliteStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
-        const stmt = try prepare(self.db, "UPDATE nodes SET status = ?1, last_observed_at = ?2 WHERE node_id = ?3;");
+        // Guard against clobbering IN_FLIGHT or actively leased nodes from background observers.
+        const stmt = try prepare(
+            self.db,
+            "UPDATE nodes SET status = ?1, last_observed_at = ?2 " ++
+                "WHERE node_id = ?3 AND status <> 'IN_FLIGHT' " ++
+                "AND NOT EXISTS (SELECT 1 FROM leases WHERE node_id = ?3 AND expires_at > ?2);",
+        );
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, status.toString());
         _ = c.sqlite3_bind_int64(stmt, 2, now_sec);
@@ -967,10 +996,13 @@ pub const SqliteStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        // Guard against background observers clobbering IN_FLIGHT or actively leased nodes.
         const stmt = try prepare(
             self.db,
             "UPDATE nodes SET live_state_json = ?1, private_state_blob = COALESCE(?2, private_state_blob), " ++
-                "identity_json = COALESCE(?3, identity_json), status = ?4, last_observed_at = ?5 WHERE node_id = ?6;",
+                "identity_json = COALESCE(?3, identity_json), status = ?4, last_observed_at = ?5 " ++
+                "WHERE node_id = ?6 AND status <> 'IN_FLIGHT' " ++
+                "AND NOT EXISTS (SELECT 1 FROM leases WHERE node_id = ?6 AND expires_at > ?5);",
         );
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, live_state_json);
@@ -989,13 +1021,13 @@ pub const SqliteStore = struct {
         fingerprint: []const u8,
         run_id: []const u8,
         now_sec: i64,
-        ttl_sec: i64,
+        in_progress_ttl_sec: i64,
     ) StoreError!gs.IdempotencyBeginResult {
         const self = fromPtr(ptr);
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
-        const expires_at = now_sec + ttl_sec;
+        const expires_at = now_sec + in_progress_ttl_sec;
         try execSimple(self.db, "BEGIN IMMEDIATE;");
         errdefer execSimple(self.db, "ROLLBACK;") catch {};
 
@@ -1063,6 +1095,31 @@ pub const SqliteStore = struct {
         return .{ .acquired = {} };
     }
 
+    fn renewIdempotencyKeyImpl(
+        ptr: *anyopaque,
+        key: []const u8,
+        run_id: []const u8,
+        now_sec: i64,
+        in_progress_ttl_sec: i64,
+    ) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "UPDATE idempotency_keys SET expires_at = ?1 " ++
+                "WHERE idempotency_key = ?2 AND run_id = ?3 AND status = 'IN_PROGRESS' AND expires_at > ?4;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_int64(stmt, 1, now_sec + in_progress_ttl_sec);
+        try bindText(stmt, 2, key);
+        try bindText(stmt, 3, run_id);
+        _ = c.sqlite3_bind_int64(stmt, 4, now_sec);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        if (c.sqlite3_changes(self.db) == 0) return error.LeaseExpiredOrMissing;
+    }
+
     fn completeIdempotencyKeyImpl(
         ptr: *anyopaque,
         key: []const u8,
@@ -1071,24 +1128,40 @@ pub const SqliteStore = struct {
         recovery_point: []const u8,
         response_json: ?[]const u8,
         now_sec: i64,
+        retention_ttl_sec: i64,
     ) StoreError!void {
         const self = fromPtr(ptr);
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        const exp = if (std.mem.eql(u8, status, "FAILED")) now_sec else now_sec + retention_ttl_sec;
         const stmt = try prepare(
             self.db,
             "UPDATE idempotency_keys SET status = ?1, recovery_point = ?2, response_json = ?3, " ++
-                "expires_at = MAX(expires_at, ?4) WHERE idempotency_key = ?5 AND run_id = ?6;",
+                "expires_at = ?4 WHERE idempotency_key = ?5 AND run_id = ?6;",
         );
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, status);
         try bindText(stmt, 2, recovery_point);
         try bindText(stmt, 3, response_json);
-        _ = c.sqlite3_bind_int64(stmt, 4, now_sec + 86400);
+        _ = c.sqlite3_bind_int64(stmt, 4, exp);
         try bindText(stmt, 5, key);
         try bindText(stmt, 6, run_id);
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+    }
+
+    fn hasActiveLeasesImpl(ptr: *anyopaque, now_sec: i64) StoreError!bool {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(self.db, "SELECT 1 FROM leases WHERE expires_at > ?1 LIMIT 1;");
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_int64(stmt, 1, now_sec);
+        const rc = c.sqlite3_step(stmt);
+        if (rc == c.SQLITE_ROW) return true;
+        if (rc == c.SQLITE_DONE) return false;
+        return error.DatabaseError;
     }
 };
 

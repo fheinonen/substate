@@ -810,7 +810,29 @@ func (p *providerV6) ApplyResourceChange(ctx context.Context, req *tfprotov6.App
 		idDv, _ := tfprotov6.NewDynamicValue(identityObjType(spec), newID)
 		resp.NewIdentity = &tfprotov6.ResourceIdentityData{IdentityData: &idDv}
 	}
+	if wantsPartialError(planned) {
+		resp.Diagnostics = append(resp.Diagnostics, &tfprotov6.Diagnostic{
+			Severity: tfprotov6.DiagnosticSeverityError,
+			Summary:  "Simulated partial apply error after resource creation",
+		})
+	}
 	return resp, nil
+}
+
+func wantsPartialError(planned tftypes.Value) bool {
+	if !planned.IsKnown() || planned.IsNull() {
+		return false
+	}
+	m := tfValToGoMap(planned)
+	if m == nil {
+		return false
+	}
+	tags, ok := m["tags"].(map[string]any)
+	if !ok {
+		return false
+	}
+	v, _ := tags["__test_partial_error"].(string)
+	return v == "true"
 }
 
 func (p *providerV6) ImportResourceState(ctx context.Context, req *tfprotov6.ImportResourceStateRequest) (*tfprotov6.ImportResourceStateResponse, error) {
@@ -1048,6 +1070,12 @@ func (p *providerV5) ApplyResourceChange(ctx context.Context, req *tfprotov5.App
 	if spec.hasIdentity && newID.IsKnown() && !newID.IsNull() {
 		idDv, _ := tfprotov5.NewDynamicValue(identityObjType(spec), newID)
 		resp.NewIdentity = &tfprotov5.ResourceIdentityData{IdentityData: &idDv}
+	}
+	if wantsPartialError(planned) {
+		resp.Diagnostics = append(resp.Diagnostics, &tfprotov5.Diagnostic{
+			Severity: tfprotov5.DiagnosticSeverityError,
+			Summary:  "Simulated partial apply error after resource creation",
+		})
 	}
 	return resp, nil
 }

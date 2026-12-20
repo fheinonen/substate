@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -317,7 +318,7 @@ func TestUnixDaemonWarmReuse(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- serveUnixDaemon(ctx, sock, pool)
+		errCh <- serveUnixDaemon(ctx, sock, pool, 30*time.Second)
 	}()
 
 	var conn1 net.Conn
@@ -403,6 +404,102 @@ func TestUnixDaemonWarmReuse(t *testing.T) {
 	pool.mu.RUnlock()
 	if inst1 != inst2 {
 		t.Fatalf("expected warm daemon to reuse exact ProviderInstance pointer across clients")
+	}
+}
+
+func TestProviderPoolConcurrentOpenAndDeadRespawn(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "testprovider")
+	cmd := exec.Command("go", "build", "-o", bin, "./cmd/testprovider")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build testprovider: %v\n%s", err, string(out))
+	}
+
+	pool := NewProviderPool()
+	defer pool.CloseAll(context.Background())
+
+	ctx := context.Background()
+	params := OpenParams{
+		ProviderKey: "aws:concurrent",
+		BinaryPath:  bin,
+		Args:        []string{"-protocol=6"},
+		Config:      map[string]any{"region": "eu-north-1"},
+	}
+
+	// 1. 8 concurrent Open() calls for the same key must singleflight into 1 healthy ProviderInstance.
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := pool.Open(ctx, params); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Open failed: %v", err)
+	}
+
+	pool.mu.RLock()
+	inst1 := pool.instances["aws:concurrent"]
+	pool.mu.RUnlock()
+	if inst1 == nil || !inst1.isAlive() {
+		t.Fatalf("expected live provider instance after concurrent Open")
+	}
+
+	// 2. Kill the underlying provider process to simulate a provider crash/OOM.
+	inst1.client.Kill()
+	deadline := time.Now().Add(3 * time.Second)
+	for !inst1.client.Exited() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !inst1.client.Exited() {
+		t.Fatalf("expected killed provider client to report Exited() == true")
+	}
+
+	// 3. Subsequent ResourcePlan must detect dead instance, evict it, respawn cleanly, and succeed!
+	planRes, err := pool.ResourcePlan(ctx, ResourcePlanParams{
+		ProviderKey: "aws:concurrent",
+		TypeName:    "aws_s3_bucket",
+		PriorState:  nil,
+		Config:      map[string]any{"bucket": "respawn-bucket", "region": "eu-north-1"},
+	})
+	if err != nil {
+		t.Fatalf("ResourcePlan after provider crash failed: %v", err)
+	}
+	if planRes == nil || planRes.PlannedState == nil {
+		t.Fatalf("expected non-nil planned state after dead-provider respawn")
+	}
+
+	pool.mu.RLock()
+	inst2 := pool.instances["aws:concurrent"]
+	pool.mu.RUnlock()
+	if inst2 == nil || inst2 == inst1 || !inst2.isAlive() {
+		t.Fatalf("expected fresh live ProviderInstance replacing crashed instance")
+	}
+
+	// 4. Verify stopInstance drains active inFlight RPCs before terminating the provider.
+	inst2.inFlight.Add(1)
+	stopped := make(chan struct{})
+	go func() {
+		stopInstance(ctx, inst2)
+		close(stopped)
+	}()
+	time.Sleep(80 * time.Millisecond)
+	select {
+	case <-stopped:
+		t.Fatalf("stopInstance returned prematurely while inFlight > 0")
+	default:
+	}
+	inst2.inFlight.Add(-1)
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("stopInstance did not complete after inFlight drained")
 	}
 }
 

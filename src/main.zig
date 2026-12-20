@@ -55,6 +55,7 @@ const usage_text =
     \\  --chaos-latency-ms <ms>        Inject up to <ms> random RPC latency jitter
     \\  --max-retries <n>              Exponential-backoff retry attempts on transient RPC faults (default: 3)
     \\  --lease-ttl <sec>              Subgraph lease TTL in seconds (default: 30)
+    \\  --rpc-timeout <sec>            Per-RPC timeout in seconds (default: $SUBSTATE_RPC_TIMEOUT_SEC or 300)
     \\  --run-id <id>                  Explicit run ID for lease/WAL tracking
     \\  --once                         Run one observer sweep and exit
     \\  --daemon                       Run continuous observer loop
@@ -68,6 +69,21 @@ const usage_text =
     \\  --out <path>                   Output file path for `schema export-pkl` (default: stdout)
     \\
 ;
+
+fn handleShutdownSignal(_: std.posix.SIG) callconv(.c) void {
+    substate.executor.shutdown_requested.store(true, .release);
+}
+
+fn installSignalHandlers() void {
+    if (@import("builtin").os.tag == .windows) return;
+    const act = std.posix.Sigaction{
+        .handler = .{ .handler = handleShutdownSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.INT, &act, null);
+    std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+}
 
 const CliConfig = struct {
     db: []const u8 = "substate.db",
@@ -99,6 +115,7 @@ const CliConfig = struct {
     chaos_latency_ms: u32 = 0,
     max_retries: u8 = 3,
     lease_ttl: i64 = 30,
+    rpc_timeout_sec: i64 = 300,
     run_id: ?[]const u8 = null,
     once: bool = true,
     interval_sec: i64 = 30,
@@ -115,6 +132,8 @@ const CliConfig = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
+    installSignalHandlers();
+
     const alloc = init.arena.allocator();
     const io = init.io;
     const args = try init.minimal.args.toSlice(alloc);
@@ -137,6 +156,11 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("SUBSTATE_PROVIDER_BIN")) |v| cfg.provider_bin = v;
     if (init.environ_map.get("SUBSTATE_DB")) |v| cfg.db = v;
     if (init.environ_map.get("SUBSTATE_SQS_QUEUE_URL")) |v| cfg.sqs_queue_url = v;
+    if (init.environ_map.get("SUBSTATE_RPC_TIMEOUT_SEC")) |v| {
+        if (std.fmt.parseInt(i64, v, 10)) |sec| {
+            cfg.rpc_timeout_sec = sec;
+        } else |_| {}
+    }
     if (init.environ_map.get("AWS_PROFILE")) |v| cfg.aws_profile = v;
     if (init.environ_map.get("AWS_REGION")) |v| cfg.region = v;
 
@@ -235,6 +259,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--lease-ttl") and i + 1 < args.len) {
             i += 1;
             cfg.lease_ttl = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--rpc-timeout") and i + 1 < args.len) {
+            i += 1;
+            cfg.rpc_timeout_sec = try std.fmt.parseInt(i64, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--run-id") and i + 1 < args.len) {
             i += 1;
             cfg.run_id = args[i];
@@ -363,7 +390,7 @@ pub fn main(init: std.process.Init) !void {
             return;
         }
 
-        const rep = try substate.migrate_store.migrateStore(alloc, src_store, dst_store);
+        const rep = try substate.migrate_store.migrateStore(alloc, io, src_store, dst_store);
         try out.print(
             "Migration complete (IN_SYNC): nodes={d} edges={d} sha256={s}\n",
             .{ rep.nodes_copied, rep.edges_copied, rep.parity.dst_sha256 },
@@ -427,6 +454,7 @@ pub fn main(init: std.process.Init) !void {
     // Commands below interact with tfshim (warm Unix socket daemon if configured, else stdio child).
     const shim_client = try substate.shim.Client.initAuto(alloc, io, cfg.tfshim_bin, cfg.tfshim_socket);
     defer shim_client.deinit();
+    shim_client.setRpcTimeoutSec(cfg.rpc_timeout_sec);
 
     var maybe_ir: ?substate.graph_ir.GraphIR = null;
     var raw_ir_bytes: []const u8 = "";
@@ -453,7 +481,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "observe")) {
         var last_full_sweep_sec: i64 = 0;
-        while (true) {
+        while (!substate.executor.shutdown_requested.load(.acquire)) {
             if (cfg.sqs_queue_url) |queue_url| {
                 const sqs_res = try substate.observer.pollSqsQueueOnce(alloc, io, store, .{
                     .queue_url = queue_url,
@@ -483,7 +511,7 @@ pub fn main(init: std.process.Init) !void {
                 sweep.drifted,
             });
             try out.flush();
-            if (cfg.once) break;
+            if (cfg.once or substate.executor.shutdown_requested.load(.acquire)) break;
             if (cfg.sqs_queue_url == null) {
                 Io.sleep(io, Io.Duration.fromSeconds(cfg.interval_sec), .awake) catch break;
             }
