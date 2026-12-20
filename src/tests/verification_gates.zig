@@ -849,3 +849,180 @@ test "Verification Gate 5: Out-of-band deletion recreation, cascading ForceNew R
     try std.testing.expectEqual(@as(usize, 0), p_clean.mutationCount());
     try std.testing.expectEqual(@as(usize, 0), p_clean.driftCount());
 }
+
+// ============================================================================
+// Verification Gate 6: Production Hardening Pack & Warm tfshim Unix Daemon
+// - Pillar 1A: --max-age staleness fail-safe auto-refreshes stale clean nodes
+// - Pillar 1B: max_mutations / max_deletes / max_replaces / allowed_prefixes
+// - Pillar 1C: SHA-256 plan receipt write + verify + TOCTOU tamper rejection
+// - Pillar 2 : Warm `tfshim --listen` Unix socket reused across 2 clients
+// ============================================================================
+test "Verification Gate 6: Production Hardening (--max-age, RBAC, receipts) + Warm Unix Daemon" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = Io.Clock.real.now(io).nanoseconds;
+    const db_path = try std.fmt.allocPrint(alloc, "/tmp/substate-gate6-{d}.db", .{tag});
+    defer alloc.free(db_path);
+    defer Io.Dir.cwd().deleteFile(io, db_path) catch {};
+
+    const cloud_file = try std.fmt.allocPrint(alloc, "/tmp/substate-gate6-cloud-{d}.json", .{tag});
+    defer alloc.free(cloud_file);
+    defer Io.Dir.cwd().deleteFile(io, cloud_file) catch {};
+
+    const receipt_file = try std.fmt.allocPrint(alloc, "/tmp/substate-gate6-plan-{d}.json", .{tag});
+    defer alloc.free(receipt_file);
+    defer Io.Dir.cwd().deleteFile(io, receipt_file) catch {};
+
+    const sock_path = try std.fmt.allocPrint(alloc, "/tmp/substate-gate6-{d}.sock", .{tag});
+    defer alloc.free(sock_path);
+    defer Io.Dir.cwd().deleteFile(io, sock_path) catch {};
+
+    const sqlite = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    // Launch a real warm `tfshim --listen <sock>` daemon process.
+    var daemon = try std.process.spawn(io, .{
+        .argv = &.{ tfshimBin(), "--listen", sock_path },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer daemon.kill(io);
+
+    // Wait briefly for the Unix socket file to appear.
+    var waited_ms: usize = 0;
+    while (waited_ms < 5000) : (waited_ms += 25) {
+        if (Io.Dir.cwd().statFile(io, sock_path, .{})) |_| break else |_| {}
+        Io.sleep(io, Io.Duration.fromMilliseconds(25), .awake) catch break;
+    }
+
+    const ir_v1_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "args": ["-protocol", "5"],
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{
+        \\      "id": "team-a/bucket/one", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_s3_bucket",
+        \\      "config": {{ "bucket": "gate6-b1", "tags": {{ "env": "prod" }} }}
+        \\    }},
+        \\    {{
+        \\      "id": "team-b/bucket/two", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_s3_bucket",
+        \\      "config": {{ "bucket": "gate6-b2", "tags": {{ "env": "prod" }} }}
+        \\    }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_file });
+    defer alloc.free(ir_v1_json);
+
+    var ir_v1 = try ir_mod.parseGraphIR(alloc, ir_v1_json);
+    defer ir_v1.deinit();
+
+    // --- Client Session #1 over Unix socket: plan, enforce RBAC/guardrails, write receipt, apply ---
+    {
+        const client1 = try shim_mod.Client.initUnix(alloc, io, sock_path);
+        defer client1.deinit();
+
+        var pm1 = planner.ProviderManager.init(alloc, io, client1, &ir_v1, null);
+        defer pm1.deinit();
+
+        var p1 = try planner.planGraph(alloc, io, store, &pm1, &ir_v1, .{});
+        defer p1.deinit();
+        try std.testing.expectEqual(@as(usize, 2), p1.mutationCount());
+
+        // Pillar 1B: Guardrails & RBAC ownership prefix checks
+        try std.testing.expectError(error.MaxMutationsExceeded, p1.enforcePolicy(.{ .max_mutations = 1 }));
+        try std.testing.expectError(error.PrefixNotAllowed, p1.enforcePolicy(.{ .allowed_prefixes = &.{"team-a/"} }));
+        try p1.enforcePolicy(.{
+            .max_mutations = 2,
+            .max_deletes = 0,
+            .max_replaces = 0,
+            .allowed_prefixes = &.{ "team-a/", "team-b/" },
+        });
+
+        // Pillar 1C: Write deterministic SHA-256 plan receipt and verify it passes
+        _ = try p1.writePlanReceipt(alloc, io, receipt_file);
+        try p1.verifyPlanReceipt(alloc, io, receipt_file);
+
+        const s1 = try executor.applyPlan(alloc, io, store, &pm1, &ir_v1, &p1, .{ .run_id = "gate6-s1" });
+        try std.testing.expectEqual(@as(usize, 2), s1.created);
+    }
+
+    // --- Client Session #2 over SAME warm Unix socket daemon (zero provider restart!) ---
+    {
+        const client2 = try shim_mod.Client.initUnix(alloc, io, sock_path);
+        defer client2.deinit();
+
+        var pm2 = planner.ProviderManager.init(alloc, io, client2, &ir_v1, null);
+        defer pm2.deinit();
+
+        // Simulate silent out-of-band cloud drift on team-a/bucket/one WITHOUT running observer!
+        {
+            const raw_cloud = try Io.Dir.cwd().readFileAlloc(io, cloud_file, alloc, .limited(8 * 1024 * 1024));
+            defer alloc.free(raw_cloud);
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw_cloud, .{});
+            defer parsed.deinit();
+            var mutated = false;
+            var it = parsed.value.object.iterator();
+            while (it.next()) |e| {
+                if (std.mem.indexOf(u8, e.key_ptr.*, "gate6-b1") != null) {
+                    if (e.value_ptr.*.object.getPtr("tags")) |tags_val| {
+                        if (tags_val.*.object.getPtr("env")) |env_val| {
+                            env_val.* = .{ .string = "console-tampered" };
+                            mutated = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            try std.testing.expect(mutated);
+            const drifted_cloud = try ir_mod.stringifyValue(alloc, parsed.value);
+            defer alloc.free(drifted_cloud);
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = cloud_file, .data = drifted_cloud });
+        }
+
+        // With large max_age (3600s), nodes are still fresh -> fast-path 0 refreshed!
+        var p_fresh = try planner.planGraph(alloc, io, store, &pm2, &ir_v1, .{ .max_age_sec = 3600 });
+        defer p_fresh.deinit();
+        try std.testing.expectEqual(@as(usize, 0), p_fresh.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 0), p_fresh.mutationCount());
+
+        // Backdate team-a/bucket/one's last_observed_at to 1000s ago -> max_age_sec=600 MUST refresh it!
+        var node_a = (try store.getNode(alloc, "team-a/bucket/one")).?;
+        defer node_a.deinit(alloc);
+        const old_ts = executor.nowUnixSeconds(io) - 1000;
+        try store.updateObservedState(
+            "team-a/bucket/one",
+            node_a.live_state_json,
+            node_a.private_state_blob,
+            node_a.identity_json,
+            .CLEAN,
+            old_ts,
+        );
+
+        var p_stale = try planner.planGraph(alloc, io, store, &pm2, &ir_v1, .{ .max_age_sec = 600 });
+        defer p_stale.deinit();
+        try std.testing.expectEqual(@as(usize, 1), p_stale.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 1), p_stale.driftCount());
+        try std.testing.expectEqual(@as(usize, 1), p_stale.mutationCount());
+
+        // Pillar 1C: Old receipt from creation MUST be rejected with PlanDigestMismatch!
+        try std.testing.expectError(error.PlanDigestMismatch, p_stale.verifyPlanReceipt(alloc, io, receipt_file));
+
+        // Pillar 1B: Destroy plan must trigger MaxDeletesExceeded when max_deletes=0!
+        var p_del = try planner.planGraph(alloc, io, store, &pm2, &ir_v1, .{ .destroy_all = true });
+        defer p_del.deinit();
+        try std.testing.expectEqual(@as(usize, 2), p_del.deleteCount());
+        try std.testing.expectError(error.MaxDeletesExceeded, p_del.enforcePolicy(.{ .max_deletes = 0 }));
+    }
+}
+

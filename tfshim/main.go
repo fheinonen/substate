@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"sync"
@@ -37,17 +39,23 @@ type RPCResponse struct {
 }
 
 type Server struct {
-	pool    *ProviderPool
-	writeMu sync.Mutex
-	out     io.Writer
-	sem     chan struct{}
+	pool           *ProviderPool
+	writeMu        sync.Mutex
+	out            io.Writer
+	sem            chan struct{}
+	closePoolOnEOF bool
 }
 
 func NewServer(out io.Writer) *Server {
+	return NewServerWithPool(NewProviderPool(), out, true)
+}
+
+func NewServerWithPool(pool *ProviderPool, out io.Writer, closePoolOnEOF bool) *Server {
 	return &Server{
-		pool: NewProviderPool(),
-		out:  out,
-		sem:  make(chan struct{}, 128),
+		pool:           pool,
+		out:            out,
+		sem:            make(chan struct{}, 128),
+		closePoolOnEOF: closePoolOnEOF,
 	}
 }
 
@@ -155,7 +163,9 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	var wg sync.WaitGroup
 	defer func() {
 		wg.Wait()
-		s.pool.CloseAll(context.Background())
+		if s.closePoolOnEOF {
+			s.pool.CloseAll(context.Background())
+		}
 	}()
 
 	for scanner.Scan() {
@@ -185,9 +195,62 @@ func (s *Server) Serve(ctx context.Context, in io.Reader) error {
 	return scanner.Err()
 }
 
+func serveUnixDaemon(ctx context.Context, sockPath string, pool *ProviderPool) error {
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return fmt.Errorf("listen unix %s: %w", sockPath, err)
+	}
+	_ = os.Chmod(sockPath, 0o600)
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		pool.CloseAll(context.Background())
+	}()
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+
+	fmt.Fprintf(os.Stderr, "tfshim warm daemon listening on unix://%s (max_open_providers=%d)\n", sockPath, pool.maxOpen)
+
+	var connWG sync.WaitGroup
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		connWG.Add(1)
+		go func(c net.Conn) {
+			defer connWG.Done()
+			defer c.Close()
+			srv := NewServerWithPool(pool, c, false)
+			_ = srv.Serve(ctx, c)
+		}(conn)
+	}
+	connWG.Wait()
+	return nil
+}
+
 func main() {
+	listenSock := flag.String("listen", "", "Listen on a Unix domain socket path as a warm shared provider daemon")
+	flag.Parse()
+
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	if *listenSock != "" {
+		pool := NewProviderPool()
+		if err := serveUnixDaemon(ctx, *listenSock, pool); err != nil {
+			fmt.Fprintf(os.Stderr, "tfshim daemon error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	srv := NewServer(os.Stdout)
 	go func() {

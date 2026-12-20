@@ -5,6 +5,7 @@ pub const graph_ir = @import("ir/graph_ir.zig");
 pub const shim = @import("shim/client.zig");
 pub const graph_store = @import("store/graph_store.zig");
 pub const sqlite_store = @import("store/sqlite.zig");
+pub const postgres_store = @import("store/postgres.zig");
 pub const dag = @import("engine/dag.zig");
 pub const scheduler = @import("engine/scheduler.zig");
 pub const planner = @import("engine/planner.zig");
@@ -23,6 +24,7 @@ test {
     _ = shim;
     _ = graph_store;
     _ = sqlite_store;
+    _ = postgres_store;
     _ = dag;
     _ = scheduler;
     _ = planner;

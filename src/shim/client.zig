@@ -150,12 +150,14 @@ const PendingSlot = struct {
     response_line: ?[]u8 = null,
 };
 
-/// Multiplexed stdio JSON-RPC 2.0 client for the Go `tfshim` child process.
+/// Multiplexed JSON-RPC 2.0 client for the Go `tfshim` server (either a spawned stdio child
+/// process or a warm shared Unix domain socket daemon via `--tfshim-socket`).
 /// Thread-safe: multiple worker threads can issue concurrent RPCs with unique request IDs.
 pub const Client = struct {
     alloc: Allocator,
     io: Io,
-    child: std.process.Child,
+    child: ?std.process.Child = null,
+    unix_stream: ?Io.net.Stream = null,
     write_mu: Io.Mutex = .init,
     pending_mu: Io.Mutex = .init,
     pending: std.AutoHashMapUnmanaged(u64, *PendingSlot) = .{},
@@ -181,20 +183,54 @@ pub const Client = struct {
             .child = child,
         };
         errdefer {
-            self.child.kill(io);
+            if (self.child) |*c| c.kill(io);
         }
 
         self.reader_thread = try std.Thread.spawn(.{}, readerLoop, .{self});
         return self;
     }
 
+    /// Connects to a warm `tfshim --listen <socket_path>` Unix-socket daemon, reusing already-open
+    /// provider processes across CLI invocations to eliminate provider startup latency.
+    pub fn initUnix(alloc: Allocator, io: Io, socket_path: []const u8) !*Client {
+        const self = try alloc.create(Client);
+        errdefer alloc.destroy(self);
+
+        const ua = try Io.net.UnixAddress.init(socket_path);
+        const stream = try ua.connect(io);
+
+        self.* = .{
+            .alloc = alloc,
+            .io = io,
+            .unix_stream = stream,
+        };
+        errdefer {
+            if (self.unix_stream) |*s| s.close(io);
+        }
+
+        self.reader_thread = try std.Thread.spawn(.{}, readerLoop, .{self});
+        return self;
+    }
+
+    pub fn initAuto(alloc: Allocator, io: Io, tfshim_bin: []const u8, tfshim_socket: ?[]const u8) !*Client {
+        if (tfshim_socket) |sock| {
+            if (sock.len > 0) return initUnix(alloc, io, sock);
+        }
+        return init(alloc, io, tfshim_bin);
+    }
+
     pub fn killChild(self: *Client) void {
         self.closed.store(true, .release);
-        if (self.child.id) |pid| {
-            if (@import("builtin").os.tag != .windows) {
-                _ = std.posix.system.kill(pid, .KILL);
+        if (self.child) |*c| {
+            if (c.id) |pid| {
+                if (@import("builtin").os.tag != .windows) {
+                    _ = std.posix.system.kill(pid, .KILL);
+                }
+                c.kill(self.io);
             }
-            self.child.kill(self.io);
+        }
+        if (self.unix_stream) |*s| {
+            s.shutdown(self.io, .both) catch {};
         }
         self.stdin_closed = true;
         self.failAllPending();
@@ -203,9 +239,14 @@ pub const Client = struct {
     pub fn deinit(self: *Client) void {
         self.closed.store(true, .release);
         if (!self.stdin_closed) {
-            if (self.child.stdin) |stdin_file| {
-                stdin_file.close(self.io);
-                self.child.stdin = null;
+            if (self.child) |*c| {
+                if (c.stdin) |stdin_file| {
+                    stdin_file.close(self.io);
+                    c.stdin = null;
+                }
+            }
+            if (self.unix_stream) |*s| {
+                s.shutdown(self.io, .both) catch {};
             }
             self.stdin_closed = true;
         }
@@ -213,30 +254,36 @@ pub const Client = struct {
             t.join();
             self.reader_thread = null;
         }
-        if (self.child.stdout) |stdout_file| {
-            stdout_file.close(self.io);
-            self.child.stdout = null;
+        if (self.child) |*c| {
+            if (c.stdout) |stdout_file| {
+                stdout_file.close(self.io);
+                c.stdout = null;
+            }
+            if (c.id != null) {
+                _ = c.wait(self.io) catch {};
+            }
         }
-        if (self.child.id != null) {
-            _ = self.child.wait(self.io) catch {};
+        if (self.unix_stream) |*s| {
+            s.close(self.io);
+            self.unix_stream = null;
         }
         self.pending.deinit(self.alloc);
         self.alloc.destroy(self);
     }
 
     fn readerLoop(self: *Client) void {
-        const stdout_file = self.child.stdout orelse {
-            self.failAllPending();
-            return;
-        };
-
         var line_buf: std.ArrayList(u8) = .empty;
         defer line_buf.deinit(self.alloc);
         var chunk: [16384]u8 = undefined;
 
         while (true) {
             var slices = [_][]u8{&chunk};
-            const n = stdout_file.readStreaming(self.io, &slices) catch break;
+            const n: usize = if (self.unix_stream) |*s|
+                s.read(self.io, &slices) catch break
+            else if (self.child) |c| blk: {
+                const stdout_file = c.stdout orelse break;
+                break :blk stdout_file.readStreaming(self.io, &slices) catch break;
+            } else break;
             if (n == 0) break;
 
             var start: usize = 0;
@@ -315,14 +362,30 @@ pub const Client = struct {
         {
             self.write_mu.lockUncancelable(self.io);
             defer self.write_mu.unlock(self.io);
-            const stdin_file = self.child.stdin orelse {
+            if (self.unix_stream) |s| {
+                var wbuf: [4096]u8 = undefined;
+                var sw = s.writer(self.io, &wbuf);
+                sw.interface.writeAll(req_line) catch {
+                    self.removePending(id);
+                    return error.ShimClosed;
+                };
+                sw.interface.flush() catch {
+                    self.removePending(id);
+                    return error.ShimClosed;
+                };
+            } else if (self.child) |c| {
+                const stdin_file = c.stdin orelse {
+                    self.removePending(id);
+                    return error.ShimClosed;
+                };
+                stdin_file.writeStreamingAll(self.io, req_line) catch {
+                    self.removePending(id);
+                    return error.ShimClosed;
+                };
+            } else {
                 self.removePending(id);
                 return error.ShimClosed;
-            };
-            stdin_file.writeStreamingAll(self.io, req_line) catch {
-                self.removePending(id);
-                return error.ShimClosed;
-            };
+            }
         }
 
         self.pending_mu.lockUncancelable(self.io);

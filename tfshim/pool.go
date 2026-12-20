@@ -65,6 +65,8 @@ type Diagnostic struct {
 type ProviderInstance struct {
 	Key             string
 	ProtocolVersion int
+	binaryPath      string
+	schemaOnly      bool
 	client          *plugin.Client
 	v5              tfplugin5.ProviderClient
 	v6              tfplugin6.ProviderClient
@@ -131,18 +133,20 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult
 		return nil, fmt.Errorf("binary_path is required")
 	}
 
-	// Reuse if already open under this provider_key.
+	// Reuse if already open under this provider_key with matching binary and non-schema-only mode.
 	p.mu.RLock()
 	if existing, ok := p.instances[params.ProviderKey]; ok {
-		existing.lastUsed.Store(time.Now().UnixNano())
-		res := &OpenResult{
-			ProviderKey:     existing.Key,
-			ProtocolVersion: existing.ProtocolVersion,
-			Resources:       sortedKeys(existing.resourceSchemas),
-			DataSources:     sortedKeys(existing.dataSchemas),
+		if existing.binaryPath == params.BinaryPath && (!existing.schemaOnly || params.SchemaOnly) {
+			existing.lastUsed.Store(time.Now().UnixNano())
+			res := &OpenResult{
+				ProviderKey:     existing.Key,
+				ProtocolVersion: existing.ProtocolVersion,
+				Resources:       sortedKeys(existing.resourceSchemas),
+				DataSources:     sortedKeys(existing.dataSchemas),
+			}
+			p.mu.RUnlock()
+			return res, nil
 		}
-		p.mu.RUnlock()
-		return res, nil
 	}
 	p.mu.RUnlock()
 
@@ -183,6 +187,8 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult
 	inst := &ProviderInstance{
 		Key:             params.ProviderKey,
 		ProtocolVersion: client.NegotiatedVersion(),
+		binaryPath:      params.BinaryPath,
+		schemaOnly:      params.SchemaOnly,
 		client:          client,
 		resourceSchemas: make(map[string]*UnifiedSchema),
 		dataSchemas:     make(map[string]*UnifiedSchema),

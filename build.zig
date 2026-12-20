@@ -91,6 +91,10 @@ pub fn build(b: *std.Build) void {
     run_lib_tests.setEnvironmentVariable("SUBSTATE_TFSHIM_BIN", "zig-out/bin/tfshim");
     run_lib_tests.setEnvironmentVariable("SUBSTATE_TESTPROVIDER_BIN", "zig-out/bin/testprovider");
     run_lib_tests.setEnvironmentVariable("SUBSTATE_BIN", "zig-out/bin/substate");
+    if (b.option([]const u8, "pg-url", "PostgreSQL URL for live PostgresStore integration test")) |pg_url| {
+        run_lib_tests.setEnvironmentVariable("SUBSTATE_TEST_PG_URL", pg_url);
+        run_lib_tests.has_side_effects = true;
+    }
 
     const go_tests = b.addSystemCommand(&.{ "go", "test", "-v", "./..." });
     go_tests.setCwd(b.path("tfshim"));

@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zclconf/go-cty/cty"
 )
@@ -295,3 +298,111 @@ func TestSchemaPklGeneration(t *testing.T) {
 		}
 	}
 }
+
+func TestUnixDaemonWarmReuse(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "testprovider")
+	cmd := exec.Command("go", "build", "-o", bin, "./cmd/testprovider")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build testprovider: %v\n%s", err, string(out))
+	}
+
+	sock := filepath.Join(tmp, "tfshim.sock")
+	pool := NewProviderPool()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		pool.CloseAll(context.Background())
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- serveUnixDaemon(ctx, sock, pool)
+	}()
+
+	var conn1 net.Conn
+	var err error
+	for i := 0; i < 40; i++ {
+		conn1, err = net.Dial("unix", sock)
+		if err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("dial unix daemon: %v", err)
+	}
+
+	sendReq := func(c net.Conn, id int, method string, params any) map[string]any {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  method,
+			"params":  params,
+		})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if _, err := c.Write(append(b, '\n')); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		line, err := bufio.NewReader(c).ReadBytes('\n')
+		if err != nil {
+			t.Fatalf("read response: %v", err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(line, &resp); err != nil {
+			t.Fatalf("unmarshal response: %v (%s)", err, string(line))
+		}
+		if resp["error"] != nil {
+			t.Fatalf("rpc error: %v", resp["error"])
+		}
+		return resp
+	}
+
+	// Client 1 opens provider and disconnects
+	sendReq(conn1, 1, "provider.open", map[string]any{
+		"provider_key": "aws:warm",
+		"binary_path":  bin,
+		"args":         []string{"-protocol=6"},
+		"config":       map[string]any{"region": "eu-north-1"},
+	})
+	_ = conn1.Close()
+
+	// Verify provider stays warm in the shared pool after client 1 disconnects!
+	pool.mu.RLock()
+	inst1 := pool.instances["aws:warm"]
+	pool.mu.RUnlock()
+	if inst1 == nil {
+		t.Fatalf("expected provider aws:warm to remain warm after client disconnect")
+	}
+
+	// Client 2 reconnects and calls provider.open + resource.plan -> must reuse the EXACT same ProviderInstance!
+	conn2, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("dial unix daemon #2: %v", err)
+	}
+	defer conn2.Close()
+
+	sendReq(conn2, 1, "provider.open", map[string]any{
+		"provider_key": "aws:warm",
+		"binary_path":  bin,
+		"args":         []string{"-protocol=6"},
+		"config":       map[string]any{"region": "eu-north-1"},
+	})
+	sendReq(conn2, 2, "resource.plan", map[string]any{
+		"provider_key": "aws:warm",
+		"type_name":    "aws_s3_bucket",
+		"prior_state":  nil,
+		"config":       map[string]any{"bucket": "warm-bucket", "region": "eu-north-1"},
+	})
+
+	pool.mu.RLock()
+	inst2 := pool.instances["aws:warm"]
+	pool.mu.RUnlock()
+	if inst1 != inst2 {
+		t.Fatalf("expected warm daemon to reuse exact ProviderInstance pointer across clients")
+	}
+}
+

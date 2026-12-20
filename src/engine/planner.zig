@@ -8,13 +8,22 @@ const dag = @import("dag.zig");
 
 pub const PolicyError = error{
     BlastRadiusExceeded,
+    MaxMutationsExceeded,
+    MaxDeletesExceeded,
+    MaxReplacesExceeded,
     ProtectedResourceBlocked,
+    PrefixNotAllowed,
     ShadowModeMutationBlocked,
+    PlanDigestMismatch,
 };
 
 pub const BlastRadiusPolicy = struct {
     max_accounts: usize = 0, // 0 = unlimited
+    max_mutations: usize = 0, // 0 = unlimited
+    max_deletes: ?usize = null, // null = unlimited; 0 = forbid all deletes
+    max_replaces: ?usize = null, // null = unlimited; 0 = forbid all replaces
     protected_types: []const []const u8 = &.{},
+    allowed_prefixes: []const []const u8 = &.{}, // empty = allow all; non-empty = every mutating node must match
     shadow_mode: bool = false,
 };
 
@@ -105,6 +114,22 @@ pub const GraphPlan = struct {
         return c;
     }
 
+    pub fn deleteCount(self: *const GraphPlan) usize {
+        var c: usize = 0;
+        for (self.items) |item| {
+            if (item.action == .DELETE) c += 1;
+        }
+        return c;
+    }
+
+    pub fn replaceCount(self: *const GraphPlan) usize {
+        var c: usize = 0;
+        for (self.items) |item| {
+            if (item.action == .REPLACE) c += 1;
+        }
+        return c;
+    }
+
     pub fn driftCount(self: *const GraphPlan) usize {
         var c: usize = 0;
         for (self.items) |item| {
@@ -113,11 +138,138 @@ pub const GraphPlan = struct {
         return c;
     }
 
+    /// Computes a deterministic SHA-256 hex digest over all mutating actions and their
+    /// planned states, suitable for TOCTOU-safe `plan --plan-out` -> `apply --plan-in` verification.
+    pub fn computeDigestHex(self: *const GraphPlan, alloc: Allocator) ![64]u8 {
+        var muts: std.ArrayList(*const PlannedNode) = .empty;
+        defer muts.deinit(alloc);
+        for (self.items) |*item| {
+            if (item.action.isMutation()) try muts.append(alloc, item);
+        }
+        std.mem.sort(*const PlannedNode, muts.items, {}, struct {
+            fn lessThan(_: void, a: *const PlannedNode, b: *const PlannedNode) bool {
+                return std.mem.order(u8, a.node_id, b.node_id) == .lt;
+            }
+        }.lessThan);
+
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update("substate-plan-v1\n");
+        for (muts.items) |item| {
+            hasher.update(item.node_id);
+            hasher.update("|");
+            hasher.update(item.action.toString());
+            hasher.update("|");
+            hasher.update(item.type_name);
+            hasher.update("|");
+            hasher.update(item.account_id);
+            hasher.update("|");
+            hasher.update(item.region);
+            hasher.update("|");
+            if (item.raw_config_json) |rc| hasher.update(rc);
+            hasher.update("|");
+            if (item.resolved_config_json) |res| hasher.update(res);
+            hasher.update("|");
+            if (item.prior_state_json) |ps| hasher.update(ps);
+            hasher.update("|");
+            if (item.requires_replace.len > 0) {
+                const rr_sorted = try alloc.dupe([]const u8, item.requires_replace);
+                defer alloc.free(rr_sorted);
+                std.mem.sort([]const u8, rr_sorted, {}, struct {
+                    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.order(u8, a, b) == .lt;
+                    }
+                }.lessThan);
+                for (rr_sorted) |rr| {
+                    hasher.update(rr);
+                    hasher.update(",");
+                }
+            }
+            hasher.update("\n");
+        }
+        var raw_digest: [32]u8 = undefined;
+        hasher.final(&raw_digest);
+        return std.fmt.bytesToHex(raw_digest, .lower);
+    }
+
+    /// Writes a JSON plan receipt containing the deterministic SHA-256 digest and mutation summary.
+    pub fn writePlanReceipt(self: *const GraphPlan, alloc: Allocator, io: Io, path: []const u8) ![64]u8 {
+        const digest = try self.computeDigestHex(alloc);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try w.print(
+            "{{\"plan_version\":1,\"plan_sha256\":\"{s}\",\"mutations\":{d},\"deletes\":{d},\"replaces\":{d},\"actions\":[",
+            .{ digest, self.mutationCount(), self.deleteCount(), self.replaceCount() },
+        );
+        var first = true;
+        for (self.items) |item| {
+            if (!item.action.isMutation()) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try w.writeAll("{\"node_id\":");
+            const id_s = try ir_mod.stringifyValue(alloc, .{ .string = item.node_id });
+            defer alloc.free(id_s);
+            try w.writeAll(id_s);
+            try w.print(",\"action\":\"{s}\",\"type\":\"{s}\",\"account_id\":\"{s}\",\"region\":\"{s}\"}}", .{
+                item.action.toString(),
+                item.type_name,
+                item.account_id,
+                item.region,
+            });
+        }
+        try w.writeAll("]}\n");
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = buf.written() });
+        return digest;
+    }
+
+    pub fn verifyPlanReceipt(self: *const GraphPlan, alloc: Allocator, io: Io, path: []const u8) !void {
+        const raw = try Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(16 * 1024 * 1024));
+        defer alloc.free(raw);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const parsed = std.json.parseFromSlice(std.json.Value, arena.allocator(), raw, .{}) catch {
+            return error.PlanDigestMismatch;
+        };
+        const obj = switch (parsed.value) {
+            .object => |o| o,
+            else => return error.PlanDigestMismatch,
+        };
+        const expected = if (obj.get("plan_sha256")) |v| switch (v) {
+            .string => |s| s,
+            else => return error.PlanDigestMismatch,
+        } else return error.PlanDigestMismatch;
+
+        const actual = try self.computeDigestHex(alloc);
+        if (!std.mem.eql(u8, expected, &actual)) {
+            return error.PlanDigestMismatch;
+        }
+    }
+
     pub fn enforcePolicy(self: *const GraphPlan, policy: BlastRadiusPolicy) PolicyError!void {
         if (policy.max_accounts > 0 and self.touched_accounts.len > policy.max_accounts) {
             return error.BlastRadiusExceeded;
         }
+        if (policy.max_mutations > 0 and self.mutationCount() > policy.max_mutations) {
+            return error.MaxMutationsExceeded;
+        }
+        if (policy.max_deletes) |md| {
+            if (self.deleteCount() > md) return error.MaxDeletesExceeded;
+        }
+        if (policy.max_replaces) |mr| {
+            if (self.replaceCount() > mr) return error.MaxReplacesExceeded;
+        }
         for (self.items) |item| {
+            if (!item.action.isMutation()) continue;
+            if (policy.allowed_prefixes.len > 0) {
+                var allowed = false;
+                for (policy.allowed_prefixes) |pfx| {
+                    if (std.mem.startsWith(u8, item.node_id, pfx)) {
+                        allowed = true;
+                        break;
+                    }
+                }
+                if (!allowed) return error.PrefixNotAllowed;
+            }
             if (item.action == .DELETE or item.action == .REPLACE) {
                 for (policy.protected_types) |pt| {
                     if (std.mem.eql(u8, item.type_name, pt)) {
@@ -204,6 +356,9 @@ pub const PlanOptions = struct {
     force_refresh: bool = false,
     refresh_dirty: bool = true,
     destroy_all: bool = false,
+    /// Staleness fail-safe in seconds (0 = disabled). Clean nodes whose `last_observed_at`
+    /// is older than `max_age_sec` are refreshed automatically (fail-safe if observe daemon stops).
+    max_age_sec: i64 = 0,
     policy: BlastRadiusPolicy = .{},
 };
 
@@ -219,6 +374,7 @@ pub fn planGraph(
     opts: PlanOptions,
 ) !GraphPlan {
     const start_ns = Io.Clock.awake.now(io).nanoseconds;
+    const plan_now_sec: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
 
     // 1. Load existing stored nodes and edges.
     const existing_nodes = try store.listNodes(alloc);
@@ -426,7 +582,10 @@ pub fn planGraph(
             else
                 false;
 
-            const is_clean_local = !opts.force_refresh and !opts.shadow_mode and !has_dirty_dep and
+            const is_stale = opts.max_age_sec > 0 and stored != null and
+                (stored.?.last_observed_at <= 0 or (plan_now_sec - stored.?.last_observed_at) > opts.max_age_sec);
+
+            const is_clean_local = !opts.force_refresh and !opts.shadow_mode and !has_dirty_dep and !is_stale and
                 stored != null and stored.?.status == .CLEAN and stored.?.live_state_json != null and config_unchanged;
 
             if (is_clean_local) {
@@ -469,9 +628,9 @@ pub fn planGraph(
 
             var drifted = (stored != null and stored.?.status == .DRIFTED);
 
-            // Refresh live state when requested (shadow mode, drifted, or refresh_dirty).
+            // Refresh live state when requested (shadow mode, drifted, stale, or refresh_dirty).
             const should_refresh = prior_state != null and providers != null and
-                (opts.shadow_mode or opts.force_refresh or (opts.refresh_dirty and (drifted or !config_unchanged or stored.?.status == .RECONCILE_NEEDED)));
+                (opts.shadow_mode or opts.force_refresh or is_stale or (opts.refresh_dirty and (drifted or !config_unchanged or stored.?.status == .RECONCILE_NEEDED)));
 
             if (should_refresh) {
                 const pm = providers.?;

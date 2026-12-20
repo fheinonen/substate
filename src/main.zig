@@ -23,16 +23,24 @@ const usage_text =
     \\  status                         Print nodes and status summary from the GraphStore
     \\
     \\Global Options:
-    \\  --db <path>                    SQLite GraphStore path (default: substate.db)
+    \\  --db <path|url>                GraphStore path (SQLite) or postgres:// / postgresql:// URL (default: substate.db)
     \\  --tfshim <path>                Path to tfshim binary (default: $SUBSTATE_TFSHIM_BIN or zig-out/bin/tfshim)
+    \\  --tfshim-socket <path>         Connect to warm `tfshim --listen` Unix socket (default: $SUBSTATE_TFSHIM_SOCKET)
     \\  --provider <path>              Default provider binary (default: $SUBSTATE_PROVIDER_BIN)
     \\  --shadow                       Strict read-only shadow mode (never acquires locks or mutates)
     \\  --refresh                      Force refresh all nodes during plan
+    \\  --max-age <sec>                Staleness fail-safe: auto-refresh clean nodes older than <sec> (0 = disabled)
     \\  --account <id>                 AWS account ID for import-tfstate (default: 111122223333)
     \\  --region <region>              Default AWS region (default: eu-north-1)
     \\  --prefix <str>                 Node ID prefix for import-tfstate
     \\  --max-accounts <n>             Blast-radius guardrail: max AWS accounts per apply (0 = unlimited)
+    \\  --max-mutations <n>            Blast-radius guardrail: max total mutations per run (0 = unlimited)
+    \\  --max-deletes <n>              Blast-radius guardrail: max DELETE mutations (0 = forbid all deletes)
+    \\  --max-replaces <n>             Blast-radius guardrail: max REPLACE mutations (0 = forbid all replaces)
     \\  --protect <type>               Block DELETE/REPLACE for this resource type (repeatable)
+    \\  --allow-prefix <str>           Restrict mutating nodes to ID prefix (repeatable; RBAC ownership boundary)
+    \\  --plan-out <path>              Write deterministic SHA-256 plan receipt JSON on `plan`
+    \\  --plan-in <path>               Verify SHA-256 plan receipt before mutating on `apply` / `destroy`
     \\  --lease-ttl <sec>              Subgraph lease TTL in seconds (default: 30)
     \\  --run-id <id>                  Explicit run ID for lease/WAL tracking
     \\  --once                         Run one observer sweep and exit
@@ -51,13 +59,20 @@ const usage_text =
 const CliConfig = struct {
     db: []const u8 = "substate.db",
     tfshim_bin: []const u8 = "zig-out/bin/tfshim",
+    tfshim_socket: ?[]const u8 = null,
     provider_bin: ?[]const u8 = null,
     shadow_mode: bool = false,
     force_refresh: bool = false,
+    max_age_sec: i64 = 0,
     account_id: []const u8 = "111122223333",
     region: []const u8 = "eu-north-1",
     prefix: []const u8 = "",
     max_accounts: usize = 0,
+    max_mutations: usize = 0,
+    max_deletes: ?usize = null,
+    max_replaces: ?usize = null,
+    plan_out: ?[]const u8 = null,
+    plan_in: ?[]const u8 = null,
     lease_ttl: i64 = 30,
     run_id: ?[]const u8 = null,
     once: bool = true,
@@ -70,6 +85,7 @@ const CliConfig = struct {
     core_import: []const u8 = "../substate/Core.pkl",
     out_path: ?[]const u8 = null,
     protected_types: std.ArrayList([]const u8) = .empty,
+    allowed_prefixes: std.ArrayList([]const u8) = .empty,
     positionals: std.ArrayList([]const u8) = .empty,
 };
 
@@ -90,6 +106,9 @@ pub fn main(init: std.process.Init) !void {
 
     var cfg = CliConfig{};
     if (init.environ_map.get("SUBSTATE_TFSHIM_BIN")) |v| cfg.tfshim_bin = v;
+    if (init.environ_map.get("SUBSTATE_TFSHIM_SOCKET")) |v| {
+        if (v.len > 0) cfg.tfshim_socket = v;
+    }
     if (init.environ_map.get("SUBSTATE_PROVIDER_BIN")) |v| cfg.provider_bin = v;
     if (init.environ_map.get("SUBSTATE_DB")) |v| cfg.db = v;
     if (init.environ_map.get("SUBSTATE_SQS_QUEUE_URL")) |v| cfg.sqs_queue_url = v;
@@ -106,6 +125,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--tfshim") and i + 1 < args.len) {
             i += 1;
             cfg.tfshim_bin = args[i];
+        } else if (std.mem.eql(u8, arg, "--tfshim-socket") and i + 1 < args.len) {
+            i += 1;
+            cfg.tfshim_socket = args[i];
         } else if (std.mem.eql(u8, arg, "--provider") and i + 1 < args.len) {
             i += 1;
             cfg.provider_bin = args[i];
@@ -113,6 +135,9 @@ pub fn main(init: std.process.Init) !void {
             cfg.shadow_mode = true;
         } else if (std.mem.eql(u8, arg, "--refresh")) {
             cfg.force_refresh = true;
+        } else if (std.mem.eql(u8, arg, "--max-age") and i + 1 < args.len) {
+            i += 1;
+            cfg.max_age_sec = try std.fmt.parseInt(i64, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--account") and i + 1 < args.len) {
             i += 1;
             cfg.account_id = args[i];
@@ -125,9 +150,27 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--max-accounts") and i + 1 < args.len) {
             i += 1;
             cfg.max_accounts = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--max-mutations") and i + 1 < args.len) {
+            i += 1;
+            cfg.max_mutations = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--max-deletes") and i + 1 < args.len) {
+            i += 1;
+            cfg.max_deletes = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--max-replaces") and i + 1 < args.len) {
+            i += 1;
+            cfg.max_replaces = try std.fmt.parseInt(usize, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--protect") and i + 1 < args.len) {
             i += 1;
             try cfg.protected_types.append(alloc, args[i]);
+        } else if (std.mem.eql(u8, arg, "--allow-prefix") and i + 1 < args.len) {
+            i += 1;
+            try cfg.allowed_prefixes.append(alloc, args[i]);
+        } else if (std.mem.eql(u8, arg, "--plan-out") and i + 1 < args.len) {
+            i += 1;
+            cfg.plan_out = args[i];
+        } else if (std.mem.eql(u8, arg, "--plan-in") and i + 1 < args.len) {
+            i += 1;
+            cfg.plan_in = args[i];
         } else if (std.mem.eql(u8, arg, "--lease-ttl") and i + 1 < args.len) {
             i += 1;
             cfg.lease_ttl = try std.fmt.parseInt(i64, args[i], 10);
@@ -177,7 +220,7 @@ pub fn main(init: std.process.Init) !void {
                     if (trimmed.len > 0) try res_list.append(alloc, trimmed);
                 }
             }
-            const shim_client = try substate.shim.Client.init(alloc, io, cfg.tfshim_bin);
+            const shim_client = try substate.shim.Client.initAuto(alloc, io, cfg.tfshim_bin, cfg.tfshim_socket);
             defer shim_client.deinit();
             var open_res = try shim_client.openProvider(.{
                 .provider_key = "schema:export",
@@ -279,8 +322,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    // Commands below interact with tfshim.
-    const shim_client = try substate.shim.Client.init(alloc, io, cfg.tfshim_bin);
+    // Commands below interact with tfshim (warm Unix socket daemon if configured, else stdio child).
+    const shim_client = try substate.shim.Client.initAuto(alloc, io, cfg.tfshim_bin, cfg.tfshim_socket);
     defer shim_client.deinit();
 
     var maybe_ir: ?substate.graph_ir.GraphIR = null;
@@ -353,7 +396,11 @@ pub fn main(init: std.process.Init) !void {
 
     const policy = substate.planner.BlastRadiusPolicy{
         .max_accounts = cfg.max_accounts,
+        .max_mutations = cfg.max_mutations,
+        .max_deletes = cfg.max_deletes,
+        .max_replaces = cfg.max_replaces,
         .protected_types = cfg.protected_types.items,
+        .allowed_prefixes = cfg.allowed_prefixes.items,
         .shadow_mode = cfg.shadow_mode,
     };
 
@@ -361,11 +408,16 @@ pub fn main(init: std.process.Init) !void {
         var plan = try substate.planner.planGraph(alloc, io, store, &providers, graph_ir, .{
             .shadow_mode = cfg.shadow_mode,
             .force_refresh = cfg.force_refresh or std.mem.eql(u8, cmd, "refresh"),
+            .max_age_sec = cfg.max_age_sec,
             .policy = policy,
         });
         defer plan.deinit();
         try printPlan(out, &plan, cfg.shadow_mode);
         try plan.enforcePolicy(policy);
+        if (cfg.plan_out) |receipt_path| {
+            const digest = try plan.writePlanReceipt(alloc, io, receipt_path);
+            try out.print("Plan receipt written to {s} (sha256={s})\n", .{ receipt_path, digest });
+        }
         return;
     }
 
@@ -376,10 +428,15 @@ pub fn main(init: std.process.Init) !void {
         var plan = try substate.planner.planGraph(alloc, io, store, &providers, graph_ir, .{
             .shadow_mode = cfg.shadow_mode,
             .force_refresh = cfg.force_refresh,
+            .max_age_sec = cfg.max_age_sec,
             .destroy_all = is_destroy,
             .policy = policy,
         });
         defer plan.deinit();
+
+        if (cfg.plan_in) |receipt_path| {
+            try plan.verifyPlanReceipt(alloc, io, receipt_path);
+        }
 
         const run_id = cfg.run_id orelse try std.fmt.allocPrint(alloc, "run-{d}", .{Io.Clock.real.now(io).nanoseconds});
         const chaos_kill = if (init.environ_map.get("SUBSTATE_CHAOS_KILL_AFTER_APPLY")) |v|
@@ -409,6 +466,10 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn openStore(alloc: Allocator, io: Io, db: []const u8) !substate.graph_store.GraphStore {
+    if (std.mem.startsWith(u8, db, "postgres://") or std.mem.startsWith(u8, db, "postgresql://")) {
+        const pg = try substate.postgres_store.PostgresStore.init(alloc, io, db);
+        return pg.graphStore();
+    }
     const sqlite = try substate.sqlite_store.SqliteStore.open(alloc, io, db);
     return sqlite.graphStore();
 }
