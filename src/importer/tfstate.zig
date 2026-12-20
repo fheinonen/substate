@@ -24,7 +24,7 @@ const ImportedEntry = struct {
     node_id: []const u8,
     tf_address: []const u8,
     resource_id_attr: ?[]const u8,
-    attributes_json: []const u8,
+    attrs_val: std.json.Value,
     dependencies: [][]const u8,
 };
 
@@ -43,6 +43,7 @@ pub fn importTfStates(
 
     var summary = ImportSummary{};
     var entries: std.ArrayList(ImportedEntry) = .empty;
+    var node_batch: std.ArrayList(gs.NodeRecord) = .empty;
     var addr_to_node: std.StringHashMapUnmanaged([]const u8) = .{};
     var id_attr_to_node: std.StringHashMapUnmanaged([]const u8) = .{};
 
@@ -126,7 +127,7 @@ pub fn importTfStates(
                     }
                 }
 
-                try store.upsertNode(.{
+                try node_batch.append(a, .{
                     .node_id = node_id,
                     .account_id = opts.account_id,
                     .region = region,
@@ -154,7 +155,7 @@ pub fn importTfStates(
                     .node_id = node_id,
                     .tf_address = tf_addr,
                     .resource_id_attr = id_attr,
-                    .attributes_json = attrs_json,
+                    .attrs_val = attrs_val,
                     .dependencies = try deps.toOwnedSlice(a),
                 });
                 summary.resources_imported += 1;
@@ -162,9 +163,16 @@ pub fn importTfStates(
         }
     }
 
+    if (node_batch.items.len > 0) {
+        try store.upsertNodesBatch(node_batch.items);
+    }
+
     // Second pass: resolve both explicit intra-state dependencies and cross-state ID references into `edges`.
+    var edge_targets: std.ArrayList([]const u8) = .empty;
+    var all_edges: std.ArrayList(gs.EdgeRecord) = .empty;
+
     for (entries.items) |entry| {
-        var edge_list: std.ArrayList(gs.EdgeRecord) = .empty;
+        const before_len = all_edges.items.len;
         var seen_from: std.StringHashMapUnmanaged(void) = .{};
 
         for (entry.dependencies) |dep_addr| {
@@ -172,7 +180,7 @@ pub fn importTfStates(
             if (std.mem.eql(u8, from_node, entry.node_id)) continue;
             if (seen_from.contains(from_node)) continue;
             try seen_from.put(a, from_node, {});
-            try edge_list.append(a, .{
+            try all_edges.append(a, .{
                 .from_node_id = from_node,
                 .to_node_id = entry.node_id,
                 .edge_kind = "EXPLICIT",
@@ -181,33 +189,34 @@ pub fn importTfStates(
         }
 
         // Cross-state reference inference: inspect string attributes for IDs belonging to other imported nodes.
-        const parsed_attrs = std.json.parseFromSlice(std.json.Value, a, entry.attributes_json, .{}) catch null;
-        if (parsed_attrs) |pa| {
-            if (pa.value == .object) {
-                var ait = pa.value.object.iterator();
-                while (ait.next()) |kv| {
-                    if (std.mem.eql(u8, kv.key_ptr.*, "id") or std.mem.eql(u8, kv.key_ptr.*, "arn")) continue;
-                    if (kv.value_ptr.* == .string) {
-                        if (id_attr_to_node.get(kv.value_ptr.string)) |from_node| {
-                            if (std.mem.eql(u8, from_node, entry.node_id)) continue;
-                            if (seen_from.contains(from_node)) continue;
-                            try seen_from.put(a, from_node, {});
-                            try edge_list.append(a, .{
-                                .from_node_id = from_node,
-                                .to_node_id = entry.node_id,
-                                .edge_kind = "REF_ATTR",
-                                .ref_path = kv.key_ptr.*,
-                            });
-                        }
+        if (entry.attrs_val == .object) {
+            var ait = entry.attrs_val.object.iterator();
+            while (ait.next()) |kv| {
+                if (std.mem.eql(u8, kv.key_ptr.*, "id") or std.mem.eql(u8, kv.key_ptr.*, "arn")) continue;
+                if (kv.value_ptr.* == .string) {
+                    if (id_attr_to_node.get(kv.value_ptr.string)) |from_node| {
+                        if (std.mem.eql(u8, from_node, entry.node_id)) continue;
+                        if (seen_from.contains(from_node)) continue;
+                        try seen_from.put(a, from_node, {});
+                        try all_edges.append(a, .{
+                            .from_node_id = from_node,
+                            .to_node_id = entry.node_id,
+                            .edge_kind = "REF_ATTR",
+                            .ref_path = kv.key_ptr.*,
+                        });
                     }
                 }
             }
         }
 
-        if (edge_list.items.len > 0) {
-            try store.replaceEdgesForNode(entry.node_id, edge_list.items);
-            summary.edges_created += edge_list.items.len;
+        if (all_edges.items.len > before_len) {
+            try edge_targets.append(a, entry.node_id);
         }
+    }
+
+    if (edge_targets.items.len > 0) {
+        try store.replaceEdgesBatch(edge_targets.items, all_edges.items);
+        summary.edges_created = all_edges.items.len;
     }
 
     return summary;
