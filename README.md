@@ -51,12 +51,30 @@ zig-out/bin/substate import-tfstate org.tfstate net.tfstate --account 1111222233
 zig-out/bin/substate plan landing-zone.ir.json --db unified.db --shadow
 ```
 
-### Continuous Drift Observer
+### Continuous Drift Observer (Option B: EventBridge → SQS + Low-Rate Poller)
+
+Option B combines zero-extra-trail EventBridge mutating-API filtering (`readOnly = false`) into a long-polled SQS queue (`WaitTimeSeconds = 20`, batch deletes) with a low-rate prioritized background sweep. See [`AGENTS.md`](AGENTS.md) for mandatory AWS cost & safety guardrails.
 
 ```bash
-# Mark drifted nodes from an EventBridge/CloudTrail event and run prioritized observe sweep
+# Provision the EventBridge (readOnly=false) -> SQS (WaitTimeSeconds=20) template
+# (edit placeholder account/region/names in examples/observe-pipeline.json first)
+zig-out/bin/substate apply examples/observe-pipeline.json --db unified.db
+
+# Run one-shot SQS long-poll + drifted-only refresh (or --daemon for continuous mode)
+zig-out/bin/substate observe landing-zone.ir.json \
+  --db unified.db \
+  --sqs-queue-url https://sqs.eu-north-1.amazonaws.com/111122223333/substate-observe-events \
+  --region eu-north-1 \
+  --wait-sec 20 \
+  --drifted-only \
+  --once
+
+# Or ingest a single EventBridge/CloudTrail event JSON file locally
 zig-out/bin/substate ingest-event cloudtrail-event.json --db unified.db
 zig-out/bin/substate observe landing-zone.ir.json --db unified.db --once
+
+# Run the disposable live AWS Option B drift detection & remediation E2E test (auto-cleans on exit)
+AWS_PROFILE=<your-profile> ./scripts/aws-observe-e2e.sh
 ```
 
 ## Verification Gates (`zig build test`)

@@ -35,7 +35,12 @@ const usage_text =
     \\  --lease-ttl <sec>              Subgraph lease TTL in seconds (default: 30)
     \\  --run-id <id>                  Explicit run ID for lease/WAL tracking
     \\  --once                         Run one observer sweep and exit
+    \\  --daemon                       Run continuous observer loop
     \\  --interval <sec>               Observer poll interval in seconds (default: 30)
+    \\  --sqs-queue-url <url>          SQS queue URL for Option B EventBridge CloudTrail events
+    \\  --aws-profile <name>           AWS CLI profile for SQS polling (default: $AWS_PROFILE)
+    \\  --wait-sec <0..20>             SQS long-poll wait time in seconds (default: 20)
+    \\  --drifted-only                 Only refresh DRIFTED/RECONCILE_NEEDED nodes during observe sweep
     \\
 ;
 
@@ -53,6 +58,10 @@ const CliConfig = struct {
     run_id: ?[]const u8 = null,
     once: bool = true,
     interval_sec: i64 = 30,
+    sqs_queue_url: ?[]const u8 = null,
+    aws_profile: ?[]const u8 = null,
+    wait_sec: u8 = 20,
+    drifted_only: bool = false,
     protected_types: std.ArrayList([]const u8) = .empty,
     positionals: std.ArrayList([]const u8) = .empty,
 };
@@ -76,6 +85,9 @@ pub fn main(init: std.process.Init) !void {
     if (init.environ_map.get("SUBSTATE_TFSHIM_BIN")) |v| cfg.tfshim_bin = v;
     if (init.environ_map.get("SUBSTATE_PROVIDER_BIN")) |v| cfg.provider_bin = v;
     if (init.environ_map.get("SUBSTATE_DB")) |v| cfg.db = v;
+    if (init.environ_map.get("SUBSTATE_SQS_QUEUE_URL")) |v| cfg.sqs_queue_url = v;
+    if (init.environ_map.get("AWS_PROFILE")) |v| cfg.aws_profile = v;
+    if (init.environ_map.get("AWS_REGION")) |v| cfg.region = v;
 
     const cmd = args[1];
     var i: usize = 2;
@@ -122,6 +134,17 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--interval") and i + 1 < args.len) {
             i += 1;
             cfg.interval_sec = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--sqs-queue-url") and i + 1 < args.len) {
+            i += 1;
+            cfg.sqs_queue_url = args[i];
+        } else if (std.mem.eql(u8, arg, "--aws-profile") and i + 1 < args.len) {
+            i += 1;
+            cfg.aws_profile = args[i];
+        } else if (std.mem.eql(u8, arg, "--wait-sec") and i + 1 < args.len) {
+            i += 1;
+            cfg.wait_sec = try std.fmt.parseInt(u8, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--drifted-only")) {
+            cfg.drifted_only = true;
         } else {
             try cfg.positionals.append(alloc, arg);
         }
@@ -230,8 +253,31 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "observe")) {
+        var last_full_sweep_sec: i64 = 0;
         while (true) {
-            const sweep = try substate.observer.runObserveSweep(alloc, io, store, &providers, .{});
+            if (cfg.sqs_queue_url) |queue_url| {
+                const sqs_res = try substate.observer.pollSqsQueueOnce(alloc, io, store, .{
+                    .queue_url = queue_url,
+                    .region = cfg.region,
+                    .aws_profile = cfg.aws_profile,
+                    .wait_time_sec = cfg.wait_sec,
+                });
+                try out.print("SQS poll: received={d} marked_drifted={d} deleted={d}\n", .{
+                    sqs_res.messages_received,
+                    sqs_res.nodes_marked_drifted,
+                    sqs_res.messages_deleted,
+                });
+                try out.flush();
+            }
+
+            const now_sec = substate.executor.nowUnixSeconds(io);
+            const run_drifted_only = cfg.drifted_only or
+                (cfg.sqs_queue_url != null and !cfg.once and (now_sec - last_full_sweep_sec) < cfg.interval_sec);
+            if (!run_drifted_only) last_full_sweep_sec = now_sec;
+
+            const sweep = try substate.observer.runObserveSweep(alloc, io, store, &providers, .{
+                .drifted_only = run_drifted_only,
+            });
             try out.print("Observe sweep: polled={d} clean={d} drifted={d}\n", .{
                 sweep.polled,
                 sweep.clean,
@@ -239,7 +285,9 @@ pub fn main(init: std.process.Init) !void {
             });
             try out.flush();
             if (cfg.once) break;
-            Io.sleep(io, Io.Duration.fromSeconds(cfg.interval_sec), .awake) catch break;
+            if (cfg.sqs_queue_url == null) {
+                Io.sleep(io, Io.Duration.fromSeconds(cfg.interval_sec), .awake) catch break;
+            }
         }
         return;
     }

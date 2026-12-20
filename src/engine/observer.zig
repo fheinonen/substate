@@ -11,6 +11,7 @@ pub const ObserveOptions = struct {
     max_batch: usize = 50,
     rate_limit_per_sec: f64 = 5.0,
     max_concurrency: usize = 4,
+    drifted_only: bool = false,
 };
 
 pub const ObserveSummary = struct {
@@ -98,6 +99,15 @@ fn collectIdentifierStrings(a: Allocator, val: std.json.Value, out: *std.ArrayLi
             var it = obj.iterator();
             while (it.next()) |e| {
                 const k = e.key_ptr.*;
+                if (std.mem.eql(u8, k, "eventName") or
+                    std.mem.eql(u8, k, "eventSource") or
+                    std.mem.eql(u8, k, "eventID") or
+                    std.mem.eql(u8, k, "requestID") or
+                    std.mem.eql(u8, k, "eventType") or
+                    std.mem.eql(u8, k, "userAgent") or
+                    std.mem.eql(u8, k, "recipientAccountId") or
+                    std.mem.eql(u8, k, "accountId")) continue;
+
                 if (e.value_ptr.* == .string and e.value_ptr.string.len >= 4) {
                     if (std.mem.indexOf(u8, k, "Id") != null or
                         std.mem.indexOf(u8, k, "id") != null or
@@ -143,9 +153,9 @@ pub fn runObserveSweep(
     var candidates: std.ArrayList(*const gs.NodeRecord) = .empty;
     defer candidates.deinit(alloc);
     for (nodes) |*n| {
-        if (n.live_state_json != null and n.status != .IN_FLIGHT) {
-            try candidates.append(alloc, n);
-        }
+        if (n.live_state_json == null or n.status == .IN_FLIGHT) continue;
+        if (opts.drifted_only and n.status != .DRIFTED and n.status != .RECONCILE_NEEDED) continue;
+        try candidates.append(alloc, n);
     }
 
     // Sort by priority: DRIFTED / RECONCILE_NEEDED first, then oldest last_observed_at.
@@ -260,6 +270,229 @@ pub fn runObserveSweep(
     };
 }
 
+// ==================== Option B: EventBridge -> SQS Consumer ====================
+
+pub const SqsPollOptions = struct {
+    queue_url: []const u8,
+    region: []const u8 = "eu-north-1",
+    aws_profile: ?[]const u8 = null,
+    max_messages: u8 = 10,
+    wait_time_sec: u8 = 20, // SQS long polling (AGENTS.md cost guardrail #4)
+};
+
+pub const SqsPollSummary = struct {
+    messages_received: usize = 0,
+    nodes_marked_drifted: usize = 0,
+    messages_deleted: usize = 0,
+};
+
+pub const SqsParseOutcome = struct {
+    messages_received: usize,
+    nodes_marked_drifted: usize,
+    receipt_handles: [][]const u8,
+
+    pub fn deinit(self: *SqsParseOutcome, alloc: Allocator) void {
+        for (self.receipt_handles) |rh| alloc.free(rh);
+        alloc.free(self.receipt_handles);
+    }
+};
+
+/// Parses an AWS SQS `receive-message` JSON response, ingests each message body through
+/// `ingestCloudTrailEvent`, and returns the receipt handles to delete in a single batch.
+pub fn processSqsReceivePayload(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    sqs_json: []const u8,
+) !SqsParseOutcome {
+    const trimmed = std.mem.trim(u8, sqs_json, " \r\n\t");
+    if (trimmed.len == 0) {
+        return .{
+            .messages_received = 0,
+            .nodes_marked_drifted = 0,
+            .receipt_handles = try alloc.alloc([]const u8, 0),
+        };
+    }
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = std.json.parseFromSlice(std.json.Value, a, trimmed, .{}) catch {
+        return error.InvalidSqsJson;
+    };
+    const root = switch (parsed.value) {
+        .object => |o| o,
+        else => return error.InvalidSqsJson,
+    };
+
+    const msgs_val = root.get("Messages") orelse {
+        return .{
+            .messages_received = 0,
+            .nodes_marked_drifted = 0,
+            .receipt_handles = try alloc.alloc([]const u8, 0),
+        };
+    };
+    if (msgs_val != .array) {
+        return .{
+            .messages_received = 0,
+            .nodes_marked_drifted = 0,
+            .receipt_handles = try alloc.alloc([]const u8, 0),
+        };
+    }
+
+    var handles: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (handles.items) |h| alloc.free(h);
+        handles.deinit(alloc);
+    }
+
+    var received: usize = 0;
+    var marked: usize = 0;
+
+    for (msgs_val.array.items) |msg_val| {
+        if (msg_val != .object) continue;
+        received += 1;
+
+        if (msg_val.object.get("Body")) |body_val| {
+            if (body_val == .string and body_val.string.len > 0) {
+                marked += ingestCloudTrailEvent(alloc, io, store, body_val.string) catch 0;
+            }
+        }
+        if (msg_val.object.get("ReceiptHandle")) |rh_val| {
+            if (rh_val == .string and rh_val.string.len > 0) {
+                try handles.append(alloc, try alloc.dupe(u8, rh_val.string));
+            }
+        }
+    }
+
+    return .{
+        .messages_received = received,
+        .nodes_marked_drifted = marked,
+        .receipt_handles = try handles.toOwnedSlice(alloc),
+    };
+}
+
+/// Long-polls Amazon SQS (`receive-message`, batch up to 10, `WaitTimeSeconds=20`),
+/// marks matching GraphStore nodes `DRIFTED`, and deletes processed messages via
+/// `delete-message-batch` in a single request.
+pub fn pollSqsQueueOnce(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    opts: SqsPollOptions,
+) !SqsPollSummary {
+    const max_str = try std.fmt.allocPrint(alloc, "{d}", .{@min(@max(opts.max_messages, 1), 10)});
+    defer alloc.free(max_str);
+    const wait_str = try std.fmt.allocPrint(alloc, "{d}", .{@min(opts.wait_time_sec, 20)});
+    defer alloc.free(wait_str);
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(alloc);
+    try argv.appendSlice(alloc, &.{
+        "aws",
+        "sqs",
+        "receive-message",
+        "--queue-url",
+        opts.queue_url,
+        "--region",
+        opts.region,
+        "--max-number-of-messages",
+        max_str,
+        "--wait-time-seconds",
+        wait_str,
+        "--output",
+        "json",
+    });
+    if (opts.aws_profile) |prof| {
+        try argv.appendSlice(alloc, &.{ "--profile", prof });
+    }
+
+    const recv_out = try runAwsCaptureStdout(alloc, io, argv.items);
+    defer alloc.free(recv_out);
+
+    var outcome = try processSqsReceivePayload(alloc, io, store, recv_out);
+    defer outcome.deinit(alloc);
+
+    var deleted: usize = 0;
+    if (outcome.receipt_handles.len > 0) {
+        var entries_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer entries_buf.deinit();
+        const ew = &entries_buf.writer;
+        try ew.writeByte('[');
+        for (outcome.receipt_handles, 0..) |rh, idx| {
+            if (idx > 0) try ew.writeByte(',');
+            try ew.print("{{\"Id\":\"m{d}\",\"ReceiptHandle\":", .{idx});
+            try std.json.Stringify.value(rh, .{}, ew);
+            try ew.writeByte('}');
+        }
+        try ew.writeByte(']');
+
+        var del_argv: std.ArrayList([]const u8) = .empty;
+        defer del_argv.deinit(alloc);
+        try del_argv.appendSlice(alloc, &.{
+            "aws",
+            "sqs",
+            "delete-message-batch",
+            "--queue-url",
+            opts.queue_url,
+            "--region",
+            opts.region,
+            "--entries",
+            entries_buf.written(),
+            "--output",
+            "json",
+        });
+        if (opts.aws_profile) |prof| {
+            try del_argv.appendSlice(alloc, &.{ "--profile", prof });
+        }
+
+        const del_out = try runAwsCaptureStdout(alloc, io, del_argv.items);
+        alloc.free(del_out);
+        deleted = outcome.receipt_handles.len;
+    }
+
+    return .{
+        .messages_received = outcome.messages_received,
+        .nodes_marked_drifted = outcome.nodes_marked_drifted,
+        .messages_deleted = deleted,
+    };
+}
+
+fn runAwsCaptureStdout(alloc: Allocator, io: Io, argv: []const []const u8) ![]u8 {
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .inherit,
+    });
+    var waited = false;
+    errdefer if (!waited) child.kill(io);
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    if (child.stdout) |stdout_file| {
+        var buf: [8192]u8 = undefined;
+        while (true) {
+            var slices = [_][]u8{&buf};
+            const n = stdout_file.readStreaming(io, &slices) catch break;
+            if (n == 0) break;
+            try out.appendSlice(alloc, buf[0..n]);
+        }
+        stdout_file.close(io);
+        child.stdout = null;
+    }
+
+    waited = true;
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| if (code != 0) return error.AwsCliFailed,
+        else => return error.AwsCliFailed,
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
 test "CloudTrail EventBridge event marks matching node DRIFTED" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -295,6 +528,50 @@ test "CloudTrail EventBridge event marks matching node DRIFTED" {
     try std.testing.expectEqual(@as(usize, 1), marked);
 
     var node = (try store.getNode(alloc, "s3/audit-logs")).?;
+    defer node.deinit(alloc);
+    try std.testing.expectEqual(gs.NodeStatus.DRIFTED, node.status);
+}
+
+test "SQS ReceiveMessage batch parses EventBridge CloudTrail payload and returns receipt handles" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    try store.upsertNode(.{
+        .node_id = "s3/drift-target",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_s3_bucket",
+        .live_state_json = "{\"id\":\"substate-obs-bucket\",\"bucket\":\"substate-obs-bucket\"}",
+        .status = .CLEAN,
+    });
+
+    const sqs_payload =
+        \\{
+        \\  "Messages": [
+        \\    {
+        \\      "MessageId": "msg-1",
+        \\      "ReceiptHandle": "rh-abc-123",
+        \\      "Body": "{\"source\":\"aws.s3\",\"account\":\"111122223333\",\"region\":\"eu-north-1\",\"detail\":{\"eventName\":\"PutBucketTagging\",\"readOnly\":false,\"requestParameters\":{\"bucketName\":\"substate-obs-bucket\"}}}"
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var res = try processSqsReceivePayload(alloc, io, store, sqs_payload);
+    defer res.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), res.messages_received);
+    try std.testing.expectEqual(@as(usize, 1), res.nodes_marked_drifted);
+    try std.testing.expectEqual(@as(usize, 1), res.receipt_handles.len);
+    try std.testing.expectEqualStrings("rh-abc-123", res.receipt_handles[0]);
+
+    var node = (try store.getNode(alloc, "s3/drift-target")).?;
     defer node.deinit(alloc);
     try std.testing.expectEqual(gs.NodeStatus.DRIFTED, node.status);
 }
