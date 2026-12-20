@@ -41,6 +41,17 @@ export AWS_REGION=eu-north-1
 ./scripts/aws-sandbox-e2e.sh
 ```
 
+### AWS Emulator (Zero-Cost Local Enterprise E2E)
+
+`substate` also supports running the real `hashicorp/aws v6.75.0` provider locally against [AWS Emulator](https://github.com/aws/aws-emulator) (`127.0.0.1`, $0.00 cost, zero AWS credentials required), enabling fast, repeatable E2E testing of normally-expensive resources (NAT Gateway, Application Load Balancer, Route 53, Kinesis, KMS, Secrets Manager, ECS, ECR, DynamoDB, SQS, SNS, SSM, CloudWatch Logs, IAM):
+
+```bash
+# Runs an isolated ephemeral aws-emulator (-p 0 -t off), unsets real AWS creds, verifies
+# Account=000000000000, and tests 27 resources across 13 services + 6 non-tag drifts + v1->v2
+# cascading ForceNew REPLACE evolution (omits aws_s3_bucket while upstream aws/aws-emulator#56 is open):
+./scripts/aws-emulator-e2e.sh
+```
+
 ### Importing Existing Terraform State & Shadow-Mode Parity
 
 ```bash

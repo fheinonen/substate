@@ -6,3 +6,4 @@ zig-pkg/
 *.db-wal
 *.db-shm
 .substate/
+.aws-emulator/

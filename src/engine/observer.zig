@@ -195,6 +195,7 @@ pub fn runObserveSweep(
         store: gs.GraphStore,
         providers: *planner.ProviderManager,
         nodes_by_id: *const std.StringHashMapUnmanaged(*const gs.NodeRecord),
+        live_states: *const std.StringHashMapUnmanaged([]const u8),
         polled: std.atomic.Value(usize) = .init(0),
         drifted: std.atomic.Value(usize) = .init(0),
         clean: std.atomic.Value(usize) = .init(0),
@@ -214,10 +215,37 @@ pub fn runObserveSweep(
             defer rres.deinit();
             if (rres.has_error_diag) return;
 
-            const is_drifted = if (rres.new_state_json) |ns|
+            var is_drifted = if (rres.new_state_json) |ns|
                 !ir_mod.jsonEqual(self.alloc, node.live_state_json.?, ns)
             else
                 true;
+
+            // Filter benign ReadResource computed-field normalizations by confirming with
+            // resource.plan against stored desired_config_json when available.
+            if (is_drifted) {
+                if (rres.new_state_json) |ns| {
+                    if (node.desired_config_json) |desired_cfg| {
+                        const resolved_cfg = try ir_mod.resolveConfigRefs(self.alloc, desired_cfg, self.live_states);
+                        defer self.alloc.free(resolved_cfg);
+                        var pres = try self.providers.client.resourcePlan(.{
+                            .provider_key = node.provider_key,
+                            .type_name = node.type_name,
+                            .prior_state_json = ns,
+                            .config_json = resolved_cfg,
+                            .prior_private_b64 = rres.private_b64 orelse node.private_state_blob,
+                            .prior_identity_json = rres.new_identity_json orelse node.identity_json,
+                        });
+                        defer pres.deinit();
+                        if (!pres.has_error_diag and pres.requires_replace.len == 0) {
+                            if (pres.planned_state_json) |ps| {
+                                if (ir_mod.jsonEqual(self.alloc, ns, ps) and !ir_mod.containsUnknown(self.alloc, ps)) {
+                                    is_drifted = false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             const next_status: gs.NodeStatus = if (is_drifted) .DRIFTED else .CLEAN;
             try self.store.updateObservedState(
@@ -238,6 +266,14 @@ pub fn runObserveSweep(
         }
     };
 
+    var live_states: std.StringHashMapUnmanaged([]const u8) = .{};
+    defer live_states.deinit(alloc);
+    for (nodes) |*n| {
+        if (n.live_state_json) |ls| {
+            try live_states.put(alloc, n.node_id, ls);
+        }
+    }
+
     var by_id: std.StringHashMapUnmanaged(*const gs.NodeRecord) = .{};
     defer by_id.deinit(alloc);
     const tasks = try alloc.alloc(scheduler.AdaptiveScheduler.Task, limit);
@@ -249,6 +285,7 @@ pub fn runObserveSweep(
         .store = store,
         .providers = providers,
         .nodes_by_id = &by_id,
+        .live_states = &live_states,
     };
 
     for (candidates.items[0..limit], 0..) |node, i| {
