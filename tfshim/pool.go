@@ -305,7 +305,7 @@ func (inst *ProviderInstance) initV5(ctx context.Context, cfg map[string]any) ([
 	if cfg == nil {
 		cfg = map[string]any{}
 	}
-	cfgBytes, err := EncodeMsgPack(cfg, inst.providerSchema.Type)
+	cfgBytes, err := EncodeBlockMsgPack(cfg, inst.providerSchema)
 	if err != nil {
 		return nil, fmt.Errorf("v5 encode provider config: %w", err)
 	}
@@ -381,7 +381,7 @@ func (inst *ProviderInstance) initV6(ctx context.Context, cfg map[string]any) ([
 	if cfg == nil {
 		cfg = map[string]any{}
 	}
-	cfgBytes, err := EncodeMsgPack(cfg, inst.providerSchema.Type)
+	cfgBytes, err := EncodeBlockMsgPack(cfg, inst.providerSchema)
 	if err != nil {
 		return nil, fmt.Errorf("v6 encode provider config: %w", err)
 	}
@@ -468,7 +468,7 @@ func (p *ProviderPool) ResourceRead(ctx context.Context, params ResourceReadPara
 	if !ok {
 		return nil, fmt.Errorf("unknown resource type %q in provider %q", params.TypeName, params.ProviderKey)
 	}
-	stateBytes, err := EncodeMsgPack(params.CurrentState, schema.Type)
+	stateBytes, err := EncodeBlockMsgPack(params.CurrentState, schema)
 	if err != nil {
 		return nil, fmt.Errorf("encode current_state: %w", err)
 	}
@@ -580,15 +580,15 @@ func (p *ProviderPool) ResourcePlan(ctx context.Context, params ResourcePlanPara
 		proposed = ComputeProposedNewState(params.PriorState, params.Config, schema)
 	}
 
-	priorBytes, err := EncodeMsgPack(params.PriorState, schema.Type)
+	priorBytes, err := EncodeBlockMsgPack(params.PriorState, schema)
 	if err != nil {
 		return nil, fmt.Errorf("encode prior_state: %w", err)
 	}
-	proposedBytes, err := EncodeMsgPack(proposed, schema.Type)
+	proposedBytes, err := EncodeBlockMsgPack(proposed, schema)
 	if err != nil {
 		return nil, fmt.Errorf("encode proposed_new_state: %w", err)
 	}
-	configBytes, err := EncodeMsgPack(params.Config, schema.Type)
+	configBytes, err := EncodeBlockMsgPack(params.Config, schema)
 	if err != nil {
 		return nil, fmt.Errorf("encode config: %w", err)
 	}
@@ -708,15 +708,15 @@ func (p *ProviderPool) ResourceApply(ctx context.Context, params ResourceApplyPa
 	if !ok {
 		return nil, fmt.Errorf("unknown resource type %q in provider %q", params.TypeName, params.ProviderKey)
 	}
-	priorBytes, err := EncodeMsgPack(params.PriorState, schema.Type)
+	priorBytes, err := EncodeBlockMsgPack(params.PriorState, schema)
 	if err != nil {
 		return nil, fmt.Errorf("encode prior_state: %w", err)
 	}
-	plannedBytes, err := EncodeMsgPack(params.PlannedState, schema.Type)
+	plannedBytes, err := EncodeBlockMsgPack(params.PlannedState, schema)
 	if err != nil {
 		return nil, fmt.Errorf("encode planned_state: %w", err)
 	}
-	configBytes, err := EncodeMsgPack(params.Config, schema.Type)
+	configBytes, err := EncodeBlockMsgPack(params.Config, schema)
 	if err != nil {
 		return nil, fmt.Errorf("encode config: %w", err)
 	}
@@ -818,7 +818,7 @@ func (p *ProviderPool) DataRead(ctx context.Context, params DataReadParams) (*Da
 	if !ok {
 		return nil, fmt.Errorf("unknown data source %q in provider %q", params.TypeName, params.ProviderKey)
 	}
-	cfgBytes, err := EncodeMsgPack(params.Config, schema.Type)
+	cfgBytes, err := EncodeBlockMsgPack(params.Config, schema)
 	if err != nil {
 		return nil, fmt.Errorf("encode data config: %w", err)
 	}

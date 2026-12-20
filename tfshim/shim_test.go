@@ -47,6 +47,61 @@ func TestCodecUnknownSentinelRoundTrip(t *testing.T) {
 	}
 }
 
+func TestCodecBlockCoercionNonNullEmptyCollections(t *testing.T) {
+	childBlock := &UnifiedBlock{
+		Attributes: map[string]*UnifiedAttr{
+			"tags": {Name: "tags", Type: cty.Map(cty.String), Optional: true},
+		},
+		Blocks: map[string]*UnifiedNestedBlock{},
+	}
+	childTy := cty.Object(map[string]cty.Type{
+		"tags": cty.Map(cty.String),
+	})
+	schema := &UnifiedSchema{
+		Block: &UnifiedBlock{
+			Attributes: map[string]*UnifiedAttr{
+				"ami": {Name: "ami", Type: cty.String, Optional: true},
+			},
+			Blocks: map[string]*UnifiedNestedBlock{
+				"root_block_device": {TypeName: "root_block_device", Mode: NestingList, Block: childBlock},
+				"ebs_block_device":  {TypeName: "ebs_block_device", Mode: NestingSet, Block: childBlock},
+				"named_blocks":      {TypeName: "named_blocks", Mode: NestingMap, Block: childBlock},
+			},
+		},
+		Type: cty.Object(map[string]cty.Type{
+			"ami":               cty.String,
+			"root_block_device": cty.List(childTy),
+			"ebs_block_device":  cty.Set(childTy),
+			"named_blocks":      cty.Map(childTy),
+		}),
+	}
+
+	// Omitted nested collection blocks must coerce to non-null empty collections,
+	// matching Terraform Core configschema semantics (avoiding LengthInt() panics).
+	cv, err := JSONToCtyWithBlock(map[string]any{"ami": "ami-123"}, schema.Block, schema.Type)
+	if err != nil {
+		t.Fatalf("JSONToCtyWithBlock: %v", err)
+	}
+	for _, attr := range []string{"root_block_device", "ebs_block_device", "named_blocks"} {
+		v := cv.GetAttr(attr)
+		if v.IsNull() {
+			t.Fatalf("expected %s to be empty non-null collection, got null", attr)
+		}
+		if v.LengthInt() != 0 {
+			t.Fatalf("expected %s length 0, got %d", attr, v.LengthInt())
+		}
+	}
+
+	// Top-level nil (e.g. PriorState on CREATE or Config on DELETE) must still encode as null.
+	nullCv, err := JSONToCtyWithBlock(nil, schema.Block, schema.Type)
+	if err != nil {
+		t.Fatalf("JSONToCtyWithBlock(nil): %v", err)
+	}
+	if !nullCv.IsNull() {
+		t.Fatalf("expected nil input to encode as null cty.Value")
+	}
+}
+
 func TestProviderPoolV5AndV6EndToEnd(t *testing.T) {
 	tmp := t.TempDir()
 	bin := filepath.Join(tmp, "testprovider")

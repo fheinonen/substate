@@ -1,6 +1,4 @@
-# AGENTS.md — substate Engineering & AWS Cost Rules
-
-## AWS Cost & Safety Guardrails (MANDATORY)
+# AGENTS.md — AWS Cost & Safety Guardrails (MANDATORY)
 
 Follow these rules strictly on all AWS work and sandbox tests:
 
@@ -12,21 +10,12 @@ Follow these rules strictly on all AWS work and sandbox tests:
 3. **NEVER enable CloudTrail Data Events, CloudTrail Insights, or AWS Config for `substate` drift detection.**
    - Data Events ($0.10/100k), Insights ($0.35/100k), and AWS Config recording fees are unnecessary because `substate observe` reads live resource state via free AWS Describe/Get APIs (`resource.read`).
 4. **ALWAYS filter EventBridge rules in the source account to mutating calls only.**
-   - Include `"readOnly": [false]` and an explicit allow-listed `eventSource` array (`s3.amazonaws.com`, `ec2.amazonaws.com`, `organizations.amazonaws.com`, `iam.amazonaws.com`, etc.) on every EventBridge rule *before* cross-account delivery ($1.00/1M cross-account management events; $0 same-account).
+   - Keep rules in `state = "ENABLED"` (which natively drops read-only CloudTrail management events; never use `ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS`) with an explicit allow-listed `detail.eventSource` array (`s3.amazonaws.com`, `ec2.amazonaws.com`, `organizations.amazonaws.com`, `iam.amazonaws.com`, etc.) *before* cross-account delivery ($1.00/1M cross-account management events; $0 same-account).
 5. **ALWAYS use SQS long polling (`WaitTimeSeconds = 20`) and batch deletes (`DeleteMessageBatch`).**
    - Keeps SQS requests well inside the 1M/month free tier ($0.40/1M beyond).
-6. **NEVER leave billable test resources running after sandbox tests.**
-   - Every live AWS test script must register a `trap cleanup EXIT` that destroys all disposable buckets, OUs, rules, or queues. Avoid launching paid hourly resources (NAT Gateways, RDS, EKS, EC2) in automated tests when free control-plane or mock verification suffices.
+6. **ALWAYS use the cheapest option with very low Spot pricing when testing billable AWS resources, and NEVER leave them running.**
+   - For paid compute/data-plane tests, pick the lowest-cost Spot instance type available in the region (e.g., `t4g.nano` or `t3.nano` via `instance_market_options.market_type = "spot"` with a tight `max_price` cap such as `$0.005`/hr, minimal AL2023 AMI, and no public Elastic IP / NAT Gateway).
+   - Avoid expensive hourly resources (NAT Gateways, RDS, EKS, large On-Demand EC2 instances) in automated tests.
+   - Every live AWS test script must register a `trap cleanup EXIT` (including defensive AWS CLI `terminate-instances` / delete fallbacks) so all disposable resources are destroyed immediately on success or failure.
 7. **Keep `SUBSTATE_MAX_OPEN_PROVIDERS` bounded in long-running daemons.**
    - Each real `terraform-provider-aws v6.75.0` binary uses ~300 MB RSS. Cap open providers (e.g., `SUBSTATE_MAX_OPEN_PROVIDERS=2`–`4`) on small observer containers.
-
-## Architecture & Toolchain Contracts
-
-- **Pinned stack**: Zig `0.17.1` (`x86_64-linux`), Go `1.26+` + `terraform-plugin-go v0.31.0`, OpenTofu Registry `hashicorp/aws v6.75.0`.
-- **No `@cImport()`**: Zig `0.17.1` binds vendored SQLite3 (`vendor/sqlite/sqlite3.h` + `sqlite3.c`) via `b.addTranslateC` as `@import("sqlite3")`.
-- **Zig `0.17.1` I/O**: Use `main(init: std.process.Init)` and explicit `std.Io` handles everywhere.
-- **SQLite 4-table contract**: Keep `nodes`, `edges`, `wal_intents`, and `leases` behind the [`GraphStore`](src/store/graph_store.zig) vtable interface.
-- **Crash-safe WAL invariant**:
-  - `nodes.desired_config_json` represents the **last applied** config — `planGraph` must never overwrite it; only `commitApplyIntent` advances it atomically alongside `live_state_json` guarded by `WHERE fencing_token = ?`.
-  - Every mutation writes an `IN_FLIGHT` WAL intent before calling `tfshim resource.apply`.
-- **Verification**: Run `zig build test --summary all` before every commit; never commit `.substate/`, `*.db`, or AWS credentials.

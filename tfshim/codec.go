@@ -622,6 +622,221 @@ func EncodeMsgPack(raw any, ty cty.Type) ([]byte, error) {
 	return ctymsgpack.Marshal(cv, ty)
 }
 
+// EncodeBlockMsgPack encodes a JSON value using Terraform Core's configschema block
+// coercion semantics: when the outer block object is non-null, omitted NestingList,
+// NestingSet, and NestingMap nested blocks are encoded as empty (non-null) collections
+// rather than null, preventing GetRawConfig() LengthInt() panics in AWS SDKv2 resources
+// such as aws_instance.
+func EncodeBlockMsgPack(raw any, schema *UnifiedSchema) ([]byte, error) {
+	if schema == nil {
+		return nil, fmt.Errorf("nil schema")
+	}
+	cv, err := JSONToCtyWithBlock(raw, schema.Block, schema.Type)
+	if err != nil {
+		return nil, err
+	}
+	return ctymsgpack.Marshal(cv, schema.Type)
+}
+
+// JSONToCtyWithBlock converts a JSON object into a cty.Value while applying Terraform
+// block-nesting coercion rules (non-null empty collections for omitted list/set/map blocks).
+func JSONToCtyWithBlock(raw any, block *UnifiedBlock, ty cty.Type) (cty.Value, error) {
+	if IsUnknownSentinel(raw) {
+		return cty.UnknownVal(ty), nil
+	}
+	if raw == nil {
+		return cty.NullVal(ty), nil
+	}
+	if block == nil || !ty.IsObjectType() {
+		return JSONToCty(raw, ty)
+	}
+	obj, ok := raw.(map[string]any)
+	if !ok {
+		return cty.NilVal, fmt.Errorf("expected object, got %T", raw)
+	}
+	attrTypes := ty.AttributeTypes()
+	vals := make(map[string]cty.Value, len(attrTypes))
+	for name, attrTy := range attrTypes {
+		v, present := obj[name]
+		if nb, isBlock := block.Blocks[name]; isBlock {
+			cv, err := encodeNestedBlockValue(v, present, nb, attrTy)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("block %q: %w", name, err)
+			}
+			vals[name] = cv
+			continue
+		}
+		if !present || v == nil {
+			vals[name] = cty.NullVal(attrTy)
+			continue
+		}
+		if attr, ok := block.Attributes[name]; ok && attr.NestedObj != nil {
+			cv, err := encodeNestedAttrValue(v, attr, attrTy)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("attr %q: %w", name, err)
+			}
+			vals[name] = cv
+			continue
+		}
+		cv, err := JSONToCty(v, attrTy)
+		if err != nil {
+			return cty.NilVal, fmt.Errorf("attr %q: %w", name, err)
+		}
+		vals[name] = cv
+	}
+	return cty.ObjectVal(vals), nil
+}
+
+func encodeNestedBlockValue(raw any, present bool, nb *UnifiedNestedBlock, ty cty.Type) (cty.Value, error) {
+	if present && IsUnknownSentinel(raw) {
+		return cty.UnknownVal(ty), nil
+	}
+	if !present || raw == nil {
+		switch nb.Mode {
+		case NestingList:
+			if ty.IsListType() {
+				return cty.ListValEmpty(ty.ElementType()), nil
+			}
+		case NestingSet:
+			if ty.IsSetType() {
+				return cty.SetValEmpty(ty.ElementType()), nil
+			}
+		case NestingMap:
+			if ty.IsMapType() {
+				return cty.MapValEmpty(ty.ElementType()), nil
+			}
+		case NestingGroup:
+			return JSONToCtyWithBlock(map[string]any{}, nb.Block, ty)
+		}
+		return cty.NullVal(ty), nil
+	}
+	switch nb.Mode {
+	case NestingList:
+		arr, ok := raw.([]any)
+		if !ok {
+			return cty.NilVal, fmt.Errorf("expected array for list block, got %T", raw)
+		}
+		elemTy := ty.ElementType()
+		if len(arr) == 0 {
+			return cty.ListValEmpty(elemTy), nil
+		}
+		items := make([]cty.Value, len(arr))
+		for i, elem := range arr {
+			cv, err := JSONToCtyWithBlock(elem, nb.Block, elemTy)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("[%d]: %w", i, err)
+			}
+			items[i] = cv
+		}
+		return cty.ListVal(items), nil
+	case NestingSet:
+		arr, ok := raw.([]any)
+		if !ok {
+			return cty.NilVal, fmt.Errorf("expected array for set block, got %T", raw)
+		}
+		elemTy := ty.ElementType()
+		if len(arr) == 0 {
+			return cty.SetValEmpty(elemTy), nil
+		}
+		items := make([]cty.Value, len(arr))
+		for i, elem := range arr {
+			cv, err := JSONToCtyWithBlock(elem, nb.Block, elemTy)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("[%d]: %w", i, err)
+			}
+			items[i] = cv
+		}
+		return cty.SetVal(items), nil
+	case NestingMap:
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return cty.NilVal, fmt.Errorf("expected object for map block, got %T", raw)
+		}
+		elemTy := ty.ElementType()
+		if len(m) == 0 {
+			return cty.MapValEmpty(elemTy), nil
+		}
+		items := make(map[string]cty.Value, len(m))
+		for k, elem := range m {
+			cv, err := JSONToCtyWithBlock(elem, nb.Block, elemTy)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("[%q]: %w", k, err)
+			}
+			items[k] = cv
+		}
+		return cty.MapVal(items), nil
+	default:
+		return JSONToCtyWithBlock(raw, nb.Block, ty)
+	}
+}
+
+func encodeNestedAttrValue(raw any, attr *UnifiedAttr, ty cty.Type) (cty.Value, error) {
+	if IsUnknownSentinel(raw) {
+		return cty.UnknownVal(ty), nil
+	}
+	if raw == nil {
+		return cty.NullVal(ty), nil
+	}
+	switch attr.NestedMode {
+	case NestingList:
+		arr, ok := raw.([]any)
+		if !ok {
+			return cty.NilVal, fmt.Errorf("expected array for nested list attr, got %T", raw)
+		}
+		elemTy := ty.ElementType()
+		if len(arr) == 0 {
+			return cty.ListValEmpty(elemTy), nil
+		}
+		items := make([]cty.Value, len(arr))
+		for i, elem := range arr {
+			cv, err := JSONToCtyWithBlock(elem, attr.NestedObj, elemTy)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("[%d]: %w", i, err)
+			}
+			items[i] = cv
+		}
+		return cty.ListVal(items), nil
+	case NestingSet:
+		arr, ok := raw.([]any)
+		if !ok {
+			return cty.NilVal, fmt.Errorf("expected array for nested set attr, got %T", raw)
+		}
+		elemTy := ty.ElementType()
+		if len(arr) == 0 {
+			return cty.SetValEmpty(elemTy), nil
+		}
+		items := make([]cty.Value, len(arr))
+		for i, elem := range arr {
+			cv, err := JSONToCtyWithBlock(elem, attr.NestedObj, elemTy)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("[%d]: %w", i, err)
+			}
+			items[i] = cv
+		}
+		return cty.SetVal(items), nil
+	case NestingMap:
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return cty.NilVal, fmt.Errorf("expected object for nested map attr, got %T", raw)
+		}
+		elemTy := ty.ElementType()
+		if len(m) == 0 {
+			return cty.MapValEmpty(elemTy), nil
+		}
+		items := make(map[string]cty.Value, len(m))
+		for k, elem := range m {
+			cv, err := JSONToCtyWithBlock(elem, attr.NestedObj, elemTy)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("[%q]: %w", k, err)
+			}
+			items[k] = cv
+		}
+		return cty.MapVal(items), nil
+	default:
+		return JSONToCtyWithBlock(raw, attr.NestedObj, ty)
+	}
+}
+
 func DecodeMsgPack(data []byte, ty cty.Type) (any, error) {
 	if len(data) == 0 {
 		return nil, nil

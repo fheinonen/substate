@@ -78,6 +78,7 @@ AWS_PROFILE=<your-profile> ./scripts/aws-observe-e2e.sh            # Option B SQ
 AWS_PROFILE=<your-profile> ./scripts/aws-cloudtrail-observe-e2e.sh # Native CloudTrail -> EventBridge -> SQS auto-delivery
 AWS_PROFILE=<your-profile> ./scripts/aws-multi-account-e2e.sh      # 2-account STS AssumeRole + cross-account EventBridge
 AWS_PROFILE=<your-profile> ./scripts/aws-tfstate-shadow-e2e.sh     # Real OpenTofu .tfstate v4 import & --shadow parity
+AWS_PROFILE=<your-profile> ./scripts/aws-spot-compute-e2e.sh       # Cheapest Spot nano EC2 + 1 GiB gp3 EBS lifecycle & drift
 ```
 
 ## Verification Gates (`zig build test`)
