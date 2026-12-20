@@ -67,18 +67,21 @@ zig-out/bin/substate import-tfstate terraform.tfstate --account 111122223333 --r
 zig-out/bin/substate plan infra.ir.json --db unified.db --shadow
 zig-out/bin/substate apply infra.ir.json --db unified.db
 
-# Reproducible head-to-head benchmark (OpenTofu v1.13 vs substate on 80 multi-module HCL resources, $0.00):
-./scripts/bench-tofu-vs-substate.sh
+# Reproducible head-to-head benchmarks (OpenTofu v1.13 vs substate on real hashicorp/aws v6.75.0, $0.00):
+./scripts/bench-tofu-vs-substate.sh   # 80-resource multi-module HCL stack (2 modules, 12 for_each slices)
+./scripts/bench-7region-504res.sh     # 504-resource global landing zone (7 AWS regions × 3 lifecycle envs)
 ```
 
-Measured on an identical **80-resource multi-module HCL stack** (`2 modules`, `12 for_each slices`, real `hashicorp/aws v6.75.0` against local AWS Emulator):
+Measured on an identical **7-region × 3-lifecycle-env (`dev`, `staging`, `prod`) = 504-resource HCL stack** (`eu-north-1`, `eu-west-1`, `eu-central-1`, `us-east-1`, `us-west-2`, `ap-southeast-1`, `ap-northeast-1`, real `hashicorp/aws v6.75.0` via v6 per-resource `region`, against local AWS Emulator):
 
-| Workload | OpenTofu v1.13 | `substate` | Advantage |
+| Workload (504 resources, 7 regions × 3 envs) | OpenTofu v1.13 | `substate` | Advantage |
 |---|---|---|---|
-| Zero-change plan (80 resources) | `7,489 ms` (80 refreshed) | `300 ms` CLI / `3 ms` engine (`0` refreshed) | **25.0× faster** |
-| 1-resource edit plan (1/80 dirty) | `7,243 ms` (80 refreshed) | `2,444 ms` (`1` refreshed; ~2.1s is provider cold start) | **3.0× faster** (grows linearly with graph size & AWS API latency) |
-| 1-resource edit apply (1/80 dirty) | `8,111 ms` | `2,636 ms` | **3.1× faster** |
-| 2 concurrent disjoint teams (same state) | Blocked (`state lock` error) | Both succeed in parallel (`3,556 ms` combined) | **Zero lock contention** |
+| Zero-change plan (`0/504` dirty) | `9,523 ms` (`504` refreshed) | `339 ms` CLI / `16 ms` engine (`0` refreshed) | **28.1× faster** |
+| 1-edit plan (`eu-north-1/prod`, `1/504` dirty) | `9,553 ms` (`504` refreshed) | `2,545 ms` (`1` refreshed; ~2.1s provider cold start) | **3.8× faster** |
+| 1-edit apply (`1/504` dirty) | `10,120 ms` | `2,725 ms` | **3.7× faster** |
+| 4-edit rollout plan (`ap-northeast-1/dev`, `4/504`) | `9,563 ms` (`504` refreshed) | `2,526 ms` (`4` refreshed) | **3.8× faster** |
+| 4-edit rollout apply (`4/504` dirty) | `10,242 ms` | `2,643 ms` | **3.9× faster** |
+| 4 concurrent global teams (4 regions, same state) | `3/3` concurrent teams **blocked** (`state lock`) | **All 4 succeeded in parallel** (`6,454 ms` combined) | **Zero lock contention** (~6.3× vs serialized) |
 
 ### Optional: Pkl Authoring Layer & Auto-Generated AWS Schemas
 
