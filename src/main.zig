@@ -33,7 +33,7 @@ const usage_text =
     \\  --provider <path>              Default provider binary (default: $SUBSTATE_PROVIDER_BIN)
     \\  --shadow                       Strict read-only shadow mode (never acquires locks or mutates)
     \\  --refresh                      Force refresh all nodes during plan
-    \\  --max-age <sec>                Staleness fail-safe: auto-refresh clean nodes older than <sec> (0 = disabled)
+    \\  --max-age <sec>                Staleness fail-safe: auto-refresh clean nodes older than <sec> (default: 86400 = 24h; 0 = disable)
     \\  --account <id>                 AWS account ID for import-tfstate / export-tfstate filter
     \\  --region <region>              Default AWS region (default: eu-north-1)
     \\  --prefix <str>                 Node ID prefix for import-tfstate / export-tfstate
@@ -98,7 +98,7 @@ const CliConfig = struct {
     provider_bin: ?[]const u8 = null,
     shadow_mode: bool = false,
     force_refresh: bool = false,
-    max_age_sec: i64 = 0,
+    max_age_sec: i64 = substate.planner.DEFAULT_MAX_AGE_SEC,
     data_refresh: substate.planner.DataRefreshMode = .impure,
     account_id: []const u8 = "111122223333",
     account_filter: ?[]const u8 = null,

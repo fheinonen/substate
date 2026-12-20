@@ -90,6 +90,8 @@ pub fn main(init: std.process.Init) !void {
     }
     try iw.writeAll("},\"nodes\":[");
 
+    const seed_now: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
+
     // Management org root data source
     try iw.writeAll("{\"id\":\"org/root/main\",\"kind\":\"data\",\"account_id\":\"000000000001\",\"region\":\"eu-north-1\",\"provider_key\":\"aws:000000000001\",\"type\":\"aws_organizations_organization\",\"config\":{}}");
     try seed_nodes.append(a, .{
@@ -101,7 +103,7 @@ pub fn main(init: std.process.Init) !void {
         .desired_config_json = "{}",
         .live_state_json = "{\"id\":\"o-scale\",\"roots\":[{\"id\":\"r-0001\",\"name\":\"Root\"}]}",
         .status = .CLEAN,
-        .last_observed_at = 1000,
+        .last_observed_at = seed_now,
     });
 
     // 20 Organizational Units in Management Account
@@ -120,7 +122,7 @@ pub fn main(init: std.process.Init) !void {
             .desired_config_json = cfg,
             .live_state_json = live,
             .status = .CLEAN,
-            .last_observed_at = 1000,
+            .last_observed_at = seed_now,
         });
         try seed_edge_targets.append(a, ou_id);
         try seed_edges.append(a, .{ .from_node_id = "org/root/main", .to_node_id = ou_id, .edge_kind = "REF_ATTR", .ref_path = "roots[0].id" });
@@ -151,7 +153,7 @@ pub fn main(init: std.process.Init) !void {
             .desired_config_json = vpc_cfg,
             .live_state_json = vpc_live,
             .status = .CLEAN,
-            .last_observed_at = 1000,
+            .last_observed_at = seed_now,
         });
         try seed_edge_targets.append(a, vpc_nid);
         try seed_edges.append(a, .{ .from_node_id = parent_ou, .to_node_id = vpc_nid, .edge_kind = "EXPLICIT", .ref_path = "" });
@@ -161,7 +163,7 @@ pub fn main(init: std.process.Init) !void {
         const igw_cfg = try std.fmt.allocPrint(a, "{{\"vpc_id\":{{\"$ref\":\"{s}\",\"attr\":\"id\"}},\"region\":\"{s}\"}}", .{ vpc_nid, reg });
         const igw_live = try std.fmt.allocPrint(a, "{{\"id\":\"igw-{d}\",\"vpc_id\":\"{s}\",\"region\":\"{s}\"}}", .{ acc_idx, vpc_id_val, reg });
         try iw.print(",{{\"id\":\"{s}\",\"account_id\":\"{s}\",\"region\":\"{s}\",\"provider_key\":\"{s}\",\"type\":\"aws_internet_gateway\",\"config\":{s}}}", .{ igw_nid, acct_str, reg, pkey, igw_cfg });
-        try seed_nodes.append(a, .{ .node_id = igw_nid, .account_id = acct_str, .region = reg, .provider_key = pkey, .type_name = "aws_internet_gateway", .schema_version = 1, .desired_config_json = igw_cfg, .live_state_json = igw_live, .status = .CLEAN, .last_observed_at = 1000 });
+        try seed_nodes.append(a, .{ .node_id = igw_nid, .account_id = acct_str, .region = reg, .provider_key = pkey, .type_name = "aws_internet_gateway", .schema_version = 1, .desired_config_json = igw_cfg, .live_state_json = igw_live, .status = .CLEAN, .last_observed_at = seed_now });
         try seed_edge_targets.append(a, igw_nid);
         try seed_edges.append(a, .{ .from_node_id = vpc_nid, .to_node_id = igw_nid, .edge_kind = "REF_ATTR", .ref_path = "id" });
 
@@ -170,7 +172,7 @@ pub fn main(init: std.process.Init) !void {
             const sub_cfg = try std.fmt.allocPrint(a, "{{\"vpc_id\":{{\"$ref\":\"{s}\",\"attr\":\"id\"}},\"cidr_block\":\"10.{d}.{d}.0/24\",\"region\":\"{s}\"}}", .{ vpc_nid, acc_idx % 250, az + 1, reg });
             const sub_live = try std.fmt.allocPrint(a, "{{\"id\":\"subnet-{d}-{d}\",\"vpc_id\":\"{s}\",\"cidr_block\":\"10.{d}.{d}.0/24\",\"region\":\"{s}\"}}", .{ acc_idx, az, vpc_id_val, acc_idx % 250, az + 1, reg });
             try iw.print(",{{\"id\":\"{s}\",\"account_id\":\"{s}\",\"region\":\"{s}\",\"provider_key\":\"{s}\",\"type\":\"aws_subnet\",\"config\":{s}}}", .{ sub_nid, acct_str, reg, pkey, sub_cfg });
-            try seed_nodes.append(a, .{ .node_id = sub_nid, .account_id = acct_str, .region = reg, .provider_key = pkey, .type_name = "aws_subnet", .schema_version = 1, .desired_config_json = sub_cfg, .live_state_json = sub_live, .status = .CLEAN, .last_observed_at = 1000 });
+            try seed_nodes.append(a, .{ .node_id = sub_nid, .account_id = acct_str, .region = reg, .provider_key = pkey, .type_name = "aws_subnet", .schema_version = 1, .desired_config_json = sub_cfg, .live_state_json = sub_live, .status = .CLEAN, .last_observed_at = seed_now });
             try seed_edge_targets.append(a, sub_nid);
             try seed_edges.append(a, .{ .from_node_id = vpc_nid, .to_node_id = sub_nid, .edge_kind = "REF_ATTR", .ref_path = "id" });
 
@@ -178,7 +180,7 @@ pub fn main(init: std.process.Init) !void {
             const rtb_cfg = try std.fmt.allocPrint(a, "{{\"vpc_id\":{{\"$ref\":\"{s}\",\"attr\":\"id\"}},\"region\":\"{s}\"}}", .{ vpc_nid, reg });
             const rtb_live = try std.fmt.allocPrint(a, "{{\"id\":\"rtb-{d}-{d}\",\"vpc_id\":\"{s}\",\"region\":\"{s}\"}}", .{ acc_idx, az, vpc_id_val, reg });
             try iw.print(",{{\"id\":\"{s}\",\"account_id\":\"{s}\",\"region\":\"{s}\",\"provider_key\":\"{s}\",\"type\":\"aws_route_table\",\"config\":{s}}}", .{ rtb_nid, acct_str, reg, pkey, rtb_cfg });
-            try seed_nodes.append(a, .{ .node_id = rtb_nid, .account_id = acct_str, .region = reg, .provider_key = pkey, .type_name = "aws_route_table", .schema_version = 1, .desired_config_json = rtb_cfg, .live_state_json = rtb_live, .status = .CLEAN, .last_observed_at = 1000 });
+            try seed_nodes.append(a, .{ .node_id = rtb_nid, .account_id = acct_str, .region = reg, .provider_key = pkey, .type_name = "aws_route_table", .schema_version = 1, .desired_config_json = rtb_cfg, .live_state_json = rtb_live, .status = .CLEAN, .last_observed_at = seed_now });
             try seed_edge_targets.append(a, rtb_nid);
             try seed_edges.append(a, .{ .from_node_id = vpc_nid, .to_node_id = rtb_nid, .edge_kind = "REF_ATTR", .ref_path = "id" });
 
@@ -186,7 +188,7 @@ pub fn main(init: std.process.Init) !void {
             const rt_cfg = try std.fmt.allocPrint(a, "{{\"route_table_id\":{{\"$ref\":\"{s}\",\"attr\":\"id\"}},\"destination_cidr_block\":\"0.0.0.0/0\",\"gateway_id\":{{\"$ref\":\"{s}\",\"attr\":\"id\"}},\"region\":\"{s}\"}}", .{ rtb_nid, igw_nid, reg });
             const rt_live = try std.fmt.allocPrint(a, "{{\"id\":\"r-{d}-{d}\",\"route_table_id\":\"rtb-{d}-{d}\",\"destination_cidr_block\":\"0.0.0.0/0\",\"gateway_id\":\"igw-{d}\",\"region\":\"{s}\"}}", .{ acc_idx, az, acc_idx, az, acc_idx, reg });
             try iw.print(",{{\"id\":\"{s}\",\"account_id\":\"{s}\",\"region\":\"{s}\",\"provider_key\":\"{s}\",\"type\":\"aws_route\",\"config\":{s}}}", .{ rt_nid, acct_str, reg, pkey, rt_cfg });
-            try seed_nodes.append(a, .{ .node_id = rt_nid, .account_id = acct_str, .region = reg, .provider_key = pkey, .type_name = "aws_route", .schema_version = 1, .desired_config_json = rt_cfg, .live_state_json = rt_live, .status = .CLEAN, .last_observed_at = 1000 });
+            try seed_nodes.append(a, .{ .node_id = rt_nid, .account_id = acct_str, .region = reg, .provider_key = pkey, .type_name = "aws_route", .schema_version = 1, .desired_config_json = rt_cfg, .live_state_json = rt_live, .status = .CLEAN, .last_observed_at = seed_now });
             try seed_edge_targets.append(a, rt_nid);
             try seed_edges.append(a, .{ .from_node_id = rtb_nid, .to_node_id = rt_nid, .edge_kind = "REF_ATTR", .ref_path = "id" });
             try seed_edges.append(a, .{ .from_node_id = igw_nid, .to_node_id = rt_nid, .edge_kind = "REF_ATTR", .ref_path = "id" });
@@ -195,7 +197,7 @@ pub fn main(init: std.process.Init) !void {
             const assoc_cfg = try std.fmt.allocPrint(a, "{{\"subnet_id\":{{\"$ref\":\"{s}\",\"attr\":\"id\"}},\"route_table_id\":{{\"$ref\":\"{s}\",\"attr\":\"id\"}},\"region\":\"{s}\"}}", .{ sub_nid, rtb_nid, reg });
             const assoc_live = try std.fmt.allocPrint(a, "{{\"id\":\"rtbassoc-{d}-{d}\",\"subnet_id\":\"subnet-{d}-{d}\",\"route_table_id\":\"rtb-{d}-{d}\",\"region\":\"{s}\"}}", .{ acc_idx, az, acc_idx, az, acc_idx, az, reg });
             try iw.print(",{{\"id\":\"{s}\",\"account_id\":\"{s}\",\"region\":\"{s}\",\"provider_key\":\"{s}\",\"type\":\"aws_route_table_association\",\"config\":{s}}}", .{ assoc_nid, acct_str, reg, pkey, assoc_cfg });
-            try seed_nodes.append(a, .{ .node_id = assoc_nid, .account_id = acct_str, .region = reg, .provider_key = pkey, .type_name = "aws_route_table_association", .schema_version = 1, .desired_config_json = assoc_cfg, .live_state_json = assoc_live, .status = .CLEAN, .last_observed_at = 1000 });
+            try seed_nodes.append(a, .{ .node_id = assoc_nid, .account_id = acct_str, .region = reg, .provider_key = pkey, .type_name = "aws_route_table_association", .schema_version = 1, .desired_config_json = assoc_cfg, .live_state_json = assoc_live, .status = .CLEAN, .last_observed_at = seed_now });
             try seed_edge_targets.append(a, assoc_nid);
             try seed_edges.append(a, .{ .from_node_id = sub_nid, .to_node_id = assoc_nid, .edge_kind = "REF_ATTR", .ref_path = "id" });
             try seed_edges.append(a, .{ .from_node_id = rtb_nid, .to_node_id = assoc_nid, .edge_kind = "REF_ATTR", .ref_path = "id" });
@@ -219,7 +221,7 @@ pub fn main(init: std.process.Init) !void {
                 .desired_config_json = b_cfg,
                 .live_state_json = b_live,
                 .status = .CLEAN,
-                .last_observed_at = 1000,
+                .last_observed_at = seed_now,
             });
             // Tie bucket 0 to the account's VPC so subgraph tests span networking + storage too.
             if (b_idx == 0) {

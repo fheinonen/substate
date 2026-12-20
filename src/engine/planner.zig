@@ -412,14 +412,17 @@ pub const ProviderManager = struct {
     }
 };
 
+pub const DEFAULT_MAX_AGE_SEC: i64 = 86400; // 24 hours
+
 pub const PlanOptions = struct {
     shadow_mode: bool = false,
     force_refresh: bool = false,
     refresh_dirty: bool = true,
     destroy_all: bool = false,
-    /// Staleness fail-safe in seconds (0 = disabled). Clean nodes whose `last_observed_at`
-    /// is older than `max_age_sec` are refreshed automatically (fail-safe if observe daemon stops).
-    max_age_sec: i64 = 0,
+    /// Staleness fail-safe in seconds (default: 86400 = 24h; 0 = disabled). Clean nodes whose
+    /// `last_observed_at` is older than `max_age_sec` are refreshed automatically via `resource.read`
+    /// (fail-safe if `substate observe` is not running or stops).
+    max_age_sec: i64 = DEFAULT_MAX_AGE_SEC,
     /// Controls when read-only `data` sources are re-evaluated during `plan`:
     /// `.impure` (default) always re-runs unobservable external/script/HTTP/local data sources
     /// while fast-path caching observable cloud data sources.
@@ -781,6 +784,10 @@ pub fn planGraph(
 
                 if (remote_changed) {
                     drifted = true;
+                } else if (!opts.shadow_mode and stored != null and stored.?.status == .CLEAN) {
+                    // Live resource.read confirmed no drift; bump last_observed_at safely
+                    // (guarded against IN_FLIGHT / active leases) so subsequent plans stay fast.
+                    store.markNodeStatus(nid, .CLEAN, plan_now_sec) catch {};
                 }
                 alloc.free(prior_state.?);
                 prior_state = if (rres.new_state_json) |ns| try alloc.dupe(u8, ns) else null;

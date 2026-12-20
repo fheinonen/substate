@@ -625,7 +625,7 @@ test "Phase 4 Guardrails & Phase 5 Scale Gate: 1,050-node plan < 2s refreshing o
             .desired_config_json = cfg_clean,
             .live_state_json = live,
             .status = .CLEAN,
-            .last_observed_at = 1000,
+            .last_observed_at = executor.nowUnixSeconds(io),
         });
 
         // Modify ONLY node 500 in the desired IR!
@@ -998,6 +998,27 @@ test "Verification Gate 6: Production Hardening (--max-age, RBAC, receipts) + Wa
         defer p_fresh.deinit();
         try std.testing.expectEqual(@as(usize, 0), p_fresh.refreshed_count);
         try std.testing.expectEqual(@as(usize, 0), p_fresh.mutationCount());
+
+        // Backdate team-b/bucket/two (undrifted) to >24h ago -> default PlanOptions{} (24h max-age)
+        // MUST auto-refresh it, confirm zero drift, and bump last_observed_at so the next plan is 0-refresh!
+        var node_b = (try store.getNode(alloc, "team-b/bucket/two")).?;
+        defer node_b.deinit(alloc);
+        const very_old_ts = executor.nowUnixSeconds(io) - (planner.DEFAULT_MAX_AGE_SEC + 60);
+        try store.updateObservedState(
+            "team-b/bucket/two",
+            node_b.live_state_json,
+            node_b.private_state_blob,
+            node_b.identity_json,
+            .CLEAN,
+            very_old_ts,
+        );
+        var p_default_stale = try planner.planGraph(alloc, io, store, &pm2, &ir_v1, .{});
+        defer p_default_stale.deinit();
+        try std.testing.expectEqual(@as(usize, 1), p_default_stale.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 0), p_default_stale.mutationCount());
+        var p_default_fresh = try planner.planGraph(alloc, io, store, &pm2, &ir_v1, .{});
+        defer p_default_fresh.deinit();
+        try std.testing.expectEqual(@as(usize, 0), p_default_fresh.refreshed_count);
 
         // Backdate team-a/bucket/one's last_observed_at to 1000s ago -> max_age_sec=600 MUST refresh it!
         var node_a = (try store.getNode(alloc, "team-a/bucket/one")).?;
