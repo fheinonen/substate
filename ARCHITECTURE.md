@@ -229,9 +229,13 @@ Drift detection is decoupled from CI plans so plans stay fast without blinding o
 1. **Event-Driven Dirty Marking (Option B)**: Each AWS account's free default EventBridge bus routes mutating CloudTrail API calls (`readOnly = false`) to an SQS queue (zero extra CloudTrail trails, zero CloudTrail Data Events, zero AWS Config). `substate observe` long-polls SQS (`WaitTimeSeconds = 20`), matches resource IDs/ARNs against tracked nodes, and marks them `DRIFTED`.
 2. **Prioritized Background Sweeps**: Polls `DRIFTED` / `RECONCILE_NEEDED` nodes first, then oldest `last_observed_at`, under a low-rate adaptive scheduler.
 3. **Coalescing & Safety**:
-   - `ReadSingleflight` coalesces concurrent reads targeting the same `node_id` into a single `resource.read` RPC.
+   - `ReadSingleflight` coalesces concurrent reads targeting the same `node_id` into a single `resource.read` RPC (propagating read errors to coalesced waiters).
    - Benign provider read normalizations are filtered by confirming with `resource.plan` against `desired_config_json`.
    - Observer DB updates strictly ignore `IN_FLIGHT` nodes (`WHERE status != 'IN_FLIGHT'`) so background sweeps can never clobber an active apply.
+4. **Health Checks & Immediate Fail-Safe (`src/engine/health.zig`)**:
+   - On any SQS poll error, sweep error, or per-node `resource.read` error (`sweep.errors > 0`), `substate observe` immediately invalidates its `observer_heartbeats` row (`expires_at = 0`, `mode = "error"`), causing `substate plan` to fail safe back to full live refresh immediately rather than waiting for TTL expiry.
+   - `substate observe-health` checks either the atomic JSON file (`--health-file`, with live wall-clock staleness enforcement) or the `GraphStore` `observer_heartbeats` table (`--db`), exiting `0` when healthy and `1` when unhealthy — designed for Amazon ECS Fargate `CMD` container health checks (`["CMD", "substate", "observe-health", ...]`) and Kubernetes `exec` probes without opening a port or requiring `curl`.
+   - Optional `--health-listen <addr:port>` adds a zero-dependency HTTP server exposing `/healthz`, `/readyz` (`200`/`503` JSON), `/livez`, and `/metrics` (Prometheus text).
 
 ---
 
@@ -255,6 +259,7 @@ substate/
 │   │   ├── scheduler.zig          # Adaptive per-(account, service) token-bucket scheduler
 │   │   ├── resilience.zig         # Idempotency fingerprints, staged rollout waves, Chaos Monkey
 │   │   ├── observer.zig           # CloudTrail/SQS drift consumer, sweeps, ReadSingleflight
+│   │   ├── health.zig             # Observer health state, CLI observe-health checks, optional HTTP /healthz & /metrics
 │   │   └── metrics.zig            # External-first SLI exporter (O_APPEND .jsonl & atomic .prom)
 │   ├── shim/client.zig            # Multiplexed Zig JSON-RPC client (stdio + Unix socket + timeouts)
 │   ├── importer/tfstate.zig       # Terraform v4 import-tfstate & export-tfstate rollback bridge

@@ -166,6 +166,7 @@ pub const SqliteStore = struct {
         .upsertIdempotencyKeysBatch = upsertIdempotencyKeysBatchImpl,
         .recordObserverHeartbeat = recordObserverHeartbeatImpl,
         .hasActiveObserver = hasActiveObserverImpl,
+        .listObserverHeartbeats = listObserverHeartbeatsImpl,
     };
 
     fn fromPtr(ptr: *anyopaque) *SqliteStore {
@@ -1197,6 +1198,7 @@ pub const SqliteStore = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
 
+        const expires_at: i64 = if (ttl_sec > 0) now_sec + ttl_sec else 0;
         const stmt = try prepare(
             self.db,
             "INSERT INTO observer_heartbeats(observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at) " ++
@@ -1204,7 +1206,7 @@ pub const SqliteStore = struct {
                 "ON CONFLICT(observer_id) DO UPDATE SET " ++
                 "mode = excluded.mode, " ++
                 "sqs_enabled = excluded.sqs_enabled, " ++
-                "last_heartbeat_at = excluded.last_heartbeat_at, " ++
+                "last_heartbeat_at = CASE WHEN excluded.last_heartbeat_at > 0 THEN excluded.last_heartbeat_at ELSE observer_heartbeats.last_heartbeat_at END, " ++
                 "last_sweep_at = CASE WHEN excluded.last_sweep_at > 0 THEN excluded.last_sweep_at ELSE observer_heartbeats.last_sweep_at END, " ++
                 "expires_at = excluded.expires_at;",
         );
@@ -1214,7 +1216,7 @@ pub const SqliteStore = struct {
         _ = c.sqlite3_bind_int64(stmt, 3, if (sqs_enabled) 1 else 0);
         _ = c.sqlite3_bind_int64(stmt, 4, now_sec);
         _ = c.sqlite3_bind_int64(stmt, 5, last_sweep_sec);
-        _ = c.sqlite3_bind_int64(stmt, 6, now_sec + ttl_sec);
+        _ = c.sqlite3_bind_int64(stmt, 6, expires_at);
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
     }
 
@@ -1230,6 +1232,47 @@ pub const SqliteStore = struct {
         if (rc == c.SQLITE_ROW) return true;
         if (rc == c.SQLITE_DONE) return false;
         return error.DatabaseError;
+    }
+
+    fn listObserverHeartbeatsImpl(ptr: *anyopaque, alloc: Allocator) StoreError![]gs.ObserverHeartbeatRecord {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "SELECT observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at " ++
+                "FROM observer_heartbeats ORDER BY observer_id;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+
+        var out: std.ArrayList(gs.ObserverHeartbeatRecord) = .empty;
+        errdefer {
+            for (out.items) |*r| r.deinit(alloc);
+            out.deinit(alloc);
+        }
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+            const obs_id = try colText(alloc, stmt, 0);
+            errdefer alloc.free(obs_id);
+            const mode_s = try colText(alloc, stmt, 1);
+            errdefer alloc.free(mode_s);
+            const sqs_i = c.sqlite3_column_int64(stmt, 2);
+            const last_hb = c.sqlite3_column_int64(stmt, 3);
+            const last_sw = c.sqlite3_column_int64(stmt, 4);
+            const exp = c.sqlite3_column_int64(stmt, 5);
+            try out.append(alloc, .{
+                .observer_id = obs_id,
+                .mode = mode_s,
+                .sqs_enabled = sqs_i != 0,
+                .last_heartbeat_at = last_hb,
+                .last_sweep_at = last_sw,
+                .expires_at = exp,
+            });
+        }
+        return try out.toOwnedSlice(alloc);
     }
 
     fn getNodesByIdsImpl(ptr: *anyopaque, alloc: Allocator, node_ids: []const []const u8) StoreError![]NodeRecord {

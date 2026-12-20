@@ -18,6 +18,7 @@ const usage_text =
     \\  import-tfstate <f1.tfstate>... Import one or more .tfstate v4 JSON files into unified graph
     \\  export-tfstate [--out <path>]  Export tracked live state back to a Terraform v4 .tfstate JSON file
     \\  observe [dir|file]             Run continuous/one-shot drift observer sweep
+    \\  observe-health                 Check observer health (exits 0=healthy, 1=unhealthy; ECS Fargate CMD healthCheck)
     \\  ingest-event <event.json>      Mark nodes DRIFTED from an EventBridge/CloudTrail JSON event
     \\  provider fetch [ns/type] [ver] Fetch & verify provider binary from OpenTofu Registry
     \\  schema export-pkl <bin>        Generate strongly-typed Pkl classes from provider schema
@@ -62,6 +63,9 @@ const usage_text =
     \\  --lease-ttl <sec>              Subgraph lease TTL in seconds (default: 30)
     \\  --rpc-timeout <sec>            Per-RPC timeout in seconds (default: $SUBSTATE_RPC_TIMEOUT_SEC or 300)
     \\  --run-id <id>                  Explicit run ID for lease/WAL tracking
+    \\  --observer-id <id>             Observer identity for `observe` and `observe-health` (default: $SUBSTATE_OBSERVER_ID)
+    \\  --health-file <path>           Atomic JSON health status file for `observe` / `observe-health` (default: $SUBSTATE_HEALTH_FILE)
+    \\  --health-listen <addr:port>    Optional HTTP health/metrics server for `observe` (/healthz,/readyz,/livez,/metrics)
     \\  --once                         Run one observer sweep and exit
     \\  --daemon                       Run continuous observer loop
     \\  --interval <sec>               Observer poll interval in seconds (default: 30)
@@ -128,6 +132,9 @@ const CliConfig = struct {
     lease_ttl: i64 = 30,
     rpc_timeout_sec: i64 = 300,
     run_id: ?[]const u8 = null,
+    observer_id: ?[]const u8 = null,
+    health_file: ?[]const u8 = null,
+    health_listen: ?[]const u8 = null,
     once: bool = true,
     interval_sec: i64 = 30,
     sqs_queue_url: ?[]const u8 = null,
@@ -145,7 +152,15 @@ const CliConfig = struct {
     positionals: std.ArrayList([]const u8) = .empty,
 };
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
+    runCli(init) catch |err| {
+        if (err == error.ObserverUnhealthy) return 1;
+        return err;
+    };
+    return 0;
+}
+
+fn runCli(init: std.process.Init) !void {
     installSignalHandlers();
 
     const alloc = init.arena.allocator();
@@ -173,6 +188,15 @@ pub fn main(init: std.process.Init) !void {
         if (v.len > 0) cfg.metrics_out = v;
     }
     if (init.environ_map.get("SUBSTATE_SQS_QUEUE_URL")) |v| cfg.sqs_queue_url = v;
+    if (init.environ_map.get("SUBSTATE_OBSERVER_ID")) |v| {
+        if (v.len > 0) cfg.observer_id = v;
+    }
+    if (init.environ_map.get("SUBSTATE_HEALTH_FILE")) |v| {
+        if (v.len > 0) cfg.health_file = v;
+    }
+    if (init.environ_map.get("SUBSTATE_HEALTH_LISTEN")) |v| {
+        if (v.len > 0) cfg.health_listen = v;
+    }
     if (init.environ_map.get("SUBSTATE_RPC_TIMEOUT_SEC")) |v| {
         if (std.fmt.parseInt(i64, v, 10)) |sec| {
             cfg.rpc_timeout_sec = sec;
@@ -294,6 +318,15 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--run-id") and i + 1 < args.len) {
             i += 1;
             cfg.run_id = args[i];
+        } else if (std.mem.eql(u8, arg, "--observer-id") and i + 1 < args.len) {
+            i += 1;
+            cfg.observer_id = args[i];
+        } else if (std.mem.eql(u8, arg, "--health-file") and i + 1 < args.len) {
+            i += 1;
+            cfg.health_file = args[i];
+        } else if (std.mem.eql(u8, arg, "--health-listen") and i + 1 < args.len) {
+            i += 1;
+            cfg.health_listen = args[i];
         } else if (std.mem.eql(u8, arg, "--once")) {
             cfg.once = true;
         } else if (std.mem.eql(u8, arg, "--daemon")) {
@@ -435,6 +468,46 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    // Observer health check command (exit 0 = healthy, exit 1 = unhealthy).
+    // Designed for ECS Fargate container healthCheck (`["CMD", "substate", "observe-health", ...]`),
+    // Kubernetes exec probes, and external monitoring scripts (no HTTP port or `curl` required).
+    if (std.mem.eql(u8, cmd, "observe-health") or std.mem.eql(u8, cmd, "health")) {
+        const now_sec = substate.executor.nowUnixSeconds(io);
+        if (cfg.health_file) |hpath| {
+            var res = try substate.health.checkHealthFile(alloc, io, hpath, now_sec);
+            defer res.deinit(alloc);
+            try out.writeAll(res.json);
+            try out.flush();
+            if (!res.healthy) return error.ObserverUnhealthy;
+            return;
+        }
+
+        const health_store = openStore(alloc, io, cfg.db) catch |err| {
+            try out.print(
+                "{{\"healthy\":false,\"status\":\"unhealthy\",\"reason\":\"store_unreachable\",\"last_error\":\"{s}\"}}\n",
+                .{@errorName(err)},
+            );
+            try out.flush();
+            return error.ObserverUnhealthy;
+        };
+        defer health_store.deinit();
+
+        const filter_id = cfg.observer_id orelse cfg.run_id;
+        var res = substate.health.checkStoreHealth(alloc, health_store, filter_id, now_sec) catch |err| {
+            try out.print(
+                "{{\"healthy\":false,\"status\":\"unhealthy\",\"reason\":\"store_error\",\"last_error\":\"{s}\"}}\n",
+                .{@errorName(err)},
+            );
+            try out.flush();
+            return error.ObserverUnhealthy;
+        };
+        defer res.deinit(alloc);
+        try out.writeAll(res.json);
+        try out.flush();
+        if (!res.healthy) return error.ObserverUnhealthy;
+        return;
+    }
+
     // Open GraphStore (PostgreSQL if DSN starts with postgres:// or postgresql://, else SQLite3).
     const store = try openStore(alloc, io, cfg.db);
     defer store.deinit();
@@ -532,18 +605,66 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "observe")) {
+        const obs_id = cfg.observer_id orelse cfg.run_id orelse "substate-observe";
+        const heartbeat_ttl_sec = @max(cfg.interval_sec * 3, 180);
+        const start_sec = substate.executor.nowUnixSeconds(io);
+
+        var health_state = substate.health.HealthState.init(
+            io,
+            obs_id,
+            cfg.sqs_queue_url != null,
+            heartbeat_ttl_sec,
+            start_sec,
+        );
+        if (cfg.health_file) |hpath| {
+            health_state.writeHealthFile(alloc, io, hpath, start_sec) catch {};
+        }
+
+        var health_server: ?*substate.health.HealthServer = null;
+        if (cfg.health_listen) |listen_spec| {
+            health_server = try substate.health.HealthServer.start(alloc, io, listen_spec, &health_state);
+            try out.print("Observer health endpoint listening on {s} (/healthz, /readyz, /livez, /metrics)\n", .{listen_spec});
+            try out.flush();
+        }
+        defer if (health_server) |srv| srv.stop();
+
         var singleflight = substate.observer.ReadSingleflight.init(alloc, io);
         defer singleflight.deinit();
         var last_full_sweep_sec: i64 = 0;
+
         while (!substate.executor.shutdown_requested.load(.acquire)) {
             const sweep_start_ns = Io.Clock.real.now(io).nanoseconds;
             if (cfg.sqs_queue_url) |queue_url| {
-                const sqs_res = try substate.observer.pollSqsQueueOnce(alloc, io, store, .{
+                const sqs_res = substate.observer.pollSqsQueueOnce(alloc, io, store, .{
                     .queue_url = queue_url,
                     .region = cfg.region,
                     .aws_profile = cfg.aws_profile,
                     .wait_time_sec = cfg.wait_sec,
-                });
+                }) catch |err| {
+                    const err_now = substate.executor.nowUnixSeconds(io);
+                    health_state.recordFailure(err_now, @errorName(err));
+                    if (cfg.health_file) |hpath| {
+                        health_state.writeHealthFile(alloc, io, hpath, err_now) catch {};
+                    }
+                    store.recordObserverHeartbeat(obs_id, "error", true, 0, 0, 0) catch {};
+                    if (cfg.metrics_out) |mpath| {
+                        const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - sweep_start_ns, 1_000_000));
+                        substate.metrics.writeMetrics(alloc, io, mpath, .{
+                            .timestamp = err_now,
+                            .command = "observe",
+                            .run_id = obs_id,
+                            .outcome = "error",
+                            .error_name = @errorName(err),
+                            .duration_ms = dur_ms,
+                        }) catch {};
+                    }
+                    try out.print("Observe SQS error: {s} (health=unhealthy)\n", .{@errorName(err)});
+                    try out.flush();
+                    if (cfg.once) return err;
+                    const backoff_sec = @max(@min(cfg.interval_sec, 10), 1);
+                    Io.sleep(io, Io.Duration.fromSeconds(backoff_sec), .awake) catch break;
+                    continue;
+                };
                 try out.print("SQS poll: received={d} marked_drifted={d} deleted={d}\n", .{
                     sqs_res.messages_received,
                     sqs_res.nodes_marked_drifted,
@@ -560,37 +681,67 @@ pub fn main(init: std.process.Init) !void {
             const sweep = substate.observer.runObserveSweep(alloc, io, store, &providers, .{
                 .drifted_only = run_drifted_only,
                 .singleflight = &singleflight,
-                .observer_id = cfg.run_id orelse "substate-observe",
-                .heartbeat_ttl_sec = @max(cfg.interval_sec * 3, 180),
+                .observer_id = obs_id,
+                .heartbeat_ttl_sec = heartbeat_ttl_sec,
                 .sqs_enabled = cfg.sqs_queue_url != null,
             }) catch |err| {
+                const err_now = substate.executor.nowUnixSeconds(io);
+                health_state.recordFailure(err_now, @errorName(err));
+                if (cfg.health_file) |hpath| {
+                    health_state.writeHealthFile(alloc, io, hpath, err_now) catch {};
+                }
+                store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch {};
                 if (cfg.metrics_out) |mpath| {
                     const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - sweep_start_ns, 1_000_000));
                     substate.metrics.writeMetrics(alloc, io, mpath, .{
-                        .timestamp = substate.executor.nowUnixSeconds(io),
+                        .timestamp = err_now,
                         .command = "observe",
-                        .run_id = cfg.run_id orelse "",
+                        .run_id = obs_id,
                         .outcome = "error",
                         .error_name = @errorName(err),
                         .duration_ms = dur_ms,
                     }) catch {};
                 }
-                return err;
+                try out.print("Observe sweep error: {s} (health=unhealthy)\n", .{@errorName(err)});
+                try out.flush();
+                if (cfg.once) return err;
+                const backoff_sec = @max(@min(cfg.interval_sec, 10), 1);
+                Io.sleep(io, Io.Duration.fromSeconds(backoff_sec), .awake) catch break;
+                continue;
             };
+
+            const done_now = substate.executor.nowUnixSeconds(io);
+            if (sweep.errors > 0) {
+                health_state.recordPartialObserveErrors(done_now, sweep.polled, sweep.drifted, sweep.errors);
+            } else {
+                health_state.recordSuccess(done_now, sweep.polled, sweep.drifted);
+            }
+            if (cfg.health_file) |hpath| {
+                health_state.writeHealthFile(alloc, io, hpath, done_now) catch {};
+            }
+
             if (cfg.metrics_out) |mpath| {
                 const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - sweep_start_ns, 1_000_000));
-                try substate.metrics.writeMetrics(alloc, io, mpath, .{
-                    .timestamp = substate.executor.nowUnixSeconds(io),
+                substate.metrics.writeMetrics(alloc, io, mpath, .{
+                    .timestamp = done_now,
                     .command = "observe",
-                    .run_id = cfg.run_id orelse "",
-                    .outcome = "success",
+                    .run_id = obs_id,
+                    .outcome = if (sweep.errors > 0) "error" else "success",
+                    .error_name = if (sweep.errors > 0) "ObserveResourceReadErrors" else "",
                     .duration_ms = dur_ms,
                     .nodes_total = sweep.polled,
                     .drifted = sweep.drifted,
                     .refreshed = sweep.polled,
-                });
+                }) catch {};
             }
-            if (sweep.coalesced > 0) {
+            if (sweep.errors > 0) {
+                try out.print("Observe sweep: polled={d} clean={d} drifted={d} errors={d} (health=unhealthy)\n", .{
+                    sweep.polled,
+                    sweep.clean,
+                    sweep.drifted,
+                    sweep.errors,
+                });
+            } else if (sweep.coalesced > 0) {
                 try out.print("Observe sweep: polled={d} clean={d} drifted={d} coalesced={d}\n", .{
                     sweep.polled,
                     sweep.clean,
@@ -605,10 +756,23 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
             try out.flush();
-            if (cfg.once or substate.executor.shutdown_requested.load(.acquire)) break;
+            if (cfg.once) {
+                if (sweep.errors > 0) return error.ObserverUnhealthy;
+                break;
+            }
+            if (substate.executor.shutdown_requested.load(.acquire)) break;
             if (cfg.sqs_queue_url == null) {
                 Io.sleep(io, Io.Duration.fromSeconds(cfg.interval_sec), .awake) catch break;
             }
+        }
+
+        if (substate.executor.shutdown_requested.load(.acquire)) {
+            const drain_now = substate.executor.nowUnixSeconds(io);
+            health_state.setDraining();
+            if (cfg.health_file) |hpath| {
+                health_state.writeHealthFile(alloc, io, hpath, drain_now) catch {};
+            }
+            store.recordObserverHeartbeat(obs_id, "draining", cfg.sqs_queue_url != null, 0, 0, 0) catch {};
         }
         return;
     }

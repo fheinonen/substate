@@ -562,6 +562,7 @@ pub const PostgresStore = struct {
         .upsertIdempotencyKeysBatch = upsertIdempotencyKeysBatchImpl,
         .recordObserverHeartbeat = recordObserverHeartbeatImpl,
         .hasActiveObserver = hasActiveObserverImpl,
+        .listObserverHeartbeats = listObserverHeartbeatsImpl,
     };
 
     fn deinitImpl(ptr: *anyopaque) void {
@@ -1705,8 +1706,9 @@ pub const PostgresStore = struct {
         var pc = self.acquirePooled() catch return error.DatabaseError;
         defer pc.release();
 
-        const eff_now = self.adjustNow(now_sec);
+        const eff_now = if (now_sec > 0) self.adjustNow(now_sec) else 0;
         const eff_sweep = if (last_sweep_sec > 0) self.adjustNow(last_sweep_sec) else 0;
+        const eff_exp = if (ttl_sec > 0) self.adjustNow(now_sec) + ttl_sec else 0;
         var sqs_b: [32]u8 = undefined;
         var now_b: [32]u8 = undefined;
         var sweep_b: [32]u8 = undefined;
@@ -1717,7 +1719,7 @@ pub const PostgresStore = struct {
             fmtInt(&sqs_b, if (sqs_enabled) 1 else 0),
             fmtInt(&now_b, eff_now),
             fmtInt(&sweep_b, eff_sweep),
-            fmtInt(&exp_b, eff_now + ttl_sec),
+            fmtInt(&exp_b, eff_exp),
         };
         var res = pc.queryParamsRetry(
             "INSERT INTO observer_heartbeats(observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at) " ++
@@ -1725,7 +1727,7 @@ pub const PostgresStore = struct {
                 "ON CONFLICT(observer_id) DO UPDATE SET " ++
                 "mode = EXCLUDED.mode, " ++
                 "sqs_enabled = EXCLUDED.sqs_enabled, " ++
-                "last_heartbeat_at = EXCLUDED.last_heartbeat_at, " ++
+                "last_heartbeat_at = CASE WHEN EXCLUDED.last_heartbeat_at > 0 THEN EXCLUDED.last_heartbeat_at ELSE observer_heartbeats.last_heartbeat_at END, " ++
                 "last_sweep_at = CASE WHEN EXCLUDED.last_sweep_at > 0 THEN EXCLUDED.last_sweep_at ELSE observer_heartbeats.last_sweep_at END, " ++
                 "expires_at = EXCLUDED.expires_at",
             &p,
@@ -1746,6 +1748,45 @@ pub const PostgresStore = struct {
         defer res.deinit();
         if (!res.isOk()) return error.DatabaseError;
         return res.numRows() > 0;
+    }
+
+    fn listObserverHeartbeatsImpl(ptr: *anyopaque, alloc: Allocator) gs.StoreError![]gs.ObserverHeartbeatRecord {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        var pc = self.acquirePooled() catch return error.DatabaseError;
+        defer pc.release();
+
+        var res = pc.execSimpleRetry(
+            "SELECT observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at " ++
+                "FROM observer_heartbeats ORDER BY observer_id",
+        ) catch return error.DatabaseError;
+        defer res.deinit();
+        if (!res.isOk()) return error.DatabaseError;
+
+        var out: std.ArrayList(gs.ObserverHeartbeatRecord) = .empty;
+        errdefer {
+            for (out.items) |*r| r.deinit(alloc);
+            out.deinit(alloc);
+        }
+        for (0..res.numRows()) |r| {
+            if (res.numCols() < 6) continue;
+            const obs_id = try alloc.dupe(u8, res.getOpt(r, 0) orelse "");
+            errdefer alloc.free(obs_id);
+            const mode_s = try alloc.dupe(u8, res.getOpt(r, 1) orelse "");
+            errdefer alloc.free(mode_s);
+            const sqs_i = std.fmt.parseInt(i64, res.getOpt(r, 2) orelse "0", 10) catch 0;
+            const last_hb = std.fmt.parseInt(i64, res.getOpt(r, 3) orelse "0", 10) catch 0;
+            const last_sw = std.fmt.parseInt(i64, res.getOpt(r, 4) orelse "0", 10) catch 0;
+            const exp = std.fmt.parseInt(i64, res.getOpt(r, 5) orelse "0", 10) catch 0;
+            try out.append(alloc, .{
+                .observer_id = obs_id,
+                .mode = mode_s,
+                .sqs_enabled = sqs_i != 0,
+                .last_heartbeat_at = last_hb,
+                .last_sweep_at = last_sw,
+                .expires_at = exp,
+            });
+        }
+        return try out.toOwnedSlice(alloc);
     }
 
     fn listWalIntentsImpl(ptr: *anyopaque, alloc: Allocator) gs.StoreError![]gs.WalIntentRecord {

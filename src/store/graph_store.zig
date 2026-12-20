@@ -165,6 +165,20 @@ pub const IdempotencyBeginResult = union(enum) {
     }
 };
 
+pub const ObserverHeartbeatRecord = struct {
+    observer_id: []const u8,
+    mode: []const u8,
+    sqs_enabled: bool = false,
+    last_heartbeat_at: i64 = 0,
+    last_sweep_at: i64 = 0,
+    expires_at: i64 = 0,
+
+    pub fn deinit(self: *ObserverHeartbeatRecord, alloc: Allocator) void {
+        alloc.free(self.observer_id);
+        alloc.free(self.mode);
+    }
+};
+
 pub const StoreError = error{
     SubgraphLocked,
     FencingTokenMismatch,
@@ -295,6 +309,7 @@ pub const GraphStore = struct {
             ttl_sec: i64,
         ) StoreError!void,
         hasActiveObserver: *const fn (ptr: *anyopaque, now_sec: i64) StoreError!bool,
+        listObserverHeartbeats: *const fn (ptr: *anyopaque, alloc: Allocator) StoreError![]ObserverHeartbeatRecord,
     };
 
     pub fn deinit(self: GraphStore) void {
@@ -491,5 +506,9 @@ pub const GraphStore = struct {
 
     pub fn hasActiveObserver(self: GraphStore, now_sec: i64) StoreError!bool {
         return self.vtable.hasActiveObserver(self.ptr, now_sec);
+    }
+
+    pub fn listObserverHeartbeats(self: GraphStore, alloc: Allocator) StoreError![]ObserverHeartbeatRecord {
+        return self.vtable.listObserverHeartbeats(self.ptr, alloc);
     }
 };

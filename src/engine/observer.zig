@@ -23,12 +23,14 @@ pub const ObserveSummary = struct {
     drifted: usize = 0,
     clean: usize = 0,
     coalesced: usize = 0,
+    errors: usize = 0,
 };
 
 pub const ReadOutcome = struct {
     polled: bool = false,
     drifted: bool = false,
     coalesced: bool = false,
+    had_error: bool = false,
 };
 
 /// Singleflight read coalescer (`R-12`): guarantees at most one concurrent `resource.read`
@@ -40,6 +42,7 @@ pub const ReadSingleflight = struct {
         err: ?anyerror = null,
         polled: bool = false,
         drifted: bool = false,
+        had_error: bool = false,
         waiters: usize = 0,
         cond: Io.Condition = .init,
     };
@@ -80,6 +83,7 @@ pub const ReadSingleflight = struct {
                 .polled = call.polled,
                 .drifted = call.drifted,
                 .coalesced = true,
+                .had_error = call.had_error,
             };
             const err = call.err;
             call.waiters -= 1;
@@ -118,6 +122,7 @@ pub const ReadSingleflight = struct {
         if (result) |ok| {
             call.polled = ok.polled;
             call.drifted = ok.drifted;
+            call.had_error = ok.had_error;
         } else |e| {
             call.err = e;
         }
@@ -327,6 +332,7 @@ pub fn runObserveSweep(
         drifted: std.atomic.Value(usize) = .init(0),
         clean: std.atomic.Value(usize) = .init(0),
         coalesced: std.atomic.Value(usize) = .init(0),
+        errors: std.atomic.Value(usize) = .init(0),
 
         const Self = @This();
         const OneCtx = struct {
@@ -338,16 +344,20 @@ pub fn runObserveSweep(
             const self = c.sweep;
             const node = c.node;
 
-            _ = try self.providers.ensureOpen(node.provider_key);
-            var rres = try self.providers.client.resourceRead(.{
+            _ = self.providers.ensureOpen(node.provider_key) catch {
+                return .{ .polled = false, .drifted = false, .had_error = true };
+            };
+            var rres = self.providers.client.resourceRead(.{
                 .provider_key = node.provider_key,
                 .type_name = node.type_name,
                 .current_state_json = node.live_state_json.?,
                 .private_b64 = node.private_state_blob,
                 .current_identity_json = node.identity_json,
-            });
+            }) catch {
+                return .{ .polled = false, .drifted = false, .had_error = true };
+            };
             defer rres.deinit();
-            if (rres.has_error_diag) return .{ .polled = false, .drifted = false };
+            if (rres.has_error_diag) return .{ .polled = false, .drifted = false, .had_error = true };
 
             var is_drifted = if (rres.new_state_json) |ns|
                 !ir_mod.jsonEqual(self.alloc, node.live_state_json.?, ns)
@@ -397,13 +407,20 @@ pub fn runObserveSweep(
             const self: *@This() = @ptrCast(@alignCast(task.ctx));
             const node = self.nodes_by_id.get(task.id).?;
             const one_ctx = OneCtx{ .sweep = self, .node = node };
-            const outcome = if (self.singleflight) |sf|
-                try sf.do(node.node_id, one_ctx, executeRead)
+            const outcome = (if (self.singleflight) |sf|
+                sf.do(node.node_id, one_ctx, executeRead)
             else
-                try executeRead(one_ctx);
+                executeRead(one_ctx)) catch {
+                _ = self.errors.fetchAdd(1, .monotonic);
+                return;
+            };
 
             if (outcome.coalesced) {
                 _ = self.coalesced.fetchAdd(1, .monotonic);
+                return;
+            }
+            if (outcome.had_error) {
+                _ = self.errors.fetchAdd(1, .monotonic);
                 return;
             }
             if (!outcome.polled) return;
@@ -451,16 +468,32 @@ pub fn runObserveSweep(
 
     try sched.runBatch(tasks, SweepCtx.pollOne);
 
+    const err_count = ctx.errors.load(.acquire);
+    // Only renew the healthy observer heartbeat when every observed node succeeded cleanly.
+    // On partial read failures (e.g. AccessDenied / dead provider), immediately invalidate
+    // this observer's heartbeat (`ttl_sec = 0`, `mode = "error"`) so `substate plan` fails
+    // safe to live refresh right away and `substate observe-health` / `/healthz` report unhealthy.
     if (opts.heartbeat_ttl_sec > 0) {
-        const hb_now = executor.nowUnixSeconds(io);
-        try store.recordObserverHeartbeat(
-            opts.observer_id,
-            if (opts.drifted_only) "drifted_only" else "poll",
-            opts.sqs_enabled,
-            hb_now,
-            if (!opts.drifted_only) hb_now else 0,
-            opts.heartbeat_ttl_sec,
-        );
+        if (err_count == 0) {
+            const hb_now = executor.nowUnixSeconds(io);
+            try store.recordObserverHeartbeat(
+                opts.observer_id,
+                if (opts.drifted_only) "drifted_only" else "poll",
+                opts.sqs_enabled,
+                hb_now,
+                if (!opts.drifted_only) hb_now else 0,
+                opts.heartbeat_ttl_sec,
+            );
+        } else {
+            store.recordObserverHeartbeat(
+                opts.observer_id,
+                "error",
+                opts.sqs_enabled,
+                0,
+                0,
+                0,
+            ) catch {};
+        }
     }
 
     return .{
@@ -468,6 +501,7 @@ pub fn runObserveSweep(
         .drifted = ctx.drifted.load(.acquire),
         .clean = ctx.clean.load(.acquire),
         .coalesced = ctx.coalesced.load(.acquire),
+        .errors = err_count,
     };
 }
 

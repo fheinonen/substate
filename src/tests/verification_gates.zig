@@ -13,6 +13,7 @@ const executor = @import("../engine/executor.zig");
 const scheduler = @import("../engine/scheduler.zig");
 const resilience = @import("../engine/resilience.zig");
 const observer = @import("../engine/observer.zig");
+const health = @import("../engine/health.zig");
 const tfstate = @import("../importer/tfstate.zig");
 
 fn envOrDefault(comptime default_val: []const u8) []const u8 {
@@ -2601,6 +2602,63 @@ test "Data source deferred read on $unknown, cached fast-path, config invalidati
     const dsum = try executor.applyPlan(alloc, io, store, &pm2, &ir2, &dplan, .{ .run_id = "data-destroy" });
     try std.testing.expectEqual(@as(usize, 2), dsum.deleted);
 }
+
+test "Observer health immediately flips unhealthy when runObserveSweep cannot observe resources" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const db = try sqlite_mod.SqliteStore.open(alloc, io, ":memory:");
+    const store = db.graphStore();
+    defer store.deinit();
+
+    const now = executor.nowUnixSeconds(io);
+    // 1. Seed a live node whose provider_key cannot be opened (e.g. broken provider / creds).
+    try store.upsertNode(.{
+        .node_id = "aws_s3_bucket.unobservable",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:missing-provider",
+        .type_name = "aws_s3_bucket",
+        .desired_config_json = "{\"bucket\":\"demo\"}",
+        .live_state_json = "{\"id\":\"demo\",\"bucket\":\"demo\"}",
+        .status = .CLEAN,
+        .last_observed_at = now,
+    });
+
+    // 2. Pretend the observer was previously healthy and active in the DB.
+    try store.recordObserverHeartbeat("fargate-obs-1", "poll", true, now, now, 180);
+    try std.testing.expect(try store.hasActiveObserver(now));
+    {
+        var hc = try health.checkStoreHealth(alloc, store, "fargate-obs-1", now);
+        defer hc.deinit(alloc);
+        try std.testing.expect(hc.healthy);
+    }
+
+    // 3. Run an observe sweep where provider open fails -> sweep.errors == 1 AND heartbeat
+    //    must be immediately invalidated so `observe-health` and `substate plan` see unhealthy!
+    const shim = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer shim.deinit();
+    var pm = planner.ProviderManager.init(alloc, io, shim, null, null);
+    defer pm.deinit();
+
+    const sweep = try observer.runObserveSweep(alloc, io, store, &pm, .{
+        .observer_id = "fargate-obs-1",
+        .heartbeat_ttl_sec = 180,
+        .sqs_enabled = true,
+    });
+    try std.testing.expectEqual(@as(usize, 1), sweep.errors);
+    try std.testing.expectEqual(@as(usize, 0), sweep.polled);
+
+    const after = executor.nowUnixSeconds(io);
+    try std.testing.expect(!(try store.hasActiveObserver(after)));
+    {
+        var hc = try health.checkStoreHealth(alloc, store, "fargate-obs-1", after);
+        defer hc.deinit(alloc);
+        try std.testing.expect(!hc.healthy);
+        try std.testing.expect(std.mem.indexOf(u8, hc.json, "\"observe_cycle_failed\"") != null);
+    }
+}
+
 
 
 
