@@ -1,0 +1,268 @@
+# Substate Architecture
+
+`substate` is a **subgraph-locking, crash-safe Infrastructure-as-Code (IaC) engine** designed for large multi-account, multi-region cloud estates (such as AWS landing zones).
+
+It solves three structural bottlenecks in traditional monolithic-state IaC tools (Terraform / OpenTofu):
+
+1. **Coarse-grained locking**: Traditional tools lock an entire `.tfstate` file per run, serializing unrelated teams and regions. `substate` stores resources and dependency edges in a relational graph (`SQLite3` or `PostgreSQL`) and acquires **atomic subgraph leases** (dirty nodes + transitive dependents), allowing disjoint teams and accounts to apply simultaneously with zero lock waits.
+2. **Full-estate refresh on every plan**: Traditional tools re-read and re-plan every resource in state on every change. `substate` separates **authoring**, **planning**, and **continuous drift observation**, evaluating unchanged `CLEAN` nodes locally in milliseconds and invoking provider RPCs **only** for changed, drifted, or stale nodes.
+3. **Non-transactional crash recovery**: Traditional tools buffer state updates in memory until apply completes or write partial snapshots without fencing. `substate` persists a per-node **Write-Ahead Log (WAL)** intent before every cloud mutation and guards every commit with a **monotonic fencing token**, so mid-apply `SIGKILL`s recover cleanly without duplicates and paused zombie runners can never overwrite newer state.
+
+---
+
+## 1. High-Level System Overview
+
+`substate` splits cleanly across four runtime boundaries:
+
+```mermaid
+flowchart LR
+    subgraph Authoring["1. Authoring Layer (Decoupled)"]
+        HCL["Existing HCL / Modules<br/>(scripts/tofu-to-ir.py)"]
+        Lang["Pkl / CUE / TS / Python"]
+        IR["Graph IR v1 JSON<br/>($ref & $unknown)"]
+        TFState["Terraform v4 .tfstate<br/>(import / export)"]
+        HCL --> IR
+        Lang --> IR
+    end
+
+    subgraph Engine["2. Zig 0.17.1 Core Engine (substate)"]
+        CLI["CLI & Guardrails<br/>(Receipts · RBAC · Idempotency)"]
+        Planner["DAG Planner<br/>(Topo Sort · Local Fast-Path)"]
+        Executor["Crash-Safe Executor<br/>(WAL · Heartbeat · Rollout Waves)"]
+        Sched["Adaptive Scheduler<br/>Per-(account, service) Token Buckets"]
+        Observer["Drift Observer<br/>(ReadSingleflight · SQS Poller)"]
+        Metrics["SLI Exporter<br/>(O_APPEND .jsonl · Atomic .prom)"]
+
+        CLI --> Planner
+        Planner --> Executor
+        Executor --> Sched
+        Executor --> Metrics
+    end
+
+    subgraph Store["3. Unified GraphStore"]
+        DB["SQLite3 (local/CI) or<br/>PostgreSQL via libpq (TLS · Pooled)"]
+        Tables["5 Core Tables:<br/>nodes · edges · wal_intents<br/>leases · idempotency_keys"]
+        DB --- Tables
+    end
+
+    subgraph Bridge["4. Go 1.26 tfshim & Providers"]
+        Shim["tfshim JSON-RPC Server<br/>(stdio or Warm Unix Socket Daemon)"]
+        Pool["LRU ProviderPool<br/>(Singleflight Open · Codec cty/MsgPack)"]
+        Prov["OpenTofu Registry Providers<br/>(Protocol v5 & v6 gRPC)<br/>1 AWS v6 proc / account"]
+        AWS["AWS APIs &<br/>Default EventBridge → SQS"]
+
+        Shim --> Pool --> Prov --> AWS
+    end
+
+    IR --> CLI
+    TFState <--> DB
+    Planner <--> DB
+    Executor <--> DB
+    Observer <--> DB
+    Sched <--> Shim
+    Planner <--> Shim
+    Observer <--> Shim
+    AWS -. "CloudTrail Events ($0 bus)" .-> Observer
+```
+
+### Technology Choices & Why
+
+| Layer | Choice | Rationale |
+|---|---|---|
+| **Core Engine** | **Zig 0.17.1** (`std.Io`) | Fast startup, predictable memory with zero GC pauses, native C interop (`zig translate-c`) for SQLite3 and PostgreSQL `libpq`, explicit error handling, and small static-friendly binaries. |
+| **Provider Bridge (`tfshim`)** | **Go 1.26** + `terraform-plugin-go v0.31.0` | Reuses the official Go gRPC provider protocol stack (`tfprotov5` and `tfprotov6`), `go-plugin` mTLS handshakes, and `cty`/MessagePack serialization without reimplementing HashiCorp's plugin ecosystem in Zig. |
+| **Providers** | **OpenTofu Registry** (`hashicorp/aws v6.75.0+`) | Zero Terraform CLI dependency. Exploits AWS provider v6's per-resource `region` attribute so **one provider process serves an entire AWS account across all regions**, bounding memory usage. |
+| **State Storage** | **SQLite3** → **PostgreSQL (`libpq`)** | One narrow `GraphStore` VTable abstracts both backends. Local dev and single-runner CI run zero-ops SQLite3; multi-team production runs boring single-primary PostgreSQL with native `libpq` TLS (`sslmode=verify-full`), `SCRAM-SHA-256`, and bounded pooling. |
+| **Authoring** | **Flat Graph IR v1 JSON** | Keeps the engine free of HCL parsing complexity. Teams can keep existing Terraform/OpenTofu HCL via `scripts/tofu-to-ir.py`, or generate IR directly from Pkl, CUE, TypeScript, or Python. |
+
+---
+
+## 2. The Decoupled Authoring Boundary (`Graph IR v1`)
+
+`substate` never parses `.tf` files directly. Instead, every frontend emits a deterministic, versioned JSON graph (`src/ir/graph_ir.zig`):
+
+```json
+{
+  "ir_version": 1,
+  "providers": {
+    "aws:111122223333": {
+      "binary": "/path/to/terraform-provider-aws_v6.75.0",
+      "config": { "region": "eu-north-1" }
+    }
+  },
+  "nodes": [
+    {
+      "id": "net/vpc",
+      "account_id": "111122223333",
+      "region": "eu-north-1",
+      "type": "aws_vpc",
+      "config": { "cidr_block": "10.0.0.0/16" }
+    },
+    {
+      "id": "net/subnet-a",
+      "account_id": "111122223333",
+      "region": "eu-north-1",
+      "type": "aws_subnet",
+      "config": {
+        "vpc_id": { "$ref": "net/vpc", "attr": "id" },
+        "cidr_block": "10.0.1.0/24"
+      }
+    }
+  ]
+}
+```
+
+Key mechanics:
+- **Dependency Extraction**: `parseGraphIR` scans every node's `config` for `{"$ref": "<from_node_id>", "attr": "<path>"}` (supporting dotted paths and list indices like `roots[0].id`) plus explicit `depends_on` arrays, constructing the directed edge list.
+- **`$unknown` Propagation**: During planning, if an upstream node's referenced attribute is not yet known (e.g., `CREATE` or `ForceNew` `REPLACE`), the reference resolves to `{"$unknown": true}`. `tfshim` translates this sentinel into a genuine `tftypes.UnknownValue` so providers accurately compute cascading `requires_replace` plans.
+- **Zero-Rewrite Migration**: Existing Terraform/OpenTofu repos do not need to be rewritten. `scripts/tofu-to-ir.py` compiles existing HCL (including external/local modules, `for_each`, `count`, and `locals`) in read-only mode into Graph IR v1 JSON, and `substate export-tfstate` provides a lossless rollback escape hatch back to `.tfstate` v4 at any time.
+
+---
+
+## 3. Unified `GraphStore` Schema & Concurrency Model
+
+Both SQLite (`src/store/sqlite.zig`) and PostgreSQL (`src/store/postgres.zig`) share the exact same 5-table relational schema behind `GraphStore` (`src/store/graph_store.zig`):
+
+| Table | Primary Key | Purpose |
+|---|---|---|
+| `nodes` | `node_id` | Stores `account_id`, `region`, `provider_key`, `type_name`, `schema_version`, `desired_config_json`, `live_state_json`, `private_state_blob`, `identity_json`, `status` (`CLEAN`, `IN_FLIGHT`, `DRIFTED`, `RECONCILE_NEEDED`), `fencing_token`, and `last_observed_at`. |
+| `edges` | `(from_node_id, to_node_id, edge_kind, ref_path)` | Directed dependency edges (`EXPLICIT` or `REF_ATTR`). Enables recursive CTE subgraph discovery in a single SQL query. |
+| `wal_intents` | `intent_id` | Crash-recovery Write-Ahead Log written *before* every `resource.apply` (`CREATE`, `UPDATE`, `DELETE`) with `planned_state_json`, `started_at`, and `completed_at`. |
+| `leases` | `node_id` | Active per-node locks (`run_id`, `fencing_token`, `expires_at`). |
+| `idempotency_keys` | `idempotency_key` | Stripe-style retry safety (`request_fingerprint` SHA-256, `status`, `run_id`, `response_json`, `expires_at`). |
+
+### How Subgraph Locking Works (Zero Contention Across Disjoint Teams)
+
+When a runner applies a plan with dirty nodes $D$:
+1. Inside a single atomic transaction (`BEGIN IMMEDIATE` in SQLite; `BEGIN ISOLATION LEVEL SERIALIZABLE` with automatic `40001` retry in PostgreSQL), `acquireSubgraphLease`:
+   - Runs a **recursive CTE** over `edges` starting from $D$ to compute the full transitive closure $S = D \cup \text{dependents}(D)$.
+   - Checks if any `node_id` in $S$ holds an unexpired lease (`expires_at > now`) owned by another `run_id`. If so, aborts immediately with `error.SubgraphLocked`.
+   - Allocates a **globally monotonic `fencing_token`** (PostgreSQL sequence `substate_fencing_seq` or SQLite monotonic max+1) and writes `leases` rows for every node in $S$.
+2. Because locks cover only $S$ instead of the whole database:
+   - **Team A** editing `eu-north-1/team-a/*` and **Team B** editing `us-east-1/team-b/*` run **in parallel with zero waits**.
+   - Two runners touching overlapping subgraphs or a shared upstream VPC serialize cleanly without corruption.
+
+### PostgreSQL Production Hygiene (`libpq`)
+- `src/store/postgres.zig` binds the official C `libpq` client library (`libpq-fe.h`) via `zig translate-c`, supporting full `sslmode` (`require`, `verify-ca`, `verify-full`), `sslrootcert`, mTLS, `SCRAM-SHA-256` / `SCRAM-SHA-256-PLUS`, `connect_timeout`, TCP keepalives, and bounded connection pooling (`pool_max=N`).
+- Every connection configures `SET lock_timeout = '5s'; SET statement_timeout = '30s';`, calibrates server-vs-client clock skew via `clock_timestamp()`, and enforces `PQtransactionStatus(conn) == PQTRANS_IDLE` in `releaseConn` so a mid-transaction error (such as OOM) discards and rolls back the connection rather than poisoning the idle pool.
+
+---
+
+## 4. Core Execution Flows
+
+### A. Local Fast-Path `plan` (`src/engine/planner.zig`)
+
+1. Loads tracked node records and syncs new/metadata-changed IR nodes and edges in one batched transaction (skipped in `--shadow` read-only mode).
+2. Topologically sorts the IR graph (`src/engine/dag.zig`).
+3. For each node in topological order:
+   - **Fast-path hit**: If `status == CLEAN`, `live_state_json != null`, `desired_config_json` matches the new config, no upstream node is dirty, `--refresh` is off, and `(now - last_observed_at) <= --max-age`, the node is marked `NOOP` locally with **zero provider RPCs**.
+   - **Dirty / Drifted / Stale path**: Resolves `$ref` values from upstream evaluated states, calls `resource.read` (if drifted/stale/forced), then calls `resource.plan` via `tfshim` to compute `CREATE` / `UPDATE` / `REPLACE` / `NOOP` and propagate `$unknown` downstream.
+4. Any tracked store node absent from the IR is scheduled as `DELETE`.
+5. Evaluates `BlastRadiusPolicy` (`--max-accounts`, `--max-mutations`, `--max-deletes`, `--max-replaces`, `--max-delete-ratio`, `--protect`, `--allow-prefix`) and optionally emits a deterministic SHA-256 plan receipt (`--plan-out`).
+
+### B. Crash-Safe Fenced `apply` (`src/engine/executor.zig`)
+
+```mermaid
+sequenceDiagram
+    participant Runner as substate apply
+    participant DB as GraphStore (SQLite / PG)
+    participant HB as Heartbeat Thread
+    participant Shim as Go tfshim → AWS Provider
+
+    Runner->>DB: 1. beginIdempotencyKey (short lease TTL)
+    Note over Runner,DB: If COMPLETED + matching SHA-256 → instant replay (0 AWS calls)
+    Runner->>DB: 2. Reconcile expired IN_FLIGHT nodes (fenced via resource.read)
+    Runner->>DB: 3. acquireSubgraphLease (recursive CTE → monotonic fencing_token)
+    Runner->>HB: 4. Spawn lease + idempotency heartbeat (fail-closed on error)
+
+    loop Each DAG-safe Rollout Wave (e.g. dev → staging → prod)
+        loop Parallel tasks via per-(account, service) Token Buckets
+            Runner->>DB: 5a. beginApplyIntent (WAL row + status = 'IN_FLIGHT')
+            Runner->>Shim: 5b. resource.apply (single cloud mutation)
+            Shim-->>Runner: new_state_json + private_b64 + identity_json
+            Runner->>DB: 5c. commitApplyIntent (WHERE fencing_token = $token → CLEAN)
+        end
+        Note over Runner: Trip CircuitBreakerTripped if wave_failures > max_wave_failures
+    end
+
+    Runner->>HB: 6. Stop heartbeat
+    Runner->>DB: 7. completeIdempotencyKey (expand TTL) & releaseLease
+```
+
+### What Happens on Failure?
+
+| Failure Mode | Exact Engine Behavior |
+|---|---|
+| **`SIGKILL` / OOM mid-apply** | The node stays `IN_FLIGHT` with its `wal_intents` row; the lease and `IN_PROGRESS` idempotency lock both expire after `--lease-ttl` (default `30s`, not 24h). The next run acquires a fenced reconciliation lease, probes live cloud state via `resource.read` (hydrating natural keys like `bucket` or `name` if `id` was `$unknown`), commits the real state, and converges with zero duplicate resources. |
+| **Zombie Runner (paused past lease TTL)** | Runner B acquires the expired subgraph with a higher `fencing_token` ($t_2 > t_1$) and commits new state. When Runner A wakes up and attempts `commitApplyIntent` with $t_1$, the database rejects the write with `FencingTokenMismatch` (`WHERE fencing_token = $t_1`). Runner A's heartbeat also sets `lease_lost = true` fail-closed to halt further cloud RPCs. |
+| **Partial provider apply error** | If a provider returns an error diagnostic *alongside* partial `new_state_json` (e.g. resource created, post-create tagging failed), `substate` persists the partial state and marks the node `RECONCILE_NEEDED` instead of dropping it and orphaning the cloud resource. |
+| **CI retry with same `--idempotency-key`** | If the first run succeeded and the IR fingerprint matches, `substate` immediately returns `[IDEMPOTENT REPLAY]` with zero cloud calls. If the IR changed under the same key, it aborts with `IdempotencyKeyConflict`. |
+| **Bad shared module / empty IR bug** | `--rollout by-env` / `canary` halts after Wave 0 (`CircuitBreakerTripped`) before touching production; `--max-delete-ratio` blocks catastrophic fleet wipes (`CatastrophicDeleteRatioExceeded`). |
+| **`SIGINT` / `SIGTERM` during apply** | Signal handler sets `shutdown_requested`; in-flight commits finish cleanly, no new mutations start, and leases are released before exit. |
+
+---
+
+## 5. The Go `tfshim` Bridge (`tfshim/`)
+
+`substate` talks to Terraform providers through a thin Go bridge (`tfshim/main.go`, `pool.go`, `codec.go`) using line-delimited, request-ID-multiplexed JSON-RPC 2.0:
+
+- **6 core RPC methods** (+ `schema.export_pkl`):
+  - `provider.open`, `provider.close`
+  - `resource.read`, `resource.plan`, `resource.apply`
+  - `data.read`
+- **Two transport modes**:
+  - **Ephemeral stdio**: `substate` spawns `tfshim` as a child process for standalone CLI runs.
+  - **Warm Unix-socket daemon** (`tfshim --listen /path/to/tfshim.sock`): Keeps provider processes warm across runs, eliminating the ~2s AWS provider cold-start penalty. Supports LRU eviction (`SUBSTATE_MAX_OPEN_PROVIDERS`), per-key singleflight opens, dead-provider detection & respawn, bounded RPC timeouts, and safe in-flight RPC draining before shutdown.
+- **Schema-guided Codec** (`tfshim/codec.go`): Fetches the provider's native schema on `provider.open` and translates JSON + `{"$unknown": true}` sentinels to/from `tftypes.Value` / MessagePack (v5 & v6), preserving empty collections, nested blocks, `Private` base64 bytes, and Protocol v6 `Identity` payloads.
+
+---
+
+## 6. Continuous Drift Observer (`src/engine/observer.zig`)
+
+Drift detection is decoupled from CI plans so plans stay fast without blinding operators to out-of-band console changes:
+
+1. **Event-Driven Dirty Marking (Option B)**: Each AWS account's free default EventBridge bus routes mutating CloudTrail API calls (`readOnly = false`) to an SQS queue (zero extra CloudTrail trails, zero CloudTrail Data Events, zero AWS Config). `substate observe` long-polls SQS (`WaitTimeSeconds = 20`), matches resource IDs/ARNs against tracked nodes, and marks them `DRIFTED`.
+2. **Prioritized Background Sweeps**: Polls `DRIFTED` / `RECONCILE_NEEDED` nodes first, then oldest `last_observed_at`, under a low-rate adaptive scheduler.
+3. **Coalescing & Safety**:
+   - `ReadSingleflight` coalesces concurrent reads targeting the same `node_id` into a single `resource.read` RPC.
+   - Benign provider read normalizations are filtered by confirming with `resource.plan` against `desired_config_json`.
+   - Observer DB updates strictly ignore `IN_FLIGHT` nodes (`WHERE status != 'IN_FLIGHT'`) so background sweeps can never clobber an active apply.
+
+---
+
+## 7. Codebase Map
+
+```text
+substate/
+├── build.zig                      # Zig 0.17.1 build graph: SQLite3 + libpq translate-c + Go tfshim build
+├── src/
+│   ├── main.zig                   # CLI entrypoint, flags, signal handlers, command dispatch
+│   ├── ir/graph_ir.zig            # Graph IR v1 parser, $ref resolver, $unknown propagation
+│   ├── store/
+│   │   ├── graph_store.zig        # Backend-agnostic GraphStore VTable & record types
+│   │   ├── sqlite.zig             # SQLite3 WAL backend (recursive CTE locks, batched queries)
+│   │   ├── postgres.zig           # PostgreSQL C libpq backend (TLS, pooled conns, SERIALIZABLE CTE)
+│   │   └── migrate.zig            # One-shot store migration + bit-for-bit SHA-256 parity verifier
+│   ├── engine/
+│   │   ├── dag.zig                # Topological sort, cycle detection, parallel wave grouping
+│   │   ├── planner.zig            # Local fast-path DAG planner, policy enforcement, plan receipts
+│   │   ├── executor.zig           # Fenced WAL executor, startup reconciliation, heartbeat thread
+│   │   ├── scheduler.zig          # Adaptive per-(account, service) token-bucket scheduler
+│   │   ├── resilience.zig         # Idempotency fingerprints, staged rollout waves, Chaos Monkey
+│   │   ├── observer.zig           # CloudTrail/SQS drift consumer, sweeps, ReadSingleflight
+│   │   └── metrics.zig            # External-first SLI exporter (O_APPEND .jsonl & atomic .prom)
+│   ├── shim/client.zig            # Multiplexed Zig JSON-RPC client (stdio + Unix socket + timeouts)
+│   ├── importer/tfstate.zig       # Terraform v4 import-tfstate & export-tfstate rollback bridge
+│   ├── registry/opentofu.zig      # OpenTofu Registry provider downloader + SHA-256 verifier
+│   └── tests/verification_gates.zig # Automated chaos, zombie-writer, parity, throttle & SIGKILL gates
+├── tfshim/
+│   ├── main.go                    # JSON-RPC stdio / --listen Unix-socket server
+│   ├── pool.go                    # LRU ProviderPool, v5/v6 gRPC clients, singleflight & drain
+│   ├── codec.go                   # Schema-guided JSON <-> cty/MessagePack codec ($unknown, blocks)
+│   ├── schema_pkl.go              # Offline provider schema -> typed Pkl class generator
+│   └── cmd/testprovider/main.go   # Dual-protocol v5/v6 mock provider with atomic cloud DB
+└── scripts/
+    ├── tofu-to-ir.py              # Read-only HCL/module compiler -> Graph IR v1 JSON
+    ├── postgres-e2e.sh            # Live PostgreSQL 16 TLS verify-full + CLI E2E suite
+    └── resilience-e2e.sh          # Idempotency, rollout, Chaos Monkey, migrate & rollback E2E
+```

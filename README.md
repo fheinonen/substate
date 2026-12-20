@@ -4,15 +4,81 @@ Subgraph-level state locking, crash-safe WAL execution, and multi-account IaC or
 
 ## Architecture
 
+For a deep dive into how `substate` works under the hood (dataflows, subgraph locking, WAL crash recovery, fencing tokens, and the `tfshim` bridge), see **[`ARCHITECTURE.md`](ARCHITECTURE.md)**.
+
 | Component | Target | Implementation |
 |---|---|---|
-| **Zig Core** | Zig `0.17.1` (`x86_64-linux`) | Uses `std.Io` and `main(init: std.process.Init)`. SQLite3 C amalgamation (`vendor/sqlite/`) is bound via `b.addTranslateC` as a regular Zig module (`@import("sqlite3")`) with zero `@cImport`. |
+| **Zig Core** | Zig `0.17.1` (`x86_64-linux`) | Uses `std.Io` and `main(init: std.process.Init)`. SQLite3 C amalgamation (`vendor/sqlite/`) and PostgreSQL `libpq` are bound via `b.addTranslateC` as regular Zig modules (`@import("sqlite3")`, `@import("libpq")`) with zero `@cImport`. |
 | **Go `tfshim`** | Go `1.26+` + `terraform-plugin-go v0.31.0` | Multiplexed JSON-RPC 2.0 server (`tfshim/main.go`, `pool.go`, `codec.go`) over stdio **or** a warm `0600` Unix-socket daemon (`tfshim --listen <sock>` with LRU-bounded `SUBSTATE_MAX_OPEN_PROVIDERS`). Supports both `tfprotov5` and `tfprotov6`, schema-guided JSON ↔ cty/MessagePack encoding, `$unknown` sentinels, `Private` bytes, and optional `Identity` payloads. |
 | **AWS Provider** | `terraform-provider-aws v6.75.0` | Fetched and SHA256-verified from the OpenTofu Registry (`registry.opentofu.org`). Keeps one provider process per AWS account by leveraging v6 per-resource `region`. |
-| **Graph Store** | SQLite3 & Pure-Zig PostgreSQL (`GraphStore` interface) | Backend-agnostic `GraphStore` interface (`src/store/graph_store.zig`) implemented on SQLite3 WAL (`src/store/sqlite.zig`) and a **zero-C-dependency pure-Zig PostgreSQL v3 wire-protocol client** (`src/store/postgres.zig` with `SCRAM-SHA-256`/`MD5`/`cleartext`/`trust` auth, `SERIALIZABLE` recursive CTE subgraph leases, and globally monotonic fencing tokens). Auto-selected via `--db postgres://...`. |
+| **Graph Store** | SQLite3 & PostgreSQL (`libpq`) | Backend-agnostic `GraphStore` interface (`src/store/graph_store.zig`) implemented on SQLite3 WAL (`src/store/sqlite.zig`) and official C `libpq` bindings (`src/store/postgres.zig` with native TLS `sslmode=verify-full`/mTLS, `SCRAM-SHA-256`, bounded connection pooling `pool_max`, server clock-skew calibration, `SERIALIZABLE` recursive CTE subgraph leases, and monotonic fencing tokens). Auto-selected via `--db postgres://...`. |
 | **Authoring IR** | Graph IR v1 JSON | Decoupled typed JSON manifest (`src/ir/graph_ir.zig`) with `{"$ref": "<node_id>", "attr": "<path>"}` dependency resolution and `$unknown` propagation. |
 
-## Quick Start
+## Adopt `substate` in Your Existing Workflow (No HCL Rewrite)
+
+You do **not** need to rewrite existing Terraform or OpenTofu HCL/modules to adopt `substate`. Start safely in read-only shadow mode alongside your existing repo, cut over one domain at a time, and keep a lossless escape hatch back to `.tfstate`:
+
+### Step 1: Build `substate` and fetch the AWS provider
+```bash
+zig build
+PROVIDER_BIN="$(zig-out/bin/substate provider fetch hashicorp/aws 6.75.0)"
+```
+
+### Step 2: Import your existing `.tfstate` (read-only on your current state)
+```bash
+# Merge one or more existing .tfstate v4 files into a single SQLite graph
+# (preserves attributes, private bytes, identity, and cross-state edges)
+zig-out/bin/substate import-tfstate terraform.tfstate \
+  --account 111122223333 \
+  --region eu-north-1 \
+  --db substate.db
+```
+
+### Step 3: Compile your existing HCL to Graph IR and verify zero-diff parity
+```bash
+# Compiles existing HCL + modules read-only (never mutates your .tfstate)
+./scripts/tofu-to-ir.py ./infra \
+  --provider "$PROVIDER_BIN" \
+  --account 111122223333 \
+  --region eu-north-1 \
+  --out infra.ir.json
+
+# Strict read-only shadow plan: never acquires locks or mutates AWS
+zig-out/bin/substate plan infra.ir.json --db substate.db --shadow
+```
+Once `--shadow` shows `0 mutations`, you have proven bit-for-bit parity with your existing Terraform/OpenTofu stack.
+
+### Step 4: Use `substate` in your day-to-day PR & CI loop
+```bash
+# PR check: fast dirty-only plan + guardrails + signed SHA-256 receipt + SLI metrics
+zig-out/bin/substate plan infra.ir.json \
+  --db substate.db \
+  --max-delete-ratio 20 \
+  --plan-out pr.plan.json \
+  --metrics-out run-sli.jsonl
+
+# Merge/deploy: verify exact receipt, retry-safe idempotency key, staged rollout
+zig-out/bin/substate apply infra.ir.json \
+  --db substate.db \
+  --plan-in pr.plan.json \
+  --idempotency-key "deploy-${GITHUB_RUN_ID:-local-1}" \
+  --rollout by-env \
+  --metrics-out run-sli.jsonl
+```
+
+### Step 5: Scale to multi-team CI or roll back anytime
+- **Move from SQLite to shared PostgreSQL** (one command, SHA-256 verified across nodes, edges, WAL, and idempotency keys):
+  ```bash
+  zig-out/bin/substate migrate --from substate.db --to "postgres://user:pass@host:5432/substate?sslmode=verify-full&pool_max=8"
+  ```
+- **Need to roll back to Terraform / OpenTofu?** Export a valid v4 `.tfstate` anytime:
+  ```bash
+  zig-out/bin/substate export-tfstate --db substate.db --out rollback.tfstate
+  ```
+
+---
+
+## Quick Start (Local Sandbox)
 
 ```bash
 # Build substate + tfshim + testprovider and run all Zig, Go, and Verification Gate tests
@@ -52,21 +118,9 @@ export AWS_REGION=eu-north-1
 ./scripts/aws-emulator-e2e.sh
 ```
 
-### Zero-Rewrite HCL Migration & State-Handling Speedup
-
-Teams do **not** need to rewrite existing Terraform/OpenTofu HCL or modules to adopt `substate`. Keep existing HCL (including external/local `module {}`, `for_each`, `count`, and `locals`), import existing `.tfstate` files, and use `scripts/tofu-to-ir.py` as a read-only HCL-to-IR compiler so `substate` owns state, subgraph locking, WAL crash-safety, and dirty-only refreshes:
+### Benchmarks: State-Handling Speedup vs. OpenTofu
 
 ```bash
-# 1. Import existing .tfstate into unified SQLite graph
-zig-out/bin/substate import-tfstate terraform.tfstate --account 111122223333 --region eu-north-1 --db unified.db
-
-# 2. Compile existing HCL + modules (read-only, never mutates .tfstate) -> Graph IR v1 JSON
-./scripts/tofu-to-ir.py ./infra --provider "$PROVIDER_BIN" --account 111122223333 --region eu-north-1 --out infra.ir.json
-
-# 3. Verify zero-diff parity in read-only shadow mode, then seal baseline & run dirty-only plans
-zig-out/bin/substate plan infra.ir.json --db unified.db --shadow
-zig-out/bin/substate apply infra.ir.json --db unified.db
-
 # Reproducible head-to-head benchmarks (OpenTofu v1.13 vs substate on real hashicorp/aws v6.75.0, $0.00):
 ./scripts/bench-tofu-vs-substate.sh   # 80-resource multi-module HCL stack (2 modules, 12 for_each slices)
 ./scripts/bench-7region-504res.sh     # 504-resource global landing zone (7 AWS regions × 3 lifecycle envs)
@@ -148,7 +202,8 @@ Built specifically for the failure modes that actually break IaC control planes:
 | **Staged Rollouts & Canary Circuit Breaker** | Bad shared-module pushes blasting all regions/envs simultaneously (`dev→staging→prod`, region-by-region, account-by-account, or canary slice; trips `CircuitBreakerTripped` on Wave 0 failure before touching prod). | `--rollout <all\|canary\|by-region\|by-account\|by-env>`, `--canary-count <n>` |
 | **Shrinking-Graph Guardrail** | Broken/empty IR generators (`nodes: []`) wiping out a tracked fleet (`CatastrophicDeleteRatioExceeded`). | `--max-delete-ratio <0..100>` |
 | **Chaos Monkey & Backoff Retries** | Silent rot in WAL crash recovery and transient provider/network throttling errors (exponential backoff + full jitter + deterministic PRNG fault injection). | `--chaos-seed <u64>`, `--chaos-rpc-fail-rate <pct>`, `--chaos-crash-rate <pct>`, `--chaos-latency-ms <ms>`, `--max-retries <n>` |
-| **Single-Primary Postgres Hygiene & One-Shot Migration** | Lock pile-ups (`SET lock_timeout='5s'; SET statement_timeout='30s'`), full-table observer scans (composite indexes), and risky SQLite → Postgres cutovers (`substate migrate` batch copy + bit-for-bit SHA-256 parity check). | `substate migrate --from substate.db --to postgres://...`, `substate migrate verify` |
+| **Single-Primary Postgres Hygiene & One-Shot Migration** | Lock pile-ups (`SET lock_timeout='5s'; SET statement_timeout='30s'`), poisoned idle connections (`PQTRANS_IDLE` guard), full-table observer scans (composite indexes), and risky SQLite → Postgres cutovers (`substate migrate` copies nodes, edges, WAL intents, and idempotency keys with bit-for-bit SHA-256 parity). | `substate migrate --from substate.db --to postgres://...`, `substate migrate verify` |
+| **External-First SLI Metrics & Rollback Escape Hatch** | Blind error budgets in CI (append-only `O_APPEND` JSONL or atomic-rename Prometheus `.prom` export) and vendor lock-in (lossless `.tfstate` v4 export back to Terraform / OpenTofu). | `--metrics-out <path>`, `substate export-tfstate --out rollback.tfstate` |
 
 ### Optional: Pkl Authoring Layer & Auto-Generated AWS Schemas
 
