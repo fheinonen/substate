@@ -81,6 +81,7 @@ AWS_PROFILE=<your-profile> ./scripts/aws-tfstate-shadow-e2e.sh     # Real OpenTo
 AWS_PROFILE=<your-profile> ./scripts/aws-spot-compute-e2e.sh       # Cheapest Spot nano EC2 + 1 GiB gp3 EBS lifecycle & drift
 AWS_PROFILE=<your-profile> ./scripts/aws-dsql-e2e.sh               # Amazon Aurora DSQL (Plugin Framework, $0 Free Tier) lifecycle & drift
 AWS_PROFILE=<your-profile> ./scripts/aws-always-free-stack-e2e.sh  # 14-resource 8-service Always-Free stack (DDB/Lambda/SNS/SQS/SSM/SFN/Cognito/CW)
+AWS_PROFILE=<your-profile> ./scripts/aws-cloudfront-e2e.sh         # CloudFront + OAC + S3 heavy nested-block test (major changes only; ~6-12m)
 ```
 
 ## Verification Gates (`zig build test`)

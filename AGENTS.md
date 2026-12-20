@@ -19,3 +19,5 @@ Follow these rules strictly on all AWS work and sandbox tests:
    - Every live AWS test script must register a `trap cleanup EXIT` (including defensive AWS CLI `terminate-instances` / delete fallbacks) so all disposable resources are destroyed immediately on success or failure.
 7. **Keep `SUBSTATE_MAX_OPEN_PROVIDERS` bounded in long-running daemons.**
    - Each real `terraform-provider-aws v6.75.0` binary uses ~300 MB RSS. Cap open providers (e.g., `SUBSTATE_MAX_OPEN_PROVIDERS=2`–`4`) on small observer containers.
+8. **Run slow global E2E tests (`scripts/aws-cloudfront-e2e.sh`) only on major engine or `tfshim` changes.**
+   - CloudFront deployments and teardowns take ~6–12 minutes end-to-end; reserve them for major codec, planner, or execution changes rather than routine edits.
