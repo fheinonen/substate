@@ -43,8 +43,5 @@ jobs:
           echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
           "${ZIG_DIR}/zig" version
 
-      - name: Install libpq-dev (PostgreSQL C bindings)
-        run: sudo apt-get update && sudo apt-get install -y libpq-dev
-
       - name: Build and run full test suite (x86_64-linux)
         run: zig build test --summary all
