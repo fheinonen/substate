@@ -20,10 +20,15 @@ const usage_text =
     \\  ingest-event <event.json>      Mark nodes DRIFTED from an EventBridge/CloudTrail JSON event
     \\  provider fetch [ns/type] [ver] Fetch & verify provider binary from OpenTofu Registry
     \\  schema export-pkl <bin>        Generate strongly-typed Pkl classes from provider schema
+    \\  slo status                     Evaluate Google SRE rolling-window SLO & error budget
+    \\  migrate backfill --from A --to B   Online zero-downtime backfill from GraphStore A to B
+    \\  migrate verify --from A --to B     Verify bit-for-bit SHA-256 node & edge parity between A and B
     \\  status                         Print nodes and status summary from the GraphStore
     \\
     \\Global Options:
-    \\  --db <path|url>                GraphStore path (SQLite) or postgres:// / postgresql:// URL (default: substate.db)
+    \\  --db <dsn[,dsn2,...]>          GraphStore: SQLite path, postgres:// URL, or comma-separated shards
+    \\  --db-shadow <dsn>              Discord-style live dual-write + shadow-read verification target store
+    \\  --from <dsn> / --to <dsn>      Source & destination DSNs for `substate migrate backfill|verify`
     \\  --tfshim <path>                Path to tfshim binary (default: $SUBSTATE_TFSHIM_BIN or zig-out/bin/tfshim)
     \\  --tfshim-socket <path>         Connect to warm `tfshim --listen` Unix socket (default: $SUBSTATE_TFSHIM_SOCKET)
     \\  --provider <path>              Default provider binary (default: $SUBSTATE_PROVIDER_BIN)
@@ -37,10 +42,24 @@ const usage_text =
     \\  --max-mutations <n>            Blast-radius guardrail: max total mutations per run (0 = unlimited)
     \\  --max-deletes <n>              Blast-radius guardrail: max DELETE mutations (0 = forbid all deletes)
     \\  --max-replaces <n>             Blast-radius guardrail: max REPLACE mutations (0 = forbid all replaces)
+    \\  --max-delete-ratio <0..100>    Cloudflare guardrail: max % of tracked fleet deleted/replaced per run
     \\  --protect <type>               Block DELETE/REPLACE for this resource type (repeatable)
     \\  --allow-prefix <str>           Restrict mutating nodes to ID prefix (repeatable; RBAC ownership boundary)
     \\  --plan-out <path>              Write deterministic SHA-256 plan receipt JSON on `plan`
     \\  --plan-in <path>               Verify SHA-256 plan receipt before mutating on `apply` / `destroy`
+    \\  --idempotency-key <key>        Stripe-style idempotency key (replays cached result; rejects altered IR)
+    \\  --idempotency-ttl <sec>        Idempotency key retention TTL in seconds (default: 86400)
+    \\  --rollout <mode>               Cloudflare staged rollout: all|canary|by-region|by-account|by-env
+    \\  --canary-count <n>             Wave 0 canary node count for `--rollout canary` (default: 1)
+    \\  --slo-target <pct>             Google SRE SLO target success % (default: 99.0)
+    \\  --slo-window <sec>             Rolling SLO window in seconds (default: 604800 = 7d)
+    \\  --enforce-error-budget         Freeze non-reliability changes when error budget is exhausted
+    \\  --reliability-only             Allow only drifted-node remediation during an error-budget freeze
+    \\  --chaos-seed <u64>             Netflix Chaos Monkey deterministic PRNG seed
+    \\  --chaos-rpc-fail-rate <0..100> Inject retryable transient RPC failures at given % rate
+    \\  --chaos-crash-rate <0..100>    Inject simulated mid-apply post-WAL crashes at given % rate
+    \\  --chaos-latency-ms <ms>        Inject up to <ms> random RPC latency jitter
+    \\  --max-retries <n>              Exponential-backoff retry attempts on transient RPC faults (default: 3)
     \\  --lease-ttl <sec>              Subgraph lease TTL in seconds (default: 30)
     \\  --run-id <id>                  Explicit run ID for lease/WAL tracking
     \\  --once                         Run one observer sweep and exit
@@ -58,6 +77,9 @@ const usage_text =
 
 const CliConfig = struct {
     db: []const u8 = "substate.db",
+    db_shadow: ?[]const u8 = null,
+    from_dsn: ?[]const u8 = null,
+    to_dsn: ?[]const u8 = null,
     tfshim_bin: []const u8 = "zig-out/bin/tfshim",
     tfshim_socket: ?[]const u8 = null,
     provider_bin: ?[]const u8 = null,
@@ -71,8 +93,22 @@ const CliConfig = struct {
     max_mutations: usize = 0,
     max_deletes: ?usize = null,
     max_replaces: ?usize = null,
+    max_delete_ratio_pct: ?u8 = null,
     plan_out: ?[]const u8 = null,
     plan_in: ?[]const u8 = null,
+    idempotency_key: ?[]const u8 = null,
+    idempotency_ttl: i64 = 86400,
+    rollout_mode: substate.resilience.RolloutMode = .all,
+    canary_count: usize = 1,
+    slo_target: f64 = 99.0,
+    slo_window: i64 = 7 * 24 * 3600,
+    enforce_error_budget: bool = false,
+    reliability_only: bool = false,
+    chaos_seed: u64 = 0xC4A0_5111_BEEF_CAFE,
+    chaos_rpc_fail_rate: u8 = 0,
+    chaos_crash_rate: u8 = 0,
+    chaos_latency_ms: u32 = 0,
+    max_retries: u8 = 3,
     lease_ttl: i64 = 30,
     run_id: ?[]const u8 = null,
     once: bool = true,
@@ -111,6 +147,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (init.environ_map.get("SUBSTATE_PROVIDER_BIN")) |v| cfg.provider_bin = v;
     if (init.environ_map.get("SUBSTATE_DB")) |v| cfg.db = v;
+    if (init.environ_map.get("SUBSTATE_DB_SHADOW")) |v| {
+        if (v.len > 0) cfg.db_shadow = v;
+    }
     if (init.environ_map.get("SUBSTATE_SQS_QUEUE_URL")) |v| cfg.sqs_queue_url = v;
     if (init.environ_map.get("AWS_PROFILE")) |v| cfg.aws_profile = v;
     if (init.environ_map.get("AWS_REGION")) |v| cfg.region = v;
@@ -122,6 +161,15 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--db") and i + 1 < args.len) {
             i += 1;
             cfg.db = args[i];
+        } else if (std.mem.eql(u8, arg, "--db-shadow") and i + 1 < args.len) {
+            i += 1;
+            cfg.db_shadow = args[i];
+        } else if (std.mem.eql(u8, arg, "--from") and i + 1 < args.len) {
+            i += 1;
+            cfg.from_dsn = args[i];
+        } else if (std.mem.eql(u8, arg, "--to") and i + 1 < args.len) {
+            i += 1;
+            cfg.to_dsn = args[i];
         } else if (std.mem.eql(u8, arg, "--tfshim") and i + 1 < args.len) {
             i += 1;
             cfg.tfshim_bin = args[i];
@@ -159,6 +207,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--max-replaces") and i + 1 < args.len) {
             i += 1;
             cfg.max_replaces = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--max-delete-ratio") and i + 1 < args.len) {
+            i += 1;
+            cfg.max_delete_ratio_pct = try std.fmt.parseInt(u8, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--protect") and i + 1 < args.len) {
             i += 1;
             try cfg.protected_types.append(alloc, args[i]);
@@ -171,6 +222,43 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--plan-in") and i + 1 < args.len) {
             i += 1;
             cfg.plan_in = args[i];
+        } else if (std.mem.eql(u8, arg, "--idempotency-key") and i + 1 < args.len) {
+            i += 1;
+            cfg.idempotency_key = args[i];
+        } else if (std.mem.eql(u8, arg, "--idempotency-ttl") and i + 1 < args.len) {
+            i += 1;
+            cfg.idempotency_ttl = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--rollout") and i + 1 < args.len) {
+            i += 1;
+            cfg.rollout_mode = substate.resilience.RolloutMode.fromString(args[i]) orelse return error.InvalidRolloutMode;
+        } else if (std.mem.eql(u8, arg, "--canary-count") and i + 1 < args.len) {
+            i += 1;
+            cfg.canary_count = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--slo-target") and i + 1 < args.len) {
+            i += 1;
+            cfg.slo_target = try std.fmt.parseFloat(f64, args[i]);
+        } else if (std.mem.eql(u8, arg, "--slo-window") and i + 1 < args.len) {
+            i += 1;
+            cfg.slo_window = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--enforce-error-budget")) {
+            cfg.enforce_error_budget = true;
+        } else if (std.mem.eql(u8, arg, "--reliability-only")) {
+            cfg.reliability_only = true;
+        } else if (std.mem.eql(u8, arg, "--chaos-seed") and i + 1 < args.len) {
+            i += 1;
+            cfg.chaos_seed = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--chaos-rpc-fail-rate") and i + 1 < args.len) {
+            i += 1;
+            cfg.chaos_rpc_fail_rate = try std.fmt.parseInt(u8, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--chaos-crash-rate") and i + 1 < args.len) {
+            i += 1;
+            cfg.chaos_crash_rate = try std.fmt.parseInt(u8, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--chaos-latency-ms") and i + 1 < args.len) {
+            i += 1;
+            cfg.chaos_latency_ms = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--max-retries") and i + 1 < args.len) {
+            i += 1;
+            cfg.max_retries = try std.fmt.parseInt(u8, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--lease-ttl") and i + 1 < args.len) {
             i += 1;
             cfg.lease_ttl = try std.fmt.parseInt(i64, args[i], 10);
@@ -269,9 +357,84 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    // Open GraphStore (Postgres if DSN starts with postgres:// or postgresql://, else SQLite3).
-    const store = try openStore(alloc, io, cfg.db);
+    // Discord-style zero-downtime live migration commands (backfill & SHA-256 parity verify).
+    if (std.mem.eql(u8, cmd, "migrate")) {
+        if (cfg.positionals.items.len < 1 or cfg.from_dsn == null or cfg.to_dsn == null) {
+            try out.writeAll("Usage: substate migrate <backfill|verify> --from <src-dsn> --to <dst-dsn>\n");
+            return error.MissingArgument;
+        }
+        const subcmd = cfg.positionals.items[0];
+        const src_store = try openStore(alloc, io, cfg.from_dsn.?);
+        defer src_store.deinit();
+        const dst_store = try openStore(alloc, io, cfg.to_dsn.?);
+        defer dst_store.deinit();
+
+        if (std.mem.eql(u8, subcmd, "backfill")) {
+            const rep = try substate.dual_write_store.backfillStore(alloc, src_store, dst_store);
+            try out.print("Backfill complete: nodes={d} edges={d} history={d}\n", .{
+                rep.nodes_copied,
+                rep.edges_copied,
+                rep.history_copied,
+            });
+            return;
+        }
+        if (std.mem.eql(u8, subcmd, "verify")) {
+            const par = try substate.dual_write_store.verifyStoreParity(alloc, src_store, dst_store);
+            try out.print(
+                "Parity check ({s}): src_nodes={d} dst_nodes={d} src_edges={d} dst_edges={d} missing={d} extra={d} mismatched={d}\n  src_sha256={s}\n  dst_sha256={s}\n",
+                .{
+                    if (par.in_sync) "IN_SYNC" else "OUT_OF_SYNC",
+                    par.src_nodes,
+                    par.dst_nodes,
+                    par.src_edges,
+                    par.dst_edges,
+                    par.missing_in_dst,
+                    par.extra_in_dst,
+                    par.mismatched_nodes,
+                    par.src_sha256,
+                    par.dst_sha256,
+                },
+            );
+            if (!par.in_sync) return error.StoreParityMismatch;
+            return;
+        }
+        try out.writeAll("Usage: substate migrate <backfill|verify> --from <src-dsn> --to <dst-dsn>\n");
+        return error.UnknownCommand;
+    }
+
+    // Open GraphStore (supports SQLite, Postgres, comma-separated ShardedGraphStore, and --db-shadow DualWriteGraphStore).
+    const store = try openStoreWithShadow(alloc, io, cfg.db, cfg.db_shadow);
     defer store.deinit();
+
+    // Google SRE rolling-window SLO & error budget status.
+    if (std.mem.eql(u8, cmd, "slo")) {
+        const now_sec = substate.executor.nowUnixSeconds(io);
+        const hist = try store.listRunHistorySince(alloc, now_sec - cfg.slo_window);
+        defer {
+            for (hist) |*r| r.deinit(alloc);
+            alloc.free(hist);
+        }
+        const rep = substate.resilience.evaluateErrorBudget(hist, .{
+            .target_pct = cfg.slo_target,
+            .window_sec = cfg.slo_window,
+        });
+        try out.print(
+            "SLO Error Budget (window={d}s, target={d:.2}%): runs={d} ops={d} failed={d} drifted={d} success={d:.2}% remaining_budget={d:.2}% burn_rate={d:.2}x state={s}\n",
+            .{
+                cfg.slo_window,
+                rep.slo_target_pct,
+                rep.total_runs,
+                rep.total_ops,
+                rep.failed_ops,
+                rep.drifted_ops,
+                rep.observed_success_pct,
+                rep.remaining_budget_pct,
+                rep.burn_rate,
+                if (rep.exhausted) "EXHAUSTED (FREEZE)" else "HEALTHY",
+            },
+        );
+        return;
+    }
 
     if (std.mem.eql(u8, cmd, "status")) {
         const nodes = try store.listNodes(alloc);
@@ -327,9 +490,10 @@ pub fn main(init: std.process.Init) !void {
     defer shim_client.deinit();
 
     var maybe_ir: ?substate.graph_ir.GraphIR = null;
+    var raw_ir_bytes: []const u8 = "";
     if (cfg.positionals.items.len >= 1) {
-        const ir_bytes = try Io.Dir.cwd().readFileAlloc(io, cfg.positionals.items[0], alloc, .limited(64 * 1024 * 1024));
-        maybe_ir = try substate.graph_ir.parseGraphIR(alloc, ir_bytes);
+        raw_ir_bytes = try Io.Dir.cwd().readFileAlloc(io, cfg.positionals.items[0], alloc, .limited(64 * 1024 * 1024));
+        maybe_ir = try substate.graph_ir.parseGraphIR(alloc, raw_ir_bytes);
     }
     defer if (maybe_ir) |*ir| ir.deinit();
 
@@ -399,6 +563,7 @@ pub fn main(init: std.process.Init) !void {
         .max_mutations = cfg.max_mutations,
         .max_deletes = cfg.max_deletes,
         .max_replaces = cfg.max_replaces,
+        .max_delete_ratio_pct = cfg.max_delete_ratio_pct,
         .protected_types = cfg.protected_types.items,
         .allowed_prefixes = cfg.allowed_prefixes.items,
         .shadow_mode = cfg.shadow_mode,
@@ -443,21 +608,71 @@ pub fn main(init: std.process.Init) !void {
             std.mem.eql(u8, v, "1")
         else
             false;
+        const idem_fp = substate.resilience.computeRequestFingerprint(cmd, raw_ir_bytes, cfg.rollout_mode.toString());
+        const chaos_enabled = cfg.chaos_rpc_fail_rate > 0 or cfg.chaos_crash_rate > 0 or cfg.chaos_latency_ms > 0;
         const summary = try substate.executor.applyPlan(alloc, io, store, &providers, graph_ir, &plan, .{
             .run_id = run_id,
             .lease_ttl_sec = cfg.lease_ttl,
             .policy = policy,
+            .idempotency_key = cfg.idempotency_key,
+            .idempotency_fingerprint = if (cfg.idempotency_key != null) &idem_fp else null,
+            .idempotency_ttl_sec = cfg.idempotency_ttl,
+            .rollout = .{
+                .mode = cfg.rollout_mode,
+                .canary_count = cfg.canary_count,
+            },
+            .slo = .{
+                .target_pct = cfg.slo_target,
+                .window_sec = cfg.slo_window,
+                .enforce = cfg.enforce_error_budget,
+                .reliability_only = cfg.reliability_only,
+            },
+            .chaos = .{
+                .enabled = chaos_enabled,
+                .seed = cfg.chaos_seed,
+                .rpc_fail_rate_pct = cfg.chaos_rpc_fail_rate,
+                .crash_rate_pct = cfg.chaos_crash_rate,
+                .max_latency_ms = cfg.chaos_latency_ms,
+                .max_retries = cfg.max_retries,
+            },
             .chaos_kill_after_apply = chaos_kill,
         });
-        try out.print("Apply complete (fence={d}): reconciled={d} created={d} updated={d} replaced={d} deleted={d} noop={d}\n", .{
-            summary.fencing_token,
-            reconciled_pre + summary.reconciled,
-            summary.created,
-            summary.updated,
-            summary.replaced,
-            summary.deleted,
-            summary.noop,
-        });
+        if (summary.replayed) {
+            try out.print("Apply complete [IDEMPOTENT REPLAY] (fence={d}): reconciled={d} created={d} updated={d} replaced={d} deleted={d} noop={d}\n", .{
+                summary.fencing_token,
+                summary.reconciled,
+                summary.created,
+                summary.updated,
+                summary.replaced,
+                summary.deleted,
+                summary.noop,
+            });
+        } else {
+            try out.print("Apply complete (fence={d}): reconciled={d} created={d} updated={d} replaced={d} deleted={d} noop={d}\n", .{
+                summary.fencing_token,
+                reconciled_pre + summary.reconciled,
+                summary.created,
+                summary.updated,
+                summary.replaced,
+                summary.deleted,
+                summary.noop,
+            });
+            if (summary.waves_total > 1) {
+                try out.print("  Rollout ({s}): waves_completed={d}/{d}\n", .{
+                    cfg.rollout_mode.toString(),
+                    summary.waves_completed,
+                    summary.waves_total,
+                });
+            }
+            if (chaos_enabled) {
+                try out.print("  Chaos Monkey (seed={d}): injected_rpc_failures={d} retries={d} backoff_ms={d}\n", .{
+                    cfg.chaos_seed,
+                    summary.chaos.injected_rpc_failures,
+                    summary.chaos.retries_performed,
+                    summary.chaos.total_backoff_ms,
+                });
+            }
+        }
         return;
     }
 
@@ -465,13 +680,51 @@ pub fn main(init: std.process.Init) !void {
     return error.UnknownCommand;
 }
 
-fn openStore(alloc: Allocator, io: Io, db: []const u8) !substate.graph_store.GraphStore {
-    if (std.mem.startsWith(u8, db, "postgres://") or std.mem.startsWith(u8, db, "postgresql://")) {
-        const pg = try substate.postgres_store.PostgresStore.init(alloc, io, db);
+fn openSingleStore(alloc: Allocator, io: Io, db: []const u8) !substate.graph_store.GraphStore {
+    const trimmed = std.mem.trim(u8, db, " \t\r\n");
+    if (std.mem.startsWith(u8, trimmed, "postgres://") or std.mem.startsWith(u8, trimmed, "postgresql://")) {
+        const pg = try substate.postgres_store.PostgresStore.init(alloc, io, trimmed);
         return pg.graphStore();
     }
-    const sqlite = try substate.sqlite_store.SqliteStore.open(alloc, io, db);
+    const sqlite = try substate.sqlite_store.SqliteStore.open(alloc, io, trimmed);
     return sqlite.graphStore();
+}
+
+fn openStore(alloc: Allocator, io: Io, db: []const u8) !substate.graph_store.GraphStore {
+    if (std.mem.indexOfScalar(u8, db, ',') != null) {
+        var shards: std.ArrayList(substate.graph_store.GraphStore) = .empty;
+        errdefer {
+            for (shards.items) |s| s.deinit();
+            shards.deinit(alloc);
+        }
+        var it = std.mem.splitScalar(u8, db, ',');
+        while (it.next()) |part| {
+            const trimmed = std.mem.trim(u8, part, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            try shards.append(alloc, try openSingleStore(alloc, io, trimmed));
+        }
+        const sh = try substate.sharded_store.ShardedGraphStore.init(alloc, io, shards.items);
+        shards.deinit(alloc);
+        return sh.graphStore();
+    }
+    return try openSingleStore(alloc, io, db);
+}
+
+fn openStoreWithShadow(
+    alloc: Allocator,
+    io: Io,
+    primary_dsn: []const u8,
+    shadow_dsn: ?[]const u8,
+) !substate.graph_store.GraphStore {
+    const primary = try openStore(alloc, io, primary_dsn);
+    errdefer primary.deinit();
+    if (shadow_dsn) |s_dsn| {
+        const shadow = try openStore(alloc, io, s_dsn);
+        errdefer shadow.deinit();
+        const dw = try substate.dual_write_store.DualWriteGraphStore.init(alloc, primary, shadow, true, true);
+        return dw.graphStore();
+    }
+    return primary;
 }
 
 fn printPlan(out: anytype, plan: *const substate.planner.GraphPlan, shadow_mode: bool) !void {

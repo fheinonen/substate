@@ -134,7 +134,22 @@ zig-out/bin/substate apply landing-zone.ir.json \
 ./scripts/postgres-e2e.sh
 # Warm vs cold tfshim 15,120-resource benchmark on real hashicorp/aws v6.75.0 ($0.00):
 ./scripts/bench-warm-daemon-15k.sh
+# Live 6-pillar resilience E2E (Stripe + Cloudflare + SRE + Chaos + Figma 2-shard Postgres + Discord live migration):
+./scripts/resilience-e2e.sh
 ```
+
+### 6-Pillar Failure Resilience Architecture
+
+Hardened directly against the six canonical real-world production failure modes:
+
+| Production Lesson | Engine Capability | Flags / Commands |
+|---|---|---|
+| **1. Stripe Idempotency Keys** | Atomic `idempotency_keys` table with SHA-256 request fingerprint + cached `ApplySummary` replay (`0` cloud calls on retry; rejects altered IR with `IdempotencyKeyConflict`; resumes after crash via WAL). | `--idempotency-key <key>`, `--idempotency-ttl <sec>` |
+| **2. Cloudflare Outage Reports** | Staged rollout waves (`canary`, `by-region`, `by-account`, `by-env` `dev→staging→prod`) with automatic canary **circuit breaker** (`CircuitBreakerTripped`) + catastrophic **shrinking-graph guardrail** blocking empty/truncated IR wipes (`CatastrophicDeleteRatioExceeded`). | `--rollout <mode>`, `--canary-count <n>`, `--max-delete-ratio <0..100>` |
+| **3. Google SRE Error Budgets** | Immutable `run_history` audit ledger + rolling-window SLO/burn-rate tracker. Exhausted budget freezes feature changes (`ErrorBudgetExhausted`) while permitting `--reliability-only` drift remediation. | `substate slo status`, `--slo-target <pct>`, `--slo-window <sec>`, `--enforce-error-budget`, `--reliability-only` |
+| **4. Netflix Chaos Monkey** | Deterministic PRNG fault injector (`src/engine/resilience.zig`) injecting retryable transient RPC failures, latency jitter, and mid-apply post-WAL crashes alongside exponential-backoff + full-jitter retries. | `--chaos-seed <u64>`, `--chaos-rpc-fail-rate <pct>`, `--chaos-crash-rate <pct>`, `--chaos-latency-ms <ms>`, `--max-retries <n>` |
+| **5. Figma Postgres Sharding** | Postgres session hygiene (`SET lock_timeout='5s'; SET statement_timeout='30s'`), composite covering indexes, and horizontal `Wyhash`-partitioned [`ShardedGraphStore`](src/store/sharded.zig) across comma-separated SQLite/Postgres shards with zero cross-shard lock contention. | `--db "postgres://shard0,postgres://shard1"` |
+| **6. Discord Zero-Downtime Migration** | Online batch `backfill`, live [`DualWriteGraphStore`](src/store/dual_write.zig) mirroring writes + shadow-read parity checks without degrading primary availability, and bit-for-bit SHA-256 `verify` before atomic cutover. | `substate migrate backfill --from A --to B`, `--db-shadow B`, `substate migrate verify --from A --to B` |
 
 ### Optional: Pkl Authoring Layer & Auto-Generated AWS Schemas
 
@@ -200,7 +215,7 @@ AWS_PROFILE=<your-profile> ./scripts/aws-cloudfront-e2e.sh              # CloudF
 
 ## Verification Gates (`zig build test`)
 
-All six verification gates run automatically in `zig build test` (`src/tests/verification_gates.zig`), plus optional live PostgreSQL integration via `zig build test -Dpg-url=postgres://...`:
+All nine verification gates run automatically in `zig build test` (`src/tests/verification_gates.zig`), plus optional live PostgreSQL integration via `zig build test -Dpg-url=postgres://...`:
 
 1. **Chaos Kill Test**: Sends `SIGKILL` to `substate` mid-apply on a 10-resource VPC dependency chain and kills `tfshim` between cloud apply and DB commit; verifies automatic `IN_FLIGHT` reconciliation and zero duplicate/orphaned resources.
 2. **Zombie Writer Test**: Expires Runner A's lease mid-apply, lets Runner B acquire the subgraph and commit, then confirms Runner A's stale commit is rejected by the monotonic fencing token (tested on both SQLite and live PostgreSQL 16).
@@ -208,3 +223,6 @@ All six verification gates run automatically in `zig build test` (`src/tests/ver
 4. **Throttle Resilience Test**: Fans out 50 concurrent operations across 10 accounts with one `(account, service)` bucket throttled and asserts unrelated accounts complete without stalling.
 5. **Complex Drift & Cascading Replace Gate**: Deletes a tracked resource out-of-band (verifying `observe` → `CREATE` recreation), then evolves the IR with a cascading `ForceNew` `REPLACE` (`aws_subnet` → `aws_route_table_association`), in-place `UPDATE`, and surgical IR removal (`DELETE`) in a single apply.
 6. **Production Hardening & Warm Unix Daemon Gate**: Launches a real `tfshim --listen <sock>` daemon reused across sequential clients, verifies `--max-age` staleness fail-safe auto-refresh on backdated nodes, enforces `max_mutations`/`max_deletes`/`allowed_prefixes` RBAC boundaries, and verifies SHA-256 plan receipts (`writePlanReceipt`/`verifyPlanReceipt`) reject TOCTOU drift with `PlanDigestMismatch`.
+7. **Stripe Idempotency & Cloudflare Canary Circuit Breaker Gate**: Proves exact cached replay (`replayed=true`), rejects altered IR under same key (`IdempotencyKeyConflict`), blocks empty-IR fleet wipe (`CatastrophicDeleteRatioExceeded`), and trips `CircuitBreakerTripped` on Wave 0 (`dev`) failure leaving `prod` 100% untouched.
+8. **Google SRE Error Budget Freeze Gate**: Exhausts a `99.0%` error budget, blocks new feature mutations (`ErrorBudgetExhausted`), and confirms `--reliability-only` still allows remediating drifted resources during the freeze.
+9. **Netflix Chaos Monkey Self-Healing Gate**: Injects `60%` transient RPC failures (converging 100% cleanly via exponential backoff + full jitter) and `100%` post-WAL crash (recovering cleanly via `reconcileInFlight` under the same Stripe idempotency key with zero duplicates).

@@ -35,6 +35,8 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\    last_observed_at INTEGER NOT NULL DEFAULT 0
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_nodes_account ON nodes(account_id);
+    \\CREATE INDEX IF NOT EXISTS idx_nodes_acct_status ON nodes(account_id, status);
+    \\CREATE INDEX IF NOT EXISTS idx_nodes_status_obs ON nodes(status, last_observed_at);
     \\
     \\CREATE TABLE IF NOT EXISTS edges (
     \\    from_node_id TEXT NOT NULL,
@@ -64,6 +66,33 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\    expires_at INTEGER NOT NULL
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_leases_run ON leases(run_id);
+    \\CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
+    \\
+    \\CREATE TABLE IF NOT EXISTS idempotency_keys (
+    \\    idempotency_key TEXT PRIMARY KEY,
+    \\    request_fingerprint TEXT NOT NULL,
+    \\    status TEXT NOT NULL,
+    \\    recovery_point TEXT NOT NULL,
+    \\    run_id TEXT NOT NULL,
+    \\    response_json TEXT,
+    \\    created_at INTEGER NOT NULL,
+    \\    expires_at INTEGER NOT NULL
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_idem_expires ON idempotency_keys(expires_at);
+    \\
+    \\CREATE TABLE IF NOT EXISTS run_history (
+    \\    run_id TEXT PRIMARY KEY,
+    \\    idempotency_key TEXT,
+    \\    command TEXT NOT NULL,
+    \\    started_at INTEGER NOT NULL,
+    \\    finished_at INTEGER NOT NULL,
+    \\    total_ops INTEGER NOT NULL,
+    \\    failed_ops INTEGER NOT NULL,
+    \\    drifted_ops INTEGER NOT NULL DEFAULT 0,
+    \\    status TEXT NOT NULL,
+    \\    summary_json TEXT
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_run_history_finished ON run_history(finished_at);
 ;
 
 const SQLITE_TRANSIENT: c.sqlite3_destructor_type = @ptrFromInt(std.math.maxInt(usize));
@@ -127,6 +156,10 @@ pub const SqliteStore = struct {
         .reconcileNodeState = reconcileNodeStateImpl,
         .markNodeStatus = markNodeStatusImpl,
         .updateObservedState = updateObservedStateImpl,
+        .beginIdempotencyKey = beginIdempotencyKeyImpl,
+        .completeIdempotencyKey = completeIdempotencyKeyImpl,
+        .recordRunHistory = recordRunHistoryImpl,
+        .listRunHistorySince = listRunHistorySinceImpl,
     };
 
     fn fromPtr(ptr: *anyopaque) *SqliteStore {
@@ -963,6 +996,192 @@ pub const SqliteStore = struct {
         _ = c.sqlite3_bind_int64(stmt, 5, now_sec);
         try bindText(stmt, 6, node_id);
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+    }
+
+    fn beginIdempotencyKeyImpl(
+        ptr: *anyopaque,
+        alloc: Allocator,
+        key: []const u8,
+        fingerprint: []const u8,
+        run_id: []const u8,
+        now_sec: i64,
+        ttl_sec: i64,
+    ) StoreError!gs.IdempotencyBeginResult {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const expires_at = now_sec + ttl_sec;
+        try execSimple(self.db, "BEGIN IMMEDIATE;");
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        const sel = try prepare(
+            self.db,
+            "SELECT request_fingerprint, status, response_json, expires_at FROM idempotency_keys WHERE idempotency_key = ?1;",
+        );
+        defer _ = c.sqlite3_finalize(sel);
+        try bindText(sel, 1, key);
+
+        if (c.sqlite3_step(sel) == c.SQLITE_ROW) {
+            const existing_fp = try colText(self.alloc, sel, 0);
+            defer self.alloc.free(existing_fp);
+            const existing_status = try colText(self.alloc, sel, 1);
+            defer self.alloc.free(existing_status);
+            const existing_resp = try colOptText(self.alloc, sel, 2);
+            defer if (existing_resp) |s| self.alloc.free(s);
+            const existing_exp = c.sqlite3_column_int64(sel, 3);
+
+            if (existing_exp > now_sec) {
+                if (!std.mem.eql(u8, existing_fp, fingerprint)) {
+                    return error.IdempotencyKeyConflict;
+                }
+                if (std.mem.eql(u8, existing_status, "COMPLETED")) {
+                    const duped = try alloc.dupe(u8, existing_resp orelse "{}");
+                    errdefer alloc.free(duped);
+                    try execSimple(self.db, "COMMIT;");
+                    return .{ .replayed = duped };
+                }
+                if (std.mem.eql(u8, existing_status, "IN_PROGRESS")) {
+                    return error.IdempotencyKeyInProgress;
+                }
+            }
+            // Expired or FAILED: overwrite to resume atomically.
+            const upd = try prepare(
+                self.db,
+                "UPDATE idempotency_keys SET request_fingerprint = ?1, status = 'IN_PROGRESS', recovery_point = 'STARTED', " ++
+                    "run_id = ?2, response_json = NULL, created_at = ?3, expires_at = ?4 WHERE idempotency_key = ?5;",
+            );
+            defer _ = c.sqlite3_finalize(upd);
+            try bindText(upd, 1, fingerprint);
+            try bindText(upd, 2, run_id);
+            _ = c.sqlite3_bind_int64(upd, 3, now_sec);
+            _ = c.sqlite3_bind_int64(upd, 4, expires_at);
+            try bindText(upd, 5, key);
+            if (c.sqlite3_step(upd) != c.SQLITE_DONE) return error.DatabaseError;
+            try execSimple(self.db, "COMMIT;");
+            return .{ .acquired = {} };
+        }
+
+        const ins = try prepare(
+            self.db,
+            "INSERT INTO idempotency_keys (idempotency_key, request_fingerprint, status, recovery_point, run_id, response_json, created_at, expires_at) " ++
+                "VALUES (?1, ?2, 'IN_PROGRESS', 'STARTED', ?3, NULL, ?4, ?5);",
+        );
+        defer _ = c.sqlite3_finalize(ins);
+        try bindText(ins, 1, key);
+        try bindText(ins, 2, fingerprint);
+        try bindText(ins, 3, run_id);
+        _ = c.sqlite3_bind_int64(ins, 4, now_sec);
+        _ = c.sqlite3_bind_int64(ins, 5, expires_at);
+        if (c.sqlite3_step(ins) != c.SQLITE_DONE) return error.DatabaseError;
+
+        try execSimple(self.db, "COMMIT;");
+        return .{ .acquired = {} };
+    }
+
+    fn completeIdempotencyKeyImpl(
+        ptr: *anyopaque,
+        key: []const u8,
+        run_id: []const u8,
+        status: []const u8,
+        recovery_point: []const u8,
+        response_json: ?[]const u8,
+        now_sec: i64,
+    ) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "UPDATE idempotency_keys SET status = ?1, recovery_point = ?2, response_json = ?3, " ++
+                "expires_at = MAX(expires_at, ?4) WHERE idempotency_key = ?5 AND run_id = ?6;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, status);
+        try bindText(stmt, 2, recovery_point);
+        try bindText(stmt, 3, response_json);
+        _ = c.sqlite3_bind_int64(stmt, 4, now_sec + 86400);
+        try bindText(stmt, 5, key);
+        try bindText(stmt, 6, run_id);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+    }
+
+    fn recordRunHistoryImpl(ptr: *anyopaque, rec: gs.RunHistoryRecord) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "INSERT INTO run_history (run_id, idempotency_key, command, started_at, finished_at, total_ops, failed_ops, drifted_ops, status, summary_json) " ++
+                "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) " ++
+                "ON CONFLICT(run_id) DO UPDATE SET finished_at = excluded.finished_at, total_ops = excluded.total_ops, " ++
+                "failed_ops = excluded.failed_ops, drifted_ops = excluded.drifted_ops, status = excluded.status, summary_json = excluded.summary_json;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, rec.run_id);
+        try bindText(stmt, 2, rec.idempotency_key);
+        try bindText(stmt, 3, rec.command);
+        _ = c.sqlite3_bind_int64(stmt, 4, rec.started_at);
+        _ = c.sqlite3_bind_int64(stmt, 5, rec.finished_at);
+        _ = c.sqlite3_bind_int64(stmt, 6, rec.total_ops);
+        _ = c.sqlite3_bind_int64(stmt, 7, rec.failed_ops);
+        _ = c.sqlite3_bind_int64(stmt, 8, rec.drifted_ops);
+        try bindText(stmt, 9, rec.status);
+        try bindText(stmt, 10, rec.summary_json);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+    }
+
+    fn listRunHistorySinceImpl(ptr: *anyopaque, alloc: Allocator, since_sec: i64) StoreError![]gs.RunHistoryRecord {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "SELECT run_id, idempotency_key, command, started_at, finished_at, total_ops, failed_ops, drifted_ops, status, summary_json " ++
+                "FROM run_history WHERE finished_at >= ?1 ORDER BY finished_at ASC;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_int64(stmt, 1, since_sec);
+
+        var out: std.ArrayList(gs.RunHistoryRecord) = .empty;
+        errdefer {
+            for (out.items) |*r| r.deinit(alloc);
+            out.deinit(alloc);
+        }
+
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+
+            const rid = try colText(alloc, stmt, 0);
+            errdefer alloc.free(rid);
+            const ikey = try colOptText(alloc, stmt, 1);
+            errdefer if (ikey) |s| alloc.free(s);
+            const cmd = try colText(alloc, stmt, 2);
+            errdefer alloc.free(cmd);
+            const st = try colText(alloc, stmt, 8);
+            errdefer alloc.free(st);
+            const sjson = try colOptText(alloc, stmt, 9);
+            errdefer if (sjson) |s| alloc.free(s);
+
+            try out.append(alloc, .{
+                .run_id = rid,
+                .idempotency_key = ikey,
+                .command = cmd,
+                .started_at = c.sqlite3_column_int64(stmt, 3),
+                .finished_at = c.sqlite3_column_int64(stmt, 4),
+                .total_ops = c.sqlite3_column_int64(stmt, 5),
+                .failed_ops = c.sqlite3_column_int64(stmt, 6),
+                .drifted_ops = c.sqlite3_column_int64(stmt, 7),
+                .status = st,
+                .summary_json = sjson,
+            });
+        }
+        return try out.toOwnedSlice(alloc);
     }
 };
 

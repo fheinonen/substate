@@ -19,6 +19,9 @@ const schema_sql =
     \\    fencing_token BIGINT NOT NULL DEFAULT 0,
     \\    last_observed_at BIGINT NOT NULL DEFAULT 0
     \\);
+    \\CREATE INDEX IF NOT EXISTS idx_nodes_account ON nodes(account_id);
+    \\CREATE INDEX IF NOT EXISTS idx_nodes_acct_status ON nodes(account_id, status);
+    \\CREATE INDEX IF NOT EXISTS idx_nodes_status_obs ON nodes(status, last_observed_at);
     \\CREATE TABLE IF NOT EXISTS edges (
     \\    from_node_id TEXT NOT NULL,
     \\    to_node_id TEXT NOT NULL,
@@ -45,7 +48,32 @@ const schema_sql =
     \\    expires_at BIGINT NOT NULL
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_leases_run ON leases(run_id);
+    \\CREATE INDEX IF NOT EXISTS idx_leases_expires ON leases(expires_at);
     \\CREATE SEQUENCE IF NOT EXISTS substate_fencing_seq;
+    \\CREATE TABLE IF NOT EXISTS idempotency_keys (
+    \\    idempotency_key TEXT PRIMARY KEY,
+    \\    request_fingerprint TEXT NOT NULL,
+    \\    status TEXT NOT NULL,
+    \\    recovery_point TEXT NOT NULL,
+    \\    run_id TEXT NOT NULL,
+    \\    response_json TEXT,
+    \\    created_at BIGINT NOT NULL,
+    \\    expires_at BIGINT NOT NULL
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_idem_expires ON idempotency_keys(expires_at);
+    \\CREATE TABLE IF NOT EXISTS run_history (
+    \\    run_id TEXT PRIMARY KEY,
+    \\    idempotency_key TEXT,
+    \\    command TEXT NOT NULL,
+    \\    started_at BIGINT NOT NULL,
+    \\    finished_at BIGINT NOT NULL,
+    \\    total_ops BIGINT NOT NULL,
+    \\    failed_ops BIGINT NOT NULL,
+    \\    drifted_ops BIGINT NOT NULL DEFAULT 0,
+    \\    status TEXT NOT NULL,
+    \\    summary_json TEXT
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_run_history_finished ON run_history(finished_at);
 ;
 
 const ConnParams = struct {
@@ -560,6 +588,13 @@ pub const PostgresStore = struct {
         };
         errdefer self.conn.deinit();
 
+        // Figma Postgres scaling hygiene: always bound lock waits and query execution time
+        // so a single slow query or lock pile-up never exhausts connection capacity.
+        {
+            var rto = try self.conn.execSimple("SET lock_timeout = '5s'; SET statement_timeout = '30s';");
+            defer rto.deinit();
+        }
+
         var res = try self.conn.execSimple(schema_sql);
         defer res.deinit();
         if (res.sqlstate != null) return error.DatabaseError;
@@ -599,6 +634,10 @@ pub const PostgresStore = struct {
         .reconcileNodeState = reconcileNodeStateImpl,
         .markNodeStatus = markNodeStatusImpl,
         .updateObservedState = updateObservedStateImpl,
+        .beginIdempotencyKey = beginIdempotencyKeyImpl,
+        .completeIdempotencyKey = completeIdempotencyKeyImpl,
+        .recordRunHistory = recordRunHistoryImpl,
+        .listRunHistorySince = listRunHistorySinceImpl,
     };
 
     fn deinitImpl(ptr: *anyopaque) void {
@@ -1428,6 +1467,236 @@ pub const PostgresStore = struct {
         ) catch return error.DatabaseError;
         defer res.deinit();
         if (res.sqlstate != null) return error.DatabaseError;
+    }
+
+    fn beginIdempotencyKeyImpl(
+        ptr: *anyopaque,
+        alloc: Allocator,
+        key: []const u8,
+        fingerprint: []const u8,
+        run_id: []const u8,
+        now_sec: i64,
+        ttl_sec: i64,
+    ) gs.StoreError!gs.IdempotencyBeginResult {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        var now_b: [32]u8 = undefined;
+        var exp_b: [32]u8 = undefined;
+        const now_s = fmtInt(&now_b, now_sec);
+        const exp_s = fmtInt(&exp_b, now_sec + ttl_sec);
+
+        var attempt: usize = 0;
+        while (attempt < 16) : (attempt += 1) {
+            var rbeg = self.conn.execSimple("BEGIN ISOLATION LEVEL SERIALIZABLE") catch return error.DatabaseError;
+            defer rbeg.deinit();
+            if (rbeg.sqlstate != null) return error.DatabaseError;
+
+            const sel_p = [_]?[]const u8{key};
+            var rsel = self.conn.queryParams(
+                "SELECT request_fingerprint, status, response_json, expires_at FROM idempotency_keys WHERE idempotency_key = $1",
+                &sel_p,
+            ) catch {
+                self.rollbackQuiet();
+                return error.DatabaseError;
+            };
+            defer rsel.deinit();
+            if (rsel.isSerializationRetry()) {
+                self.rollbackQuiet();
+                continue;
+            }
+            if (rsel.sqlstate != null) {
+                self.rollbackQuiet();
+                return error.DatabaseError;
+            }
+
+            if (rsel.rows.len > 0) {
+                const row = rsel.rows[0];
+                const existing_fp = row[0] orelse "";
+                const existing_status = row[1] orelse "";
+                const existing_resp = row[2];
+                const existing_exp = std.fmt.parseInt(i64, row[3] orelse "0", 10) catch 0;
+
+                if (existing_exp > now_sec) {
+                    if (!std.mem.eql(u8, existing_fp, fingerprint)) {
+                        self.rollbackQuiet();
+                        return error.IdempotencyKeyConflict;
+                    }
+                    if (std.mem.eql(u8, existing_status, "COMPLETED")) {
+                        const duped = try alloc.dupe(u8, existing_resp orelse "{}");
+                        errdefer alloc.free(duped);
+                        var rc = self.conn.execSimple("COMMIT") catch {
+                            self.rollbackQuiet();
+                            return error.DatabaseError;
+                        };
+                        defer rc.deinit();
+                        return .{ .replayed = duped };
+                    }
+                    if (std.mem.eql(u8, existing_status, "IN_PROGRESS")) {
+                        self.rollbackQuiet();
+                        return error.IdempotencyKeyInProgress;
+                    }
+                }
+                const upd_p = [_]?[]const u8{ fingerprint, run_id, now_s, exp_s, key };
+                var rupd = self.conn.queryParams(
+                    "UPDATE idempotency_keys SET request_fingerprint = $1, status = 'IN_PROGRESS', recovery_point = 'STARTED', " ++
+                        "run_id = $2, response_json = NULL, created_at = $3::bigint, expires_at = $4::bigint WHERE idempotency_key = $5",
+                    &upd_p,
+                ) catch {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                };
+                defer rupd.deinit();
+                if (rupd.isSerializationRetry()) {
+                    self.rollbackQuiet();
+                    continue;
+                }
+                if (rupd.sqlstate != null) {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                }
+            } else {
+                const ins_p = [_]?[]const u8{ key, fingerprint, run_id, now_s, exp_s };
+                var rins = self.conn.queryParams(
+                    "INSERT INTO idempotency_keys (idempotency_key, request_fingerprint, status, recovery_point, run_id, response_json, created_at, expires_at) " ++
+                        "VALUES ($1, $2, 'IN_PROGRESS', 'STARTED', $3, NULL, $4::bigint, $5::bigint)",
+                    &ins_p,
+                ) catch {
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                };
+                defer rins.deinit();
+                if (rins.isSerializationRetry()) {
+                    self.rollbackQuiet();
+                    continue;
+                }
+                if (rins.sqlstate) |st| {
+                    if (std.mem.eql(u8, &st, "23505")) {
+                        self.rollbackQuiet();
+                        continue;
+                    }
+                    self.rollbackQuiet();
+                    return error.DatabaseError;
+                }
+            }
+
+            var rcom = self.conn.execSimple("COMMIT") catch {
+                self.rollbackQuiet();
+                return error.DatabaseError;
+            };
+            defer rcom.deinit();
+            if (rcom.isSerializationRetry()) continue;
+            if (rcom.sqlstate != null) return error.DatabaseError;
+            return .{ .acquired = {} };
+        }
+        return error.DatabaseError;
+    }
+
+    fn completeIdempotencyKeyImpl(
+        ptr: *anyopaque,
+        key: []const u8,
+        run_id: []const u8,
+        status: []const u8,
+        recovery_point: []const u8,
+        response_json: ?[]const u8,
+        now_sec: i64,
+    ) gs.StoreError!void {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        var exp_b: [32]u8 = undefined;
+        const p = [_]?[]const u8{ status, recovery_point, response_json, fmtInt(&exp_b, now_sec + 86400), key, run_id };
+        var res = self.conn.queryParams(
+            "UPDATE idempotency_keys SET status = $1, recovery_point = $2, response_json = $3, " ++
+                "expires_at = GREATEST(expires_at, $4::bigint) WHERE idempotency_key = $5 AND run_id = $6",
+            &p,
+        ) catch return error.DatabaseError;
+        defer res.deinit();
+        if (res.sqlstate != null) return error.DatabaseError;
+    }
+
+    fn recordRunHistoryImpl(ptr: *anyopaque, rec: gs.RunHistoryRecord) gs.StoreError!void {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        var b1: [32]u8 = undefined;
+        var b2: [32]u8 = undefined;
+        var b3: [32]u8 = undefined;
+        var b4: [32]u8 = undefined;
+        var b5: [32]u8 = undefined;
+        const p = [_]?[]const u8{
+            rec.run_id,
+            rec.idempotency_key,
+            rec.command,
+            fmtInt(&b1, rec.started_at),
+            fmtInt(&b2, rec.finished_at),
+            fmtInt(&b3, rec.total_ops),
+            fmtInt(&b4, rec.failed_ops),
+            fmtInt(&b5, rec.drifted_ops),
+            rec.status,
+            rec.summary_json,
+        };
+        var res = self.conn.queryParams(
+            "INSERT INTO run_history (run_id, idempotency_key, command, started_at, finished_at, total_ops, failed_ops, drifted_ops, status, summary_json) " ++
+                "VALUES ($1, $2, $3, $4::bigint, $5::bigint, $6::bigint, $7::bigint, $8::bigint, $9, $10) " ++
+                "ON CONFLICT(run_id) DO UPDATE SET finished_at = EXCLUDED.finished_at, total_ops = EXCLUDED.total_ops, " ++
+                "failed_ops = EXCLUDED.failed_ops, drifted_ops = EXCLUDED.drifted_ops, status = EXCLUDED.status, summary_json = EXCLUDED.summary_json",
+            &p,
+        ) catch return error.DatabaseError;
+        defer res.deinit();
+        if (res.sqlstate != null) return error.DatabaseError;
+    }
+
+    fn listRunHistorySinceImpl(ptr: *anyopaque, alloc: Allocator, since_sec: i64) gs.StoreError![]gs.RunHistoryRecord {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        var sb: [32]u8 = undefined;
+        const p = [_]?[]const u8{fmtInt(&sb, since_sec)};
+        var res = self.conn.queryParams(
+            "SELECT run_id, idempotency_key, command, started_at, finished_at, total_ops, failed_ops, drifted_ops, status, summary_json " ++
+                "FROM run_history WHERE finished_at >= $1::bigint ORDER BY finished_at ASC",
+            &p,
+        ) catch return error.DatabaseError;
+        defer res.deinit();
+        if (res.sqlstate != null) return error.DatabaseError;
+
+        var out: std.ArrayList(gs.RunHistoryRecord) = .empty;
+        errdefer {
+            for (out.items) |*r| r.deinit(alloc);
+            out.deinit(alloc);
+        }
+        for (res.rows) |row| {
+            if (row.len < 10) return error.DatabaseError;
+            const rid = try alloc.dupe(u8, row[0] orelse "");
+            errdefer alloc.free(rid);
+            const ikey = if (row[1]) |s| try alloc.dupe(u8, s) else null;
+            errdefer if (ikey) |s| alloc.free(s);
+            const cmd = try alloc.dupe(u8, row[2] orelse "");
+            errdefer alloc.free(cmd);
+            const st = try alloc.dupe(u8, row[8] orelse "");
+            errdefer alloc.free(st);
+            const sjson = if (row[9]) |s| try alloc.dupe(u8, s) else null;
+            errdefer if (sjson) |s| alloc.free(s);
+
+            try out.append(alloc, .{
+                .run_id = rid,
+                .idempotency_key = ikey,
+                .command = cmd,
+                .started_at = std.fmt.parseInt(i64, row[3] orelse "0", 10) catch 0,
+                .finished_at = std.fmt.parseInt(i64, row[4] orelse "0", 10) catch 0,
+                .total_ops = std.fmt.parseInt(i64, row[5] orelse "0", 10) catch 0,
+                .failed_ops = std.fmt.parseInt(i64, row[6] orelse "0", 10) catch 0,
+                .drifted_ops = std.fmt.parseInt(i64, row[7] orelse "0", 10) catch 0,
+                .status = st,
+                .summary_json = sjson,
+            });
+        }
+        return try out.toOwnedSlice(alloc);
     }
 };
 

@@ -113,10 +113,49 @@ pub const LeaseResult = struct {
     }
 };
 
+/// Result of attempting to begin a Stripe-style idempotent mutation run.
+pub const IdempotencyBeginResult = union(enum) {
+    /// Lock acquired (fresh key, expired key, or crashed prior key ready to resume).
+    acquired: void,
+    /// Key already completed with matching fingerprint; returns cached response JSON.
+    replayed: []const u8,
+
+    pub fn deinit(self: *IdempotencyBeginResult, alloc: Allocator) void {
+        switch (self.*) {
+            .acquired => {},
+            .replayed => |s| alloc.free(s),
+        }
+    }
+};
+
+/// Immutable audit row for Google SRE rolling-window SLO / error-budget calculation.
+pub const RunHistoryRecord = struct {
+    run_id: []const u8,
+    idempotency_key: ?[]const u8 = null,
+    command: []const u8,
+    started_at: i64,
+    finished_at: i64,
+    total_ops: i64,
+    failed_ops: i64,
+    drifted_ops: i64 = 0,
+    status: []const u8, // SUCCESS, FAILED, HALTED_CANARY, RELIABILITY_ONLY
+    summary_json: ?[]const u8 = null,
+
+    pub fn deinit(self: *RunHistoryRecord, alloc: Allocator) void {
+        alloc.free(self.run_id);
+        if (self.idempotency_key) |s| alloc.free(s);
+        alloc.free(self.command);
+        alloc.free(self.status);
+        if (self.summary_json) |s| alloc.free(s);
+    }
+};
+
 pub const StoreError = error{
     SubgraphLocked,
     FencingTokenMismatch,
     LeaseExpiredOrMissing,
+    IdempotencyKeyConflict,
+    IdempotencyKeyInProgress,
     NodeNotFound,
     DatabaseError,
     OutOfMemory,
@@ -198,6 +237,26 @@ pub const GraphStore = struct {
             status: NodeStatus,
             now_sec: i64,
         ) StoreError!void,
+        beginIdempotencyKey: *const fn (
+            ptr: *anyopaque,
+            alloc: Allocator,
+            key: []const u8,
+            fingerprint: []const u8,
+            run_id: []const u8,
+            now_sec: i64,
+            ttl_sec: i64,
+        ) StoreError!IdempotencyBeginResult,
+        completeIdempotencyKey: *const fn (
+            ptr: *anyopaque,
+            key: []const u8,
+            run_id: []const u8,
+            status: []const u8,
+            recovery_point: []const u8,
+            response_json: ?[]const u8,
+            now_sec: i64,
+        ) StoreError!void,
+        recordRunHistory: *const fn (ptr: *anyopaque, rec: RunHistoryRecord) StoreError!void,
+        listRunHistorySince: *const fn (ptr: *anyopaque, alloc: Allocator, since_sec: i64) StoreError![]RunHistoryRecord,
     };
 
     pub fn deinit(self: GraphStore) void {
@@ -318,5 +377,37 @@ pub const GraphStore = struct {
         now_sec: i64,
     ) StoreError!void {
         return self.vtable.updateObservedState(self.ptr, node_id, live_state_json, private_state_blob, identity_json, status, now_sec);
+    }
+
+    pub fn beginIdempotencyKey(
+        self: GraphStore,
+        alloc: Allocator,
+        key: []const u8,
+        fingerprint: []const u8,
+        run_id: []const u8,
+        now_sec: i64,
+        ttl_sec: i64,
+    ) StoreError!IdempotencyBeginResult {
+        return self.vtable.beginIdempotencyKey(self.ptr, alloc, key, fingerprint, run_id, now_sec, ttl_sec);
+    }
+
+    pub fn completeIdempotencyKey(
+        self: GraphStore,
+        key: []const u8,
+        run_id: []const u8,
+        status: []const u8,
+        recovery_point: []const u8,
+        response_json: ?[]const u8,
+        now_sec: i64,
+    ) StoreError!void {
+        return self.vtable.completeIdempotencyKey(self.ptr, key, run_id, status, recovery_point, response_json, now_sec);
+    }
+
+    pub fn recordRunHistory(self: GraphStore, rec: RunHistoryRecord) StoreError!void {
+        return self.vtable.recordRunHistory(self.ptr, rec);
+    }
+
+    pub fn listRunHistorySince(self: GraphStore, alloc: Allocator, since_sec: i64) StoreError![]RunHistoryRecord {
+        return self.vtable.listRunHistorySince(self.ptr, alloc, since_sec);
     }
 };

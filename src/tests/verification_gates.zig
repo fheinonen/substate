@@ -9,6 +9,7 @@ const sqlite_mod = @import("../store/sqlite.zig");
 const planner = @import("../engine/planner.zig");
 const executor = @import("../engine/executor.zig");
 const scheduler = @import("../engine/scheduler.zig");
+const resilience = @import("../engine/resilience.zig");
 const observer = @import("../engine/observer.zig");
 const tfstate = @import("../importer/tfstate.zig");
 
@@ -1025,4 +1026,356 @@ test "Verification Gate 6: Production Hardening (--max-age, RBAC, receipts) + Wa
         try std.testing.expectError(error.MaxDeletesExceeded, p_del.enforcePolicy(.{ .max_deletes = 0 }));
     }
 }
+
+// ============================================================================
+// Verification Gate 7: Stripe Idempotency Keys + Cloudflare Canary Circuit
+// Breaker & Catastrophic Shrinking-Graph Delete-Ratio Guardrail
+// ============================================================================
+test "Verification Gate 7: Stripe Idempotency + Cloudflare Canary Circuit Breaker & Shrinking-Graph Guardrail" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = Io.Clock.real.now(io).nanoseconds;
+    const db_path = try std.fmt.allocPrint(alloc, "/tmp/substate-gate7-{d}.db", .{tag});
+    defer alloc.free(db_path);
+    defer Io.Dir.cwd().deleteFile(io, db_path) catch {};
+
+    const cloud_file = try std.fmt.allocPrint(alloc, "/tmp/substate-gate7-cloud-{d}.json", .{tag});
+    defer alloc.free(cloud_file);
+    defer Io.Dir.cwd().deleteFile(io, cloud_file) catch {};
+
+    const sqlite = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const shim = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer shim.deinit();
+
+    const ir_v1_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "args": ["-protocol", "5"],
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{ "id": "dev/b1", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "g7-dev-1", "tags": {{ "v": "1" }} }} }},
+        \\    {{ "id": "staging/b2", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "g7-stg-2", "tags": {{ "v": "1" }} }} }},
+        \\    {{ "id": "prod/b3", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "g7-prd-3", "tags": {{ "v": "1" }} }} }},
+        \\    {{ "id": "prod/b4", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "g7-prd-4", "tags": {{ "v": "1" }} }} }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_file });
+    defer alloc.free(ir_v1_json);
+
+    var ir_v1 = try ir_mod.parseGraphIR(alloc, ir_v1_json);
+    defer ir_v1.deinit();
+    var pm = planner.ProviderManager.init(alloc, io, shim, &ir_v1, null);
+    defer pm.deinit();
+
+    // 1. Staged by-env rollout (dev -> staging -> prod = 3 waves) with Stripe idempotency key!
+    var p1 = try planner.planGraph(alloc, io, store, &pm, &ir_v1, .{});
+    defer p1.deinit();
+    const fp1 = resilience.computeRequestFingerprint("apply", ir_v1_json, "by-env");
+    const s1 = try executor.applyPlan(alloc, io, store, &pm, &ir_v1, &p1, .{
+        .run_id = "g7-run-1",
+        .idempotency_key = "idem-gate7-v1",
+        .idempotency_fingerprint = &fp1,
+        .rollout = .{ .mode = .by_env },
+    });
+    try std.testing.expect(!s1.replayed);
+    try std.testing.expectEqual(@as(usize, 4), s1.created);
+    try std.testing.expectEqual(@as(usize, 3), s1.waves_total);
+    try std.testing.expectEqual(@as(usize, 3), s1.waves_completed);
+
+    // 2. Stripe Idempotency Exact Replay -> returns cached summary immediately with replayed=true!
+    const s1_replay = try executor.applyPlan(alloc, io, store, &pm, &ir_v1, &p1, .{
+        .run_id = "g7-run-1-retry",
+        .idempotency_key = "idem-gate7-v1",
+        .idempotency_fingerprint = &fp1,
+        .rollout = .{ .mode = .by_env },
+    });
+    try std.testing.expect(s1_replay.replayed);
+    try std.testing.expectEqual(@as(usize, 4), s1_replay.created);
+
+    // 3. Stripe Idempotency Conflict -> reusing SAME key with DIFFERENT fingerprint MUST fail!
+    const fp_other = resilience.computeRequestFingerprint("apply", "{\"different\":true}", "by-env");
+    try std.testing.expectError(
+        error.IdempotencyKeyConflict,
+        executor.applyPlan(alloc, io, store, &pm, &ir_v1, &p1, .{
+            .run_id = "g7-run-conflict",
+            .idempotency_key = "idem-gate7-v1",
+            .idempotency_fingerprint = &fp_other,
+        }),
+    );
+
+    // 4. Cloudflare Catastrophic Shrinking-Graph Guardrail (0-row IR generator bug!):
+    const empty_ir_json = try std.fmt.allocPrint(alloc,
+        \\{{"ir_version":1,"providers":{{"aws:111122223333":{{"binary":"{s}","args":["-protocol","5"],"config":{{"region":"eu-north-1","account_id":"111122223333","state_file":"{s}"}}}}}},"nodes":[]}}
+    , .{ testproviderBin(), cloud_file });
+    defer alloc.free(empty_ir_json);
+    var empty_ir = try ir_mod.parseGraphIR(alloc, empty_ir_json);
+    defer empty_ir.deinit();
+    var p_empty = try planner.planGraph(alloc, io, store, &pm, &empty_ir, .{});
+    defer p_empty.deinit();
+    try std.testing.expectEqual(@as(usize, 4), p_empty.deleteCount());
+    try std.testing.expectError(
+        error.CatastrophicDeleteRatioExceeded,
+        p_empty.enforcePolicy(.{ .max_delete_ratio_pct = 20 }),
+    );
+
+    // 5. Cloudflare Canary Circuit Breaker:
+    //    Mutate all 4 nodes to v=2 with --rollout by_env (dev -> staging -> prod),
+    //    inject a failure on Wave 0 (dev/b1) -> MUST trip CircuitBreakerTripped and NEVER touch prod!
+    const ir_v2_json = try std.mem.replaceOwned(u8, alloc, ir_v1_json, "\"v\": \"1\"", "\"v\": \"2\"");
+    defer alloc.free(ir_v2_json);
+    var ir_v2 = try ir_mod.parseGraphIR(alloc, ir_v2_json);
+    defer ir_v2.deinit();
+    var p2 = try planner.planGraph(alloc, io, store, &pm, &ir_v2, .{});
+    defer p2.deinit();
+    try std.testing.expectEqual(@as(usize, 4), p2.mutationCount());
+
+    const BreakerCtx = struct {
+        prod_touched: std.atomic.Value(bool) = .init(false),
+        fn failDev(node_id: []const u8, _: i64, ctx: ?*anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.startsWith(u8, node_id, "prod/")) {
+                self.prod_touched.store(true, .release);
+            }
+            if (std.mem.eql(u8, node_id, "dev/b1")) {
+                return error.InjectedCanaryFailure;
+            }
+        }
+    };
+    var bctx = BreakerCtx{};
+    try std.testing.expectError(
+        error.CircuitBreakerTripped,
+        executor.applyPlan(alloc, io, store, &pm, &ir_v2, &p2, .{
+            .run_id = "g7-canary-trip",
+            .rollout = .{ .mode = .by_env, .halt_on_failure = true },
+            .on_before_apply = BreakerCtx.failDev,
+            .hook_ctx = &bctx,
+        }),
+    );
+    // Prod MUST remain 100% untouched after dev canary tripped the circuit breaker!
+    try std.testing.expect(!bctx.prod_touched.load(.acquire));
+}
+
+// ============================================================================
+// Verification Gate 8: Google SRE Error Budgets & Reliability-Only Freeze
+// ============================================================================
+test "Verification Gate 8: Google SRE Error Budget Freeze + Reliability-Only Drift Remediation" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = Io.Clock.real.now(io).nanoseconds;
+    const db_path = try std.fmt.allocPrint(alloc, "/tmp/substate-gate8-{d}.db", .{tag});
+    defer alloc.free(db_path);
+    defer Io.Dir.cwd().deleteFile(io, db_path) catch {};
+
+    const cloud_file = try std.fmt.allocPrint(alloc, "/tmp/substate-gate8-cloud-{d}.json", .{tag});
+    defer alloc.free(cloud_file);
+    defer Io.Dir.cwd().deleteFile(io, cloud_file) catch {};
+
+    const sqlite = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const shim = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer shim.deinit();
+
+    const ir_v1_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "args": ["-protocol", "5"],
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{ "id": "svc/b1", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "g8-b1", "tags": {{ "env": "prod" }} }} }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_file });
+    defer alloc.free(ir_v1_json);
+
+    var ir_v1 = try ir_mod.parseGraphIR(alloc, ir_v1_json);
+    defer ir_v1.deinit();
+    var pm = planner.ProviderManager.init(alloc, io, shim, &ir_v1, null);
+    defer pm.deinit();
+
+    var p1 = try planner.planGraph(alloc, io, store, &pm, &ir_v1, .{});
+    defer p1.deinit();
+    _ = try executor.applyPlan(alloc, io, store, &pm, &ir_v1, &p1, .{ .run_id = "g8-init" });
+
+    // Exhaust the 99.0% error budget by recording historical failures (50 ops, 3 failed -> 6x burn rate).
+    const now = executor.nowUnixSeconds(io);
+    try store.recordRunHistory(.{
+        .run_id = "g8-bad-run",
+        .command = "apply",
+        .started_at = now - 60,
+        .finished_at = now - 50,
+        .total_ops = 50,
+        .failed_ops = 3,
+        .status = "FAILED",
+    });
+
+    // 1. New feature change MUST be blocked by ErrorBudgetExhausted!
+    const ir_feat_json = try std.mem.replaceOwned(u8, alloc, ir_v1_json, "\"env\": \"prod\"", "\"env\": \"feature-x\"");
+    defer alloc.free(ir_feat_json);
+    var ir_feat = try ir_mod.parseGraphIR(alloc, ir_feat_json);
+    defer ir_feat.deinit();
+    var p_feat = try planner.planGraph(alloc, io, store, &pm, &ir_feat, .{});
+    defer p_feat.deinit();
+
+    try std.testing.expectError(
+        error.ErrorBudgetExhausted,
+        executor.applyPlan(alloc, io, store, &pm, &ir_feat, &p_feat, .{
+            .run_id = "g8-feat-blocked",
+            .slo = .{ .target_pct = 99.0, .enforce = true },
+        }),
+    );
+
+    // 2. Out-of-band cloud drift remediated under `--reliability-only` MUST BE ALLOWED during freeze!
+    {
+        const raw = try Io.Dir.cwd().readFileAlloc(io, cloud_file, alloc, .limited(8 * 1024 * 1024));
+        defer alloc.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer parsed.deinit();
+        var it = parsed.value.object.iterator();
+        while (it.next()) |e| {
+            if (e.value_ptr.*.object.getPtr("tags")) |tv| {
+                if (tv.*.object.getPtr("env")) |ev| ev.* = .{ .string = "drifted-console" };
+            }
+        }
+        const s = try ir_mod.stringifyValue(alloc, parsed.value);
+        defer alloc.free(s);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = cloud_file, .data = s });
+    }
+
+    const obs = try observer.runObserveSweep(alloc, io, store, &pm, .{});
+    try std.testing.expectEqual(@as(usize, 1), obs.drifted);
+
+    var p_fix = try planner.planGraph(alloc, io, store, &pm, &ir_v1, .{});
+    defer p_fix.deinit();
+    try std.testing.expectEqual(@as(usize, 1), p_fix.driftCount());
+
+    const s_fix = try executor.applyPlan(alloc, io, store, &pm, &ir_v1, &p_fix, .{
+        .run_id = "g8-reliability-fix",
+        .slo = .{ .target_pct = 99.0, .enforce = true, .reliability_only = true },
+    });
+    try std.testing.expectEqual(@as(usize, 1), s_fix.updated);
+}
+
+// ============================================================================
+// Verification Gate 9: Netflix Chaos Monkey Multi-Seed Fault Injection &
+// Exponential-Backoff Self-Healing + Idempotent Crash Recovery
+// ============================================================================
+test "Verification Gate 9: Netflix Chaos Monkey (Transient RPC Retries + Crash Self-Healing)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = Io.Clock.real.now(io).nanoseconds;
+    const db_path = try std.fmt.allocPrint(alloc, "/tmp/substate-gate9-{d}.db", .{tag});
+    defer alloc.free(db_path);
+    defer Io.Dir.cwd().deleteFile(io, db_path) catch {};
+
+    const cloud_file = try std.fmt.allocPrint(alloc, "/tmp/substate-gate9-cloud-{d}.json", .{tag});
+    defer alloc.free(cloud_file);
+    defer Io.Dir.cwd().deleteFile(io, cloud_file) catch {};
+
+    const sqlite = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const shim = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer shim.deinit();
+
+    const ir_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "args": ["-protocol", "5"],
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{ "id": "net/vpc", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_vpc", "config": {{ "cidr_block": "10.99.0.0/16" }} }},
+        \\    {{ "id": "net/sub1", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_subnet", "config": {{ "vpc_id": {{ "$ref": "net/vpc", "attr": "id" }}, "cidr_block": "10.99.1.0/24" }} }},
+        \\    {{ "id": "net/sub2", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_subnet", "config": {{ "vpc_id": {{ "$ref": "net/vpc", "attr": "id" }}, "cidr_block": "10.99.2.0/24" }} }},
+        \\    {{ "id": "app/b1", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "g9-chaos-b1", "tags": {{ "v": "1" }} }} }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_file });
+    defer alloc.free(ir_json);
+
+    var ir = try ir_mod.parseGraphIR(alloc, ir_json);
+    defer ir.deinit();
+    var pm = planner.ProviderManager.init(alloc, io, shim, &ir, null);
+    defer pm.deinit();
+
+    // 1. Inject 60% transient RPC failure rate with deterministic seed -> backoff retry MUST converge 100%!
+    var p1 = try planner.planGraph(alloc, io, store, &pm, &ir, .{});
+    defer p1.deinit();
+    const s1 = try executor.applyPlan(alloc, io, store, &pm, &ir, &p1, .{
+        .run_id = "g9-rpc-chaos",
+        .chaos = .{
+            .enabled = true,
+            .seed = 424242,
+            .rpc_fail_rate_pct = 60,
+            .max_latency_ms = 5,
+            .max_retries = 12,
+            .base_backoff_ms = 2,
+        },
+    });
+    try std.testing.expectEqual(@as(usize, 4), s1.created);
+    try std.testing.expect(s1.chaos.injected_rpc_failures > 0);
+    try std.testing.expect(s1.chaos.retries_performed >= s1.chaos.injected_rpc_failures);
+
+    // 2. Inject a fatal post-apply crash under a Stripe idempotency key -> leaves node IN_FLIGHT;
+    //    retrying with the SAME idempotency key heals IN_FLIGHT via WAL reconciliation and converges cleanly!
+    const ir_v2_json = try std.mem.replaceOwned(u8, alloc, ir_json, "\"v\": \"1\"", "\"v\": \"2\"");
+    defer alloc.free(ir_v2_json);
+    var ir_v2 = try ir_mod.parseGraphIR(alloc, ir_v2_json);
+    defer ir_v2.deinit();
+    var p2 = try planner.planGraph(alloc, io, store, &pm, &ir_v2, .{});
+    defer p2.deinit();
+    const fp2 = resilience.computeRequestFingerprint("apply", ir_v2_json, "all");
+
+    try std.testing.expectError(
+        error.ChaosInjectedCrash,
+        executor.applyPlan(alloc, io, store, &pm, &ir_v2, &p2, .{
+            .run_id = "g9-crash-1",
+            .idempotency_key = "idem-gate9-heal",
+            .idempotency_fingerprint = &fp2,
+            .chaos = .{ .enabled = true, .seed = 999, .crash_rate_pct = 100 },
+        }),
+    );
+
+    // Re-plan & re-apply with SAME idempotency key after crash -> heals IN_FLIGHT & completes!
+    const healed = try executor.reconcileInFlight(alloc, io, store, &pm);
+    try std.testing.expectEqual(@as(usize, 1), healed);
+
+    var p2_retry = try planner.planGraph(alloc, io, store, &pm, &ir_v2, .{});
+    defer p2_retry.deinit();
+    const s2 = try executor.applyPlan(alloc, io, store, &pm, &ir_v2, &p2_retry, .{
+        .run_id = "g9-crash-2",
+        .idempotency_key = "idem-gate9-heal",
+        .idempotency_fingerprint = &fp2,
+    });
+    try std.testing.expect(!s2.replayed);
+
+    // Final refresh must be 100% zero-diff!
+    var p_final = try planner.planGraph(alloc, io, store, &pm, &ir_v2, .{ .force_refresh = true });
+    defer p_final.deinit();
+    try std.testing.expectEqual(@as(usize, 0), p_final.mutationCount());
+}
+
 

@@ -11,6 +11,7 @@ pub const PolicyError = error{
     MaxMutationsExceeded,
     MaxDeletesExceeded,
     MaxReplacesExceeded,
+    CatastrophicDeleteRatioExceeded,
     ProtectedResourceBlocked,
     PrefixNotAllowed,
     ShadowModeMutationBlocked,
@@ -22,6 +23,9 @@ pub const BlastRadiusPolicy = struct {
     max_mutations: usize = 0, // 0 = unlimited
     max_deletes: ?usize = null, // null = unlimited; 0 = forbid all deletes
     max_replaces: ?usize = null, // null = unlimited; 0 = forbid all replaces
+    /// Cloudflare-style catastrophic shrinking-graph guardrail: blocks runs where
+    /// (DELETE + REPLACE) * 100 / existing_tracked_count exceeds this percentage (when tracked >= 3).
+    max_delete_ratio_pct: ?u8 = null,
     protected_types: []const []const u8 = &.{},
     allowed_prefixes: []const []const u8 = &.{}, // empty = allow all; non-empty = every mutating node must match
     shadow_mode: bool = false,
@@ -94,6 +98,7 @@ pub const GraphPlan = struct {
     items: []PlannedNode,
     dirty_node_ids: [][]const u8,
     touched_accounts: [][]const u8,
+    existing_tracked_count: usize = 0,
     refreshed_count: usize,
     local_eval_ns: i64,
 
@@ -257,6 +262,14 @@ pub const GraphPlan = struct {
         }
         if (policy.max_replaces) |mr| {
             if (self.replaceCount() > mr) return error.MaxReplacesExceeded;
+        }
+        if (policy.max_delete_ratio_pct) |max_pct| {
+            if (self.existing_tracked_count >= 3) {
+                const destructive = self.deleteCount() + self.replaceCount();
+                if (destructive * 100 > self.existing_tracked_count * @as(usize, max_pct)) {
+                    return error.CatastrophicDeleteRatioExceeded;
+                }
+            }
         }
         for (self.items) |item| {
             if (!item.action.isMutation()) continue;
@@ -842,12 +855,18 @@ pub fn planGraph(
         try touched_accounts.append(alloc, try alloc.dupe(u8, acc.*));
     }
 
+    var existing_tracked: usize = 0;
+    for (existing_nodes) |n| {
+        if (n.live_state_json != null) existing_tracked += 1;
+    }
+
     const end_ns = Io.Clock.awake.now(io).nanoseconds;
     const plan = GraphPlan{
         .alloc = alloc,
         .items = try planned_items.toOwnedSlice(alloc),
         .dirty_node_ids = try dirty_ids.toOwnedSlice(alloc),
         .touched_accounts = try touched_accounts.toOwnedSlice(alloc),
+        .existing_tracked_count = existing_tracked,
         .refreshed_count = refreshed_count,
         .local_eval_ns = @intCast(end_ns - start_ns),
     };
