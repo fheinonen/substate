@@ -162,34 +162,72 @@ pub fn formatPrometheus(alloc: Allocator, m: RunMetrics) ![]u8 {
 }
 
 /// Writes SLI metrics to `path`.
-/// - Paths ending in `.prom` are overwritten with Prometheus text exposition format.
-/// - All other paths (e.g. `.jsonl`) receive an appended JSONL line.
+/// - Paths ending in `.prom` are written to a sibling temp file and atomically renamed into place
+///   so a Prometheus textfile collector never scrapes a partially written or truncated file.
+/// - All other paths (e.g. `.jsonl`) are opened with `O_APPEND` so concurrent runs append lines
+///   without racing on file length or overwriting each other.
 pub fn writeMetrics(alloc: Allocator, io: Io, path: []const u8, m: RunMetrics) !void {
     if (std.mem.endsWith(u8, path, ".prom")) {
         const body = try formatPrometheus(alloc, m);
         defer alloc.free(body);
-        try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = body });
+
+        const ts = Io.Clock.real.now(io).nanoseconds;
+        const tid = std.Thread.getCurrentId();
+        const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp.{d}.{d}", .{ path, tid, ts });
+        defer alloc.free(tmp_path);
+
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = tmp_path, .data = body });
+        errdefer Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+        try Io.Dir.cwd().rename(tmp_path, Io.Dir.cwd(), path, io);
         return;
     }
 
     const line = try formatJsonl(alloc, m);
     defer alloc.free(line);
 
-    var file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
-    defer file.close(io);
-    const end_pos = try file.length(io);
-    try file.writePositionalAll(io, line, end_pos);
+    if (@import("builtin").os.tag == .windows) {
+        var file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
+        defer file.close(io);
+        const end_pos = try file.length(io);
+        try file.writePositionalAll(io, line, end_pos);
+        return;
+    }
+
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+
+    const flags = std.c.O{
+        .ACCMODE = .WRONLY,
+        .CREAT = true,
+        .APPEND = true,
+    };
+    const fd = std.c.open(path_z.ptr, flags, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return error.MetricsOpenFailed;
+    defer _ = std.c.close(fd);
+
+    var written: usize = 0;
+    while (written < line.len) {
+        const rc = std.c.write(fd, line.ptr + written, line.len - written);
+        if (rc < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return error.MetricsWriteFailed;
+        }
+        if (rc == 0) return error.MetricsWriteFailed;
+        written += @intCast(rc);
+    }
 }
 
-test "writeMetrics formats append-only JSONL and Prometheus text exposition cleanly" {
+test "writeMetrics formats concurrent O_APPEND JSONL and atomic-rename Prometheus exposition cleanly" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
     const ts = Io.Clock.real.now(io).nanoseconds;
     const jsonl_path = try std.fmt.allocPrint(alloc, "/tmp/substate-metrics-{d}.jsonl", .{ts});
     defer alloc.free(jsonl_path);
+    defer Io.Dir.cwd().deleteFile(io, jsonl_path) catch {};
     const prom_path = try std.fmt.allocPrint(alloc, "/tmp/substate-metrics-{d}.prom", .{ts});
     defer alloc.free(prom_path);
+    defer Io.Dir.cwd().deleteFile(io, prom_path) catch {};
 
     const m1 = RunMetrics{
         .timestamp = 1700000000,
@@ -220,24 +258,70 @@ test "writeMetrics formats append-only JSONL and Prometheus text exposition clea
     try writeMetrics(alloc, io, jsonl_path, m1);
     try writeMetrics(alloc, io, jsonl_path, m2);
 
+    // Concurrent O_APPEND stress test: 6 threads appending simultaneously must never overwrite each other.
+    const WorkerCtx = struct {
+        alloc: Allocator,
+        io: Io,
+        path: []const u8,
+        idx: usize,
+        failed: *std.atomic.Value(bool),
+
+        fn run(c: @This()) void {
+            var rid_buf: [32]u8 = undefined;
+            const rid = std.fmt.bufPrint(&rid_buf, "concurrent-{d}", .{c.idx}) catch return;
+            writeMetrics(c.alloc, c.io, c.path, .{
+                .timestamp = 1700000020 + @as(i64, @intCast(c.idx)),
+                .command = "apply",
+                .run_id = rid,
+                .outcome = "success",
+                .duration_ms = 5,
+            }) catch {
+                c.failed.store(true, .release);
+            };
+        }
+    };
+    var any_failed = std.atomic.Value(bool).init(false);
+    var threads: [6]std.Thread = undefined;
+    for (&threads, 0..) |*t, idx| {
+        t.* = try std.Thread.spawn(.{}, WorkerCtx.run, .{WorkerCtx{
+            .alloc = alloc,
+            .io = io,
+            .path = jsonl_path,
+            .idx = idx,
+            .failed = &any_failed,
+        }});
+    }
+    for (&threads) |t| t.join();
+    try std.testing.expect(!any_failed.load(.acquire));
+
     const jsonl_bytes = try Io.Dir.cwd().readFileAlloc(io, jsonl_path, alloc, .limited(1024 * 1024));
     defer alloc.free(jsonl_bytes);
 
-    var lines_it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, jsonl_bytes, "\n"), '\n');
-    const l1 = lines_it.next().?;
-    const l2 = lines_it.next().?;
-    try std.testing.expect(lines_it.next() == null);
-
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const p1 = try std.json.parseFromSlice(std.json.Value, arena.allocator(), l1, .{});
-    try std.testing.expectEqualStrings("plan", p1.value.object.get("command").?.string);
-    try std.testing.expectEqual(@as(i64, 42), p1.value.object.get("duration_ms").?.integer);
 
-    const p2 = try std.json.parseFromSlice(std.json.Value, arena.allocator(), l2, .{});
-    try std.testing.expectEqualStrings("error", p2.value.object.get("outcome").?.string);
-    try std.testing.expectEqualStrings("CircuitBreakerTripped", p2.value.object.get("error").?.string);
+    var lines_it = std.mem.splitScalar(u8, std.mem.trimEnd(u8, jsonl_bytes, "\n"), '\n');
+    var line_count: usize = 0;
+    var saw_plan = false;
+    var saw_err = false;
+    while (lines_it.next()) |line| {
+        line_count += 1;
+        const p = try std.json.parseFromSlice(std.json.Value, arena.allocator(), line, .{});
+        const cmd = p.value.object.get("command").?.string;
+        if (std.mem.eql(u8, cmd, "plan")) {
+            saw_plan = true;
+            try std.testing.expectEqual(@as(i64, 42), p.value.object.get("duration_ms").?.integer);
+        }
+        if (p.value.object.get("error")) |ev| {
+            if (std.mem.eql(u8, ev.string, "CircuitBreakerTripped")) saw_err = true;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 8), line_count);
+    try std.testing.expect(saw_plan);
+    try std.testing.expect(saw_err);
 
+    // Atomic-rename Prometheus textfile write + overwrite.
+    try writeMetrics(alloc, io, prom_path, m1);
     try writeMetrics(alloc, io, prom_path, m2);
     const prom_bytes = try Io.Dir.cwd().readFileAlloc(io, prom_path, alloc, .limited(1024 * 1024));
     defer alloc.free(prom_bytes);

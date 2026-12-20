@@ -470,7 +470,12 @@ pub const PostgresStore = struct {
     }
 
     fn releaseConn(self: *PostgresStore, conn: *PgConn, healthy: bool) void {
-        if (!healthy) {
+        // Never return a broken or mid-transaction (PQTRANS_INTRANS / PQTRANS_INERROR / PQTRANS_ACTIVE)
+        // connection to the idle pool; closing it rolls back any uncommitted server-side transaction.
+        const reusable = healthy and
+            !conn.isConnBroken() and
+            pq.PQtransactionStatus(conn.raw) == pq.PQTRANS_IDLE;
+        if (!reusable) {
             conn.deinit();
             self.alloc.destroy(conn);
             self.pool_mu.lockUncancelable(self.io);
@@ -2004,4 +2009,25 @@ test "PostgresStore live integration (gated on SUBSTATE_TEST_PG_URL)" {
     try store_b.releaseLease("pg-run-b");
     try store_b.releaseLease("pg-run-b2");
     try std.testing.expect(!(try store_b.hasActiveLeases(1040)));
+
+    // 7. Pool hygiene: releasing a connection left mid-transaction (PQTRANS_INTRANS, e.g. after OOM)
+    //    MUST discard it rather than returning it to idle_conns so the next BEGIN never fails.
+    {
+        var dirty = try pg_a.acquirePooled();
+        var rb = try dirty.execSimple("BEGIN");
+        defer rb.deinit();
+        try std.testing.expect(rb.isOk());
+        try std.testing.expectEqual(@as(c_uint, pq.PQTRANS_INTRANS), pq.PQtransactionStatus(dirty.conn.raw));
+        dirty.release();
+
+        var fresh = try pg_a.acquirePooled();
+        defer fresh.release();
+        try std.testing.expectEqual(@as(c_uint, pq.PQTRANS_IDLE), pq.PQtransactionStatus(fresh.conn.raw));
+        var rb2 = try fresh.execSimple("BEGIN");
+        defer rb2.deinit();
+        try std.testing.expect(rb2.isOk());
+        var rc2 = try fresh.execSimple("COMMIT");
+        defer rc2.deinit();
+        try std.testing.expect(rc2.isOk());
+    }
 }

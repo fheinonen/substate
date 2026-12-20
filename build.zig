@@ -35,8 +35,44 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    libpq_tc.addSystemIncludePath(.{ .cwd_relative = "/usr/include/postgresql" });
     const libpq_mod = libpq_tc.createModule();
+    var pg_inc_code: u8 = 0;
+    if (b.runAllowFail(&.{ "pg_config", "--includedir" }, &pg_inc_code, .ignore)) |raw_inc| {
+        const inc_dir = std.mem.trim(u8, raw_inc, " \r\n\t");
+        if (inc_dir.len > 0) {
+            libpq_tc.addSystemIncludePath(.{ .cwd_relative = inc_dir });
+        }
+    } else |_| {}
+    var pg_lib_code: u8 = 0;
+    if (b.runAllowFail(&.{ "pg_config", "--libdir" }, &pg_lib_code, .ignore)) |raw_lib| {
+        const lib_dir = std.mem.trim(u8, raw_lib, " \r\n\t");
+        if (lib_dir.len > 0) {
+            libpq_mod.addLibraryPath(.{ .cwd_relative = lib_dir });
+        }
+    } else |_| {}
+    for ([_][]const u8{
+        "/usr/include/postgresql",
+        "/opt/homebrew/opt/libpq/include",
+        "/opt/homebrew/include",
+        "/usr/local/opt/libpq/include",
+        "/usr/local/include",
+        "/usr/include",
+    }) |fallback_inc| {
+        if (std.Io.Dir.cwd().openDir(b.graph.io, fallback_inc, .{})) |d| {
+            d.close(b.graph.io);
+            libpq_tc.addSystemIncludePath(.{ .cwd_relative = fallback_inc });
+        } else |_| {}
+    }
+    for ([_][]const u8{
+        "/opt/homebrew/opt/libpq/lib",
+        "/opt/homebrew/lib",
+        "/usr/local/opt/libpq/lib",
+    }) |fallback_lib| {
+        if (std.Io.Dir.cwd().openDir(b.graph.io, fallback_lib, .{})) |d| {
+            d.close(b.graph.io);
+            libpq_mod.addLibraryPath(.{ .cwd_relative = fallback_lib });
+        } else |_| {}
+    }
     libpq_mod.linkSystemLibrary("pq", .{});
     libpq_mod.link_libc = true;
 
