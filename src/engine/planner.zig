@@ -549,6 +549,30 @@ pub fn planGraph(
                     action = .CREATE;
                 } else if (requires_replace.len > 0) {
                     action = .REPLACE;
+                    // Match Terraform Core: compute a fresh create plan (prior=null) so computed
+                    // attributes (id, arn, etc.) become $unknown and cascade to downstream dependents.
+                    var create_pres = try pm.client.resourcePlan(.{
+                        .provider_key = spec.provider_key,
+                        .type_name = spec.type_name,
+                        .prior_state_json = null,
+                        .config_json = resolved_cfg,
+                        .prior_private_b64 = null,
+                        .prior_identity_json = null,
+                    });
+                    defer create_pres.deinit();
+                    if (!create_pres.has_error_diag and create_pres.planned_state_json != null) {
+                        if (planned_state) |old_ps| alloc.free(old_ps);
+                        planned_state = try alloc.dupe(u8, create_pres.planned_state_json.?);
+                    }
+                    // Preserve prior private/identity for destroying the old resource in Phase 1.
+                    if (prior_private) |pp| {
+                        if (planned_priv) |old_pp| alloc.free(old_pp);
+                        planned_priv = try alloc.dupe(u8, pp);
+                    }
+                    if (prior_identity) |pi| {
+                        if (planned_id) |old_pi| alloc.free(old_pi);
+                        planned_id = try alloc.dupe(u8, pi);
+                    }
                 } else if (planned_state) |ps| {
                     if (!ir_mod.jsonEqual(alloc, prior_state.?, ps) or ir_mod.containsUnknown(alloc, ps)) {
                         action = .UPDATE;

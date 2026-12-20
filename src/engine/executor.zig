@@ -261,16 +261,22 @@ pub fn applyPlan(
         }
     }
 
-    // Separate creates/updates/replaces from deletes so deletes run in reverse DAG order.
+    // Phase 1 (Reverse-DAG): pure DELETE nodes + old instances of REPLACE nodes.
+    // Phase 2 (Forward-DAG): CREATE, UPDATE, and the fresh recreate-half of REPLACE nodes.
+    var pre_destroy_ids: std.ArrayList([]const u8) = .empty;
+    defer pre_destroy_ids.deinit(alloc);
     var forward_ids: std.ArrayList([]const u8) = .empty;
     defer forward_ids.deinit(alloc);
-    var delete_ids: std.ArrayList([]const u8) = .empty;
-    defer delete_ids.deinit(alloc);
 
     for (mutating_ids.items) |nid| {
         const pn = mutating_map.get(nid).?;
         if (pn.action == .DELETE) {
-            try delete_ids.append(alloc, nid);
+            try pre_destroy_ids.append(alloc, nid);
+        } else if (pn.action == .REPLACE) {
+            if (pn.prior_state_json != null) {
+                try pre_destroy_ids.append(alloc, nid);
+            }
+            try forward_ids.append(alloc, nid);
         } else {
             try forward_ids.append(alloc, nid);
         }
@@ -295,6 +301,100 @@ pub fn applyPlan(
         replaced: std.atomic.Value(usize) = .init(0),
         deleted: std.atomic.Value(usize) = .init(0),
 
+        /// Phase 1 worker: destroys pure DELETE nodes and old cloud instances of REPLACE nodes
+        /// in reverse topological order so dependents are always deleted before dependencies.
+        fn destroyPhaseNode(task: scheduler.AdaptiveScheduler.Task) !void {
+            const self: *@This() = @ptrCast(@alignCast(task.ctx));
+            const pn = self.mutating_map.get(task.id).?;
+            if (pn.prior_state_json == null) return;
+
+            _ = try self.providers.ensureOpen(pn.provider_key);
+
+            const seq = self.intent_seq.fetchAdd(1, .monotonic);
+            const intent_id = try std.fmt.allocPrint(self.alloc, "{s}-del-{d}", .{ self.opts.run_id, seq });
+            defer self.alloc.free(intent_id);
+
+            // Plan destroy to obtain provider-validated destroy private/identity bytes.
+            var del_priv: ?[]const u8 = if (pn.planned_private_b64) |pp| try self.alloc.dupe(u8, pp) else null;
+            defer if (del_priv) |s| self.alloc.free(s);
+            var del_id: ?[]const u8 = if (pn.planned_identity_json) |pi| try self.alloc.dupe(u8, pi) else null;
+            defer if (del_id) |s| self.alloc.free(s);
+
+            var pres = try self.providers.client.resourcePlan(.{
+                .provider_key = pn.provider_key,
+                .type_name = pn.type_name,
+                .prior_state_json = pn.prior_state_json,
+                .config_json = null,
+                .prior_private_b64 = pn.planned_private_b64,
+                .prior_identity_json = pn.planned_identity_json,
+            });
+            defer pres.deinit();
+            if (pres.has_error_diag) return error.ProviderDiagnosticError;
+            if (pres.planned_private_b64) |pp| {
+                if (del_priv) |old| self.alloc.free(old);
+                del_priv = try self.alloc.dupe(u8, pp);
+            }
+            if (pres.planned_identity_json) |pi| {
+                if (del_id) |old| self.alloc.free(old);
+                del_id = try self.alloc.dupe(u8, pi);
+            }
+
+            try self.store.beginApplyIntent(
+                intent_id,
+                self.opts.run_id,
+                pn.node_id,
+                self.fencing_token,
+                .DELETE,
+                null,
+                nowUnixSeconds(self.io),
+            );
+
+            if (self.opts.on_before_apply) |hook| {
+                try hook(pn.node_id, self.fencing_token, self.opts.hook_ctx);
+            }
+
+            var del_res = try self.providers.client.resourceApply(.{
+                .provider_key = pn.provider_key,
+                .type_name = pn.type_name,
+                .prior_state_json = pn.prior_state_json,
+                .planned_state_json = null,
+                .config_json = null,
+                .planned_private_b64 = del_priv,
+                .planned_identity_json = del_id,
+            });
+            defer del_res.deinit();
+            if (del_res.has_error_diag) return error.ProviderDiagnosticError;
+
+            if (self.opts.on_before_commit) |hook| {
+                try hook(pn.node_id, self.fencing_token, self.opts.hook_ctx);
+            }
+
+            // Persist live_state_json = null so a crash between destroy and recreate recovers cleanly.
+            try self.store.commitApplyIntent(
+                intent_id,
+                pn.node_id,
+                self.fencing_token,
+                null,
+                null,
+                del_res.private_b64,
+                del_res.new_identity_json,
+                pn.schema_version,
+                nowUnixSeconds(self.io),
+            );
+
+            self.live_mu.lockUncancelable(self.io);
+            if (self.live_states.fetchRemove(pn.node_id)) |old| {
+                self.alloc.free(old.value);
+            }
+            self.live_mu.unlock(self.io);
+
+            if (pn.action == .DELETE) {
+                _ = self.deleted.fetchAdd(1, .monotonic);
+            }
+        }
+
+        /// Phase 2 worker: executes CREATE, UPDATE, and the fresh recreate-half of REPLACE nodes
+        /// in forward topological order.
         fn executeNode(task: scheduler.AdaptiveScheduler.Task) !void {
             const self: *@This() = @ptrCast(@alignCast(task.ctx));
             const pn = self.mutating_map.get(task.id).?;
@@ -327,17 +427,16 @@ pub fn applyPlan(
                 }
             }
 
-            // Re-plan if config previously contained $unknown or if we are executing REPLACE/DELETE.
+            // Re-plan if config previously contained $unknown or if we are recreating a REPLACE node.
             var planned_state: ?[]const u8 = if (pn.planned_state_json) |ps| try self.alloc.dupe(u8, ps) else null;
             defer if (planned_state) |s| self.alloc.free(s);
-            var planned_priv: ?[]const u8 = if (pn.planned_private_b64) |pp| try self.alloc.dupe(u8, pp) else null;
+            var planned_priv: ?[]const u8 = if (pn.action == .REPLACE) null else if (pn.planned_private_b64) |pp| try self.alloc.dupe(u8, pp) else null;
             defer if (planned_priv) |s| self.alloc.free(s);
-            var planned_id: ?[]const u8 = if (pn.planned_identity_json) |pi| try self.alloc.dupe(u8, pi) else null;
+            var planned_id: ?[]const u8 = if (pn.action == .REPLACE) null else if (pn.planned_identity_json) |pi| try self.alloc.dupe(u8, pi) else null;
             defer if (planned_id) |s| self.alloc.free(s);
             var schema_ver = pn.schema_version;
 
-            const needs_replan = (pn.action == .DELETE) or
-                (pn.action == .REPLACE) or
+            const needs_replan = (pn.action == .REPLACE) or
                 (pn.resolved_config_json != null and ir_mod.containsUnknown(self.alloc, pn.resolved_config_json.?)) or
                 (planned_state != null and ir_mod.containsUnknown(self.alloc, planned_state.?));
 
@@ -382,20 +481,7 @@ pub fn applyPlan(
             }
 
             // STEP 2 (Apply): Single cloud resource mutation via tfshim.
-            if (pn.action == .REPLACE and pn.prior_state_json != null) {
-                var del_res = try self.providers.client.resourceApply(.{
-                    .provider_key = pn.provider_key,
-                    .type_name = pn.type_name,
-                    .prior_state_json = pn.prior_state_json,
-                    .planned_state_json = null,
-                    .config_json = null,
-                    .planned_private_b64 = pn.planned_private_b64,
-                    .planned_identity_json = pn.planned_identity_json,
-                });
-                defer del_res.deinit();
-                if (del_res.has_error_diag) return error.ProviderDiagnosticError;
-            }
-
+            // (For REPLACE, the old resource was already destroyed in Phase 1 reverse-DAG waves.)
             var ares = try self.providers.client.resourceApply(.{
                 .provider_key = pn.provider_key,
                 .type_name = pn.type_name,
@@ -463,7 +549,41 @@ pub fn applyPlan(
         .mutating_map = &mutating_map,
     };
 
-    // Execute forward mutations in parallel DAG waves.
+    // Phase 1: Execute pure DELETEs and old-instance destroys for REPLACEs in reverse DAG waves.
+    if (pre_destroy_ids.items.len > 0) {
+        const stored_edges = try store.listEdges(alloc);
+        defer {
+            for (stored_edges) |*e| e.deinit(alloc);
+            alloc.free(stored_edges);
+        }
+        var rev_edges: std.ArrayList(dag.Edge) = .empty;
+        defer rev_edges.deinit(alloc);
+        for (stored_edges) |e| {
+            try rev_edges.append(alloc, .{ .from = e.to_node_id, .to = e.from_node_id });
+        }
+        const del_waves = try dag.computeWaves(alloc, pre_destroy_ids.items, rev_edges.items);
+        defer {
+            for (del_waves) |w| alloc.free(w);
+            alloc.free(del_waves);
+        }
+
+        for (del_waves) |wave| {
+            const tasks = try alloc.alloc(scheduler.AdaptiveScheduler.Task, wave.len);
+            defer alloc.free(tasks);
+            for (wave, 0..) |nid, i| {
+                const pn = mutating_map.get(nid).?;
+                tasks[i] = .{
+                    .id = nid,
+                    .account_id = pn.account_id,
+                    .type_name = pn.type_name,
+                    .ctx = &exec_ctx,
+                };
+            }
+            try sched.runBatch(tasks, ExecCtx.destroyPhaseNode);
+        }
+    }
+
+    // Phase 2: Execute CREATE, UPDATE, and fresh recreate-half of REPLACEs in forward DAG waves.
     if (forward_ids.items.len > 0) {
         var fwd_edges: std.ArrayList(dag.Edge) = .empty;
         defer fwd_edges.deinit(alloc);
@@ -477,40 +597,6 @@ pub fn applyPlan(
         }
 
         for (waves) |wave| {
-            const tasks = try alloc.alloc(scheduler.AdaptiveScheduler.Task, wave.len);
-            defer alloc.free(tasks);
-            for (wave, 0..) |nid, i| {
-                const pn = mutating_map.get(nid).?;
-                tasks[i] = .{
-                    .id = nid,
-                    .account_id = pn.account_id,
-                    .type_name = pn.type_name,
-                    .ctx = &exec_ctx,
-                };
-            }
-            try sched.runBatch(tasks, ExecCtx.executeNode);
-        }
-    }
-
-    // Execute deletes in reverse topological order waves.
-    if (delete_ids.items.len > 0) {
-        const stored_edges = try store.listEdges(alloc);
-        defer {
-            for (stored_edges) |*e| e.deinit(alloc);
-            alloc.free(stored_edges);
-        }
-        var rev_edges: std.ArrayList(dag.Edge) = .empty;
-        defer rev_edges.deinit(alloc);
-        for (stored_edges) |e| {
-            try rev_edges.append(alloc, .{ .from = e.to_node_id, .to = e.from_node_id });
-        }
-        const del_waves = try dag.computeWaves(alloc, delete_ids.items, rev_edges.items);
-        defer {
-            for (del_waves) |w| alloc.free(w);
-            alloc.free(del_waves);
-        }
-
-        for (del_waves) |wave| {
             const tasks = try alloc.alloc(scheduler.AdaptiveScheduler.Task, wave.len);
             defer alloc.free(tasks);
             for (wave, 0..) |nid, i| {

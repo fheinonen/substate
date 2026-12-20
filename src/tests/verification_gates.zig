@@ -665,3 +665,187 @@ test "Phase 4 Guardrails & Phase 5 Scale Gate: 1,050-node plan < 2s refreshing o
         destroy_plan.enforcePolicy(.{ .protected_types = &.{"aws_s3_bucket"} }),
     );
 }
+
+// ============================================================================
+// Verification Gate 5: Complex Drift (Out-of-Band Deletion) + Cascading REPLACE
+// + Surgical IR Removal in a single apply
+// ============================================================================
+test "Verification Gate 5: Out-of-band deletion recreation, cascading ForceNew REPLACE, and surgical DELETE" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_path);
+
+    const db_path = try std.fmt.allocPrint(alloc, "{s}/gate5.db", .{tmp_path});
+    defer alloc.free(db_path);
+    const cloud_file = try std.fmt.allocPrint(alloc, "{s}/cloud.json", .{tmp_path});
+    defer alloc.free(cloud_file);
+
+    const sqlite = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const shim = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer shim.deinit();
+
+    const ir_v1_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "args": ["-protocol", "5"],
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{
+        \\      "id": "net/vpc", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_vpc", "config": {{ "cidr_block": "10.55.0.0/16" }}
+        \\    }},
+        \\    {{
+        \\      "id": "net/subnet", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_subnet",
+        \\      "config": {{ "vpc_id": {{ "$ref": "net/vpc", "attr": "id" }}, "cidr_block": "10.55.1.0/24" }}
+        \\    }},
+        \\    {{
+        \\      "id": "net/rt", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_route_table",
+        \\      "config": {{ "vpc_id": {{ "$ref": "net/vpc", "attr": "id" }} }}
+        \\    }},
+        \\    {{
+        \\      "id": "net/rta", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_route_table_association",
+        \\      "config": {{
+        \\        "subnet_id": {{ "$ref": "net/subnet", "attr": "id" }},
+        \\        "route_table_id": {{ "$ref": "net/rt", "attr": "id" }}
+        \\      }}
+        \\    }},
+        \\    {{
+        \\      "id": "app/bucket/drift", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_s3_bucket",
+        \\      "config": {{ "bucket": "gate5-deleted-oob", "tags": {{ "env": "v1" }} }}
+        \\    }},
+        \\    {{
+        \\      "id": "app/bucket/remove", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_s3_bucket",
+        \\      "config": {{ "bucket": "gate5-removed-in-v2", "tags": {{ "env": "v1" }} }}
+        \\    }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_file });
+    defer alloc.free(ir_v1_json);
+
+    var ir_v1 = try ir_mod.parseGraphIR(alloc, ir_v1_json);
+    defer ir_v1.deinit();
+
+    var pm1 = planner.ProviderManager.init(alloc, io, shim, &ir_v1, null);
+    defer pm1.deinit();
+
+    var p1 = try planner.planGraph(alloc, io, store, &pm1, &ir_v1, .{});
+    defer p1.deinit();
+    const s1 = try executor.applyPlan(alloc, io, store, &pm1, &ir_v1, &p1, .{ .run_id = "gate5-v1" });
+    try std.testing.expectEqual(@as(usize, 6), s1.created);
+
+    // 1. Out-of-band cloud deletion: delete "gate5-deleted-oob" directly from cloud_file!
+    {
+        const raw = try Io.Dir.cwd().readFileAlloc(io, cloud_file, alloc, .limited(8 * 1024 * 1024));
+        defer alloc.free(raw);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer parsed.deinit();
+        var root_obj = &parsed.value.object;
+        var key_to_rm: ?[]const u8 = null;
+        var it = root_obj.iterator();
+        while (it.next()) |e| {
+            if (std.mem.indexOf(u8, e.key_ptr.*, "gate5-deleted-oob") != null) {
+                key_to_rm = e.key_ptr.*;
+                break;
+            }
+        }
+        try std.testing.expect(key_to_rm != null);
+        _ = root_obj.orderedRemove(key_to_rm.?);
+        const updated = try ir_mod.stringifyValue(alloc, parsed.value);
+        defer alloc.free(updated);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = cloud_file, .data = updated });
+    }
+
+    // Observer must detect out-of-band deletion (live_state_json -> null, status -> DRIFTED).
+    const obs_res = try observer.runObserveSweep(alloc, io, store, &pm1, .{});
+    try std.testing.expectEqual(@as(usize, 1), obs_res.drifted);
+
+    var p_oob = try planner.planGraph(alloc, io, store, &pm1, &ir_v1, .{});
+    defer p_oob.deinit();
+    try std.testing.expectEqual(@as(usize, 1), p_oob.mutationCount());
+    try std.testing.expectEqual(@as(usize, 1), p_oob.driftCount());
+    const s_oob = try executor.applyPlan(alloc, io, store, &pm1, &ir_v1, &p_oob, .{ .run_id = "gate5-oob" });
+    try std.testing.expectEqual(@as(usize, 1), s_oob.created);
+
+    // 2. Multi-version IR evolution (v1 -> v2):
+    //    - net/subnet CIDR changed -> ForceNew REPLACE cascading to net/rta (REPLACE x2)
+    //    - app/bucket/drift tags updated in-place (UPDATE x1)
+    //    - app/bucket/remove omitted from IR -> surgical DELETE (DELETE x1)
+    const ir_v2_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "args": ["-protocol", "5"],
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{
+        \\      "id": "net/vpc", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_vpc", "config": {{ "cidr_block": "10.55.0.0/16" }}
+        \\    }},
+        \\    {{
+        \\      "id": "net/subnet", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_subnet",
+        \\      "config": {{ "vpc_id": {{ "$ref": "net/vpc", "attr": "id" }}, "cidr_block": "10.55.2.0/24" }}
+        \\    }},
+        \\    {{
+        \\      "id": "net/rt", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_route_table",
+        \\      "config": {{ "vpc_id": {{ "$ref": "net/vpc", "attr": "id" }} }}
+        \\    }},
+        \\    {{
+        \\      "id": "net/rta", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_route_table_association",
+        \\      "config": {{
+        \\        "subnet_id": {{ "$ref": "net/subnet", "attr": "id" }},
+        \\        "route_table_id": {{ "$ref": "net/rt", "attr": "id" }}
+        \\      }}
+        \\    }},
+        \\    {{
+        \\      "id": "app/bucket/drift", "account_id": "111122223333", "region": "eu-north-1",
+        \\      "type": "aws_s3_bucket",
+        \\      "config": {{ "bucket": "gate5-deleted-oob", "tags": {{ "env": "v2" }} }}
+        \\    }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_file });
+    defer alloc.free(ir_v2_json);
+
+    var ir_v2 = try ir_mod.parseGraphIR(alloc, ir_v2_json);
+    defer ir_v2.deinit();
+
+    var pm2 = planner.ProviderManager.init(alloc, io, shim, &ir_v2, null);
+    defer pm2.deinit();
+
+    var p2 = try planner.planGraph(alloc, io, store, &pm2, &ir_v2, .{});
+    defer p2.deinit();
+    const s2 = try executor.applyPlan(alloc, io, store, &pm2, &ir_v2, &p2, .{ .run_id = "gate5-v2" });
+    try std.testing.expectEqual(@as(usize, 2), s2.replaced);
+    try std.testing.expectEqual(@as(usize, 1), s2.updated);
+    try std.testing.expectEqual(@as(usize, 1), s2.deleted);
+
+    // Final full refresh must be zero-diff!
+    var p_clean = try planner.planGraph(alloc, io, store, &pm2, &ir_v2, .{ .force_refresh = true });
+    defer p_clean.deinit();
+    try std.testing.expectEqual(@as(usize, 0), p_clean.mutationCount());
+    try std.testing.expectEqual(@as(usize, 0), p_clean.driftCount());
+}

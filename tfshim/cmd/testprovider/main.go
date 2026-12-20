@@ -436,7 +436,7 @@ func (c *coreBackend) plan(typeName string, priorVal, proposedVal tftypes.Value)
 		for attr := range spec.forceNew {
 			pv := priorMap[attr]
 			nv := propMap[attr]
-			if pv.IsKnown() && nv.IsKnown() && !pv.Equal(nv) {
+			if !nv.IsKnown() || (pv.IsKnown() && !pv.Equal(nv)) {
 				requiresReplace = append(requiresReplace, attr)
 			}
 		}

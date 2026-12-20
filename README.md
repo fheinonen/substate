@@ -80,15 +80,17 @@ AWS_PROFILE=<your-profile> ./scripts/aws-multi-account-e2e.sh      # 2-account S
 AWS_PROFILE=<your-profile> ./scripts/aws-tfstate-shadow-e2e.sh     # Real OpenTofu .tfstate v4 import & --shadow parity
 AWS_PROFILE=<your-profile> ./scripts/aws-spot-compute-e2e.sh       # Cheapest Spot nano EC2 + 1 GiB gp3 EBS lifecycle & drift
 AWS_PROFILE=<your-profile> ./scripts/aws-dsql-e2e.sh               # Amazon Aurora DSQL (Plugin Framework, $0 Free Tier) lifecycle & drift
-AWS_PROFILE=<your-profile> ./scripts/aws-always-free-stack-e2e.sh  # 14-resource 8-service Always-Free stack (DDB/Lambda/SNS/SQS/SSM/SFN/Cognito/CW)
-AWS_PROFILE=<your-profile> ./scripts/aws-cloudfront-e2e.sh         # CloudFront + OAC + S3 heavy nested-block test (major changes only; ~6-12m)
+AWS_PROFILE=<your-profile> ./scripts/aws-always-free-stack-e2e.sh       # 14-resource 8-service Always-Free stack (DDB/Lambda/SNS/SQS/SSM/SFN/Cognito/CW)
+AWS_PROFILE=<your-profile> ./scripts/aws-complex-drift-evolution-e2e.sh # 6 structural/security/delete drifts + v1->v2 cascading REPLACE & IR evolution
+AWS_PROFILE=<your-profile> ./scripts/aws-cloudfront-e2e.sh              # CloudFront + OAC + S3 heavy nested-block test (major changes only; ~6-12m)
 ```
 
 ## Verification Gates (`zig build test`)
 
-All four verification gates run automatically in `zig build test` (`src/tests/verification_gates.zig`):
+All five verification gates run automatically in `zig build test` (`src/tests/verification_gates.zig`):
 
 1. **Chaos Kill Test**: Sends `SIGKILL` to `substate` mid-apply on a 10-resource VPC dependency chain and kills `tfshim` between cloud apply and DB commit; verifies automatic `IN_FLIGHT` reconciliation and zero duplicate/orphaned resources.
 2. **Zombie Writer Test**: Expires Runner A's lease mid-apply, lets Runner B acquire the subgraph and commit, then confirms Runner A's stale commit is rejected by the monotonic fencing token.
 3. **Zero-Diff Parity Test**: Imports 204 live resources from fragmented `.tfstate` files across both Protocol v5 and Protocol v6 providers, asserts zero unintended diffs in `--shadow` mode, and catches an injected AWS Console tag mutation.
 4. **Throttle Resilience Test**: Fans out 50 concurrent operations across 10 accounts with one `(account, service)` bucket throttled and asserts unrelated accounts complete without stalling.
+5. **Complex Drift & Cascading Replace Gate**: Deletes a tracked resource out-of-band (verifying `observe` → `CREATE` recreation), then evolves the IR with a cascading `ForceNew` `REPLACE` (`aws_subnet` → `aws_route_table_association`), in-place `UPDATE`, and surgical IR removal (`DELETE`) in a single apply.
