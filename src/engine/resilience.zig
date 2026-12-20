@@ -112,7 +112,7 @@ pub fn buildRolloutWaves(
     var muts: std.ArrayList(*const planner.PlannedNode) = .empty;
     defer muts.deinit(alloc);
     for (plan.items) |*item| {
-        if (item.action.isMutation()) try muts.append(alloc, item);
+        if (item.action.isMutation() or item.deferred_data) try muts.append(alloc, item);
     }
     if (muts.items.len == 0) return try alloc.alloc(RolloutWave, 0);
 

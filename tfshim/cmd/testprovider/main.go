@@ -251,6 +251,12 @@ var orgDataAttrs = []attrDef{
 	{name: "roots", ty: tftypes.List{ElementType: orgRootElemType}, computed: true},
 }
 
+var externalEchoDataAttrs = []attrDef{
+	{name: "id", ty: tftypes.String, computed: true},
+	{name: "input", ty: tftypes.String, optional: true},
+	{name: "output", ty: tftypes.String, computed: true},
+}
+
 var providerAttrs = []attrDef{
 	{name: "region", ty: tftypes.String, optional: true},
 	{name: "account_id", ty: tftypes.String, optional: true},
@@ -619,20 +625,50 @@ func (c *coreBackend) read(typeName string, currentVal tftypes.Value) (tftypes.V
 	return goMapToTfVal(spec, found), priv, newID, nil
 }
 
-func (c *coreBackend) readData(typeName string) (tftypes.Value, error) {
-	if typeName != "aws_organizations_organization" {
-		return tftypes.Value{}, fmt.Errorf("unknown data source %s", typeName)
+func dataAttrsForType(typeName string) ([]attrDef, error) {
+	switch typeName {
+	case "aws_organizations_organization":
+		return orgDataAttrs, nil
+	case "external_echo":
+		return externalEchoDataAttrs, nil
+	default:
+		return nil, fmt.Errorf("unknown data source %s", typeName)
 	}
-	rootObj := tftypes.NewValue(orgRootElemType, map[string]tftypes.Value{
-		"id":   tftypes.NewValue(tftypes.String, "r-0001"),
-		"arn":  tftypes.NewValue(tftypes.String, "arn:aws:organizations::111122223333:root/o-example/r-0001"),
-		"name": tftypes.NewValue(tftypes.String, "Root"),
-	})
-	return tftypes.NewValue(objType(orgDataAttrs), map[string]tftypes.Value{
-		"id":    tftypes.NewValue(tftypes.String, "o-example"),
-		"arn":   tftypes.NewValue(tftypes.String, "arn:aws:organizations::111122223333:organization/o-example"),
-		"roots": tftypes.NewValue(tftypes.List{ElementType: orgRootElemType}, []tftypes.Value{rootObj}),
-	}), nil
+}
+
+func (c *coreBackend) readData(typeName string, cfg tftypes.Value) (tftypes.Value, tftypes.Type, error) {
+	switch typeName {
+	case "aws_organizations_organization":
+		rootObj := tftypes.NewValue(orgRootElemType, map[string]tftypes.Value{
+			"id":   tftypes.NewValue(tftypes.String, "r-0001"),
+			"arn":  tftypes.NewValue(tftypes.String, "arn:aws:organizations::111122223333:root/o-example/r-0001"),
+			"name": tftypes.NewValue(tftypes.String, "Root"),
+		})
+		ty := objType(orgDataAttrs)
+		return tftypes.NewValue(ty, map[string]tftypes.Value{
+			"id":    tftypes.NewValue(tftypes.String, "o-example"),
+			"arn":   tftypes.NewValue(tftypes.String, "arn:aws:organizations::111122223333:organization/o-example"),
+			"roots": tftypes.NewValue(tftypes.List{ElementType: orgRootElemType}, []tftypes.Value{rootObj}),
+		}), ty, nil
+	case "external_echo":
+		input := ""
+		if cfg.IsKnown() && !cfg.IsNull() {
+			var m map[string]tftypes.Value
+			if err := cfg.As(&m); err == nil {
+				if iv, ok := m["input"]; ok && iv.IsKnown() && !iv.IsNull() {
+					_ = iv.As(&input)
+				}
+			}
+		}
+		ty := objType(externalEchoDataAttrs)
+		return tftypes.NewValue(ty, map[string]tftypes.Value{
+			"id":     tftypes.NewValue(tftypes.String, "ext-"+input),
+			"input":  tftypes.NewValue(tftypes.String, input),
+			"output": tftypes.NewValue(tftypes.String, "echo:"+input),
+		}), ty, nil
+	default:
+		return tftypes.Value{}, nil, fmt.Errorf("unknown data source %s", typeName)
+	}
 }
 
 func hasAttr(spec resourceSpec, name string) bool {
@@ -656,8 +692,11 @@ func (p *providerV6) GetMetadata(ctx context.Context, req *tfprotov6.GetMetadata
 		res = append(res, tfprotov6.ResourceMetadata{TypeName: name})
 	}
 	return &tfprotov6.GetMetadataResponse{
-		Resources:   res,
-		DataSources: []tfprotov6.DataSourceMetadata{{TypeName: "aws_organizations_organization"}},
+		Resources: res,
+		DataSources: []tfprotov6.DataSourceMetadata{
+			{TypeName: "aws_organizations_organization"},
+			{TypeName: "external_echo"},
+		},
 	}, nil
 }
 
@@ -693,6 +732,10 @@ func (p *providerV6) GetProviderSchema(ctx context.Context, req *tfprotov6.GetPr
 			"aws_organizations_organization": {
 				Version: 0,
 				Block:   &tfprotov6.SchemaBlock{Attributes: v6Attrs(orgDataAttrs)},
+			},
+			"external_echo": {
+				Version: 0,
+				Block:   &tfprotov6.SchemaBlock{Attributes: v6Attrs(externalEchoDataAttrs)},
 			},
 		},
 	}, nil
@@ -870,11 +913,22 @@ func (p *providerV6) ValidateDataResourceConfig(ctx context.Context, req *tfprot
 }
 
 func (p *providerV6) ReadDataSource(ctx context.Context, req *tfprotov6.ReadDataSourceRequest) (*tfprotov6.ReadDataSourceResponse, error) {
-	val, err := p.core.readData(req.TypeName)
+	attrs, err := dataAttrsForType(req.TypeName)
 	if err != nil {
 		return nil, err
 	}
-	dv, err := tfprotov6.NewDynamicValue(objType(orgDataAttrs), val)
+	var cfg tftypes.Value
+	if req.Config != nil {
+		cfg, err = req.Config.Unmarshal(objType(attrs))
+		if err != nil {
+			return nil, err
+		}
+	}
+	val, ty, err := p.core.readData(req.TypeName, cfg)
+	if err != nil {
+		return nil, err
+	}
+	dv, err := tfprotov6.NewDynamicValue(ty, val)
 	if err != nil {
 		return nil, err
 	}
@@ -954,6 +1008,10 @@ func (p *providerV5) GetProviderSchema(ctx context.Context, req *tfprotov5.GetPr
 			"aws_organizations_organization": {
 				Version: 0,
 				Block:   &tfprotov5.SchemaBlock{Attributes: v5Attrs(orgDataAttrs)},
+			},
+			"external_echo": {
+				Version: 0,
+				Block:   &tfprotov5.SchemaBlock{Attributes: v5Attrs(externalEchoDataAttrs)},
 			},
 		},
 	}, nil
@@ -1115,11 +1173,22 @@ func (p *providerV5) ValidateDataSourceConfig(ctx context.Context, req *tfprotov
 }
 
 func (p *providerV5) ReadDataSource(ctx context.Context, req *tfprotov5.ReadDataSourceRequest) (*tfprotov5.ReadDataSourceResponse, error) {
-	val, err := p.core.readData(req.TypeName)
+	attrs, err := dataAttrsForType(req.TypeName)
 	if err != nil {
 		return nil, err
 	}
-	dv, err := tfprotov5.NewDynamicValue(objType(orgDataAttrs), val)
+	var cfg tftypes.Value
+	if req.Config != nil {
+		cfg, err = req.Config.Unmarshal(objType(attrs))
+		if err != nil {
+			return nil, err
+		}
+	}
+	val, ty, err := p.core.readData(req.TypeName, cfg)
+	if err != nil {
+		return nil, err
+	}
+	dv, err := tfprotov5.NewDynamicValue(ty, val)
 	if err != nil {
 		return nil, err
 	}

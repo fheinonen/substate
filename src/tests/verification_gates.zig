@@ -2348,4 +2348,173 @@ test "CLI native HCL2 compilation runs plan, apply, replay, and destroy directly
     try std.testing.expectEqual(@as(usize, 0), try countCloudResources(alloc, io, cloud_path));
 }
 
+test "Data source deferred read on $unknown, cached fast-path, config invalidation, and destroy skip" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const cloud_path = try std.fmt.allocPrint(alloc, "/tmp/substate-data-cloud-{d}.json", .{Io.Clock.awake.now(io).nanoseconds});
+    defer alloc.free(cloud_path);
+    defer Io.Dir.cwd().deleteFile(io, cloud_path) catch {};
+
+    const sqlite = try sqlite_mod.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const shim = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer shim.deinit();
+
+    // v1: aws_vpc.base (uncreated) -> data.external_echo.lookup (depends on base.id, deferred!) -> aws_s3_bucket.out
+    const ir_v1_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "args": ["--protocol=6"],
+        \\      "env": {{ "TESTPROVIDER_STATE_FILE": "{s}" }},
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{
+        \\      "id": "aws_vpc.base",
+        \\      "account_id": "111122223333",
+        \\      "region": "eu-north-1",
+        \\      "provider_key": "aws:111122223333",
+        \\      "type": "aws_vpc",
+        \\      "config": {{ "cidr_block": "10.77.0.0/16" }}
+        \\    }},
+        \\    {{
+        \\      "id": "data.external_echo.lookup",
+        \\      "kind": "data",
+        \\      "account_id": "111122223333",
+        \\      "region": "eu-north-1",
+        \\      "provider_key": "aws:111122223333",
+        \\      "type": "external_echo",
+        \\      "config": {{ "input": {{ "$ref": "aws_vpc.base", "attr": "id" }} }}
+        \\    }},
+        \\    {{
+        \\      "id": "aws_s3_bucket.out",
+        \\      "account_id": "111122223333",
+        \\      "region": "eu-north-1",
+        \\      "provider_key": "aws:111122223333",
+        \\      "type": "aws_s3_bucket",
+        \\      "config": {{
+        \\        "bucket": "data-deferred-demo",
+        \\        "tags": {{ "Echo": {{ "$ref": "data.external_echo.lookup", "attr": "output" }} }}
+        \\      }}
+        \\    }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_path });
+    defer alloc.free(ir_v1_json);
+
+    var ir1 = try ir_mod.parseGraphIR(alloc, ir_v1_json);
+    defer ir1.deinit();
+
+    var pm1 = planner.ProviderManager.init(alloc, io, shim, &ir1, null);
+    defer pm1.deinit();
+
+    // 1. Plan v1: data.external_echo.lookup MUST be deferred (not read with $unknown during plan!).
+    var plan1 = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{});
+    defer plan1.deinit();
+    try std.testing.expectEqual(@as(usize, 2), plan1.mutationCount());
+    var saw_deferred = false;
+    for (plan1.items) |item| {
+        if (std.mem.eql(u8, item.node_id, "data.external_echo.lookup")) {
+            try std.testing.expect(item.deferred_data);
+            try std.testing.expect(item.planned_state_json == null);
+            saw_deferred = true;
+        }
+    }
+    try std.testing.expect(saw_deferred);
+
+    // 2. Apply v1: executes aws_vpc.base -> deferred data.external_echo.lookup -> aws_s3_bucket.out!
+    const sum1 = try executor.applyPlan(alloc, io, store, &pm1, &ir1, &plan1, .{ .run_id = "data-v1" });
+    try std.testing.expectEqual(@as(usize, 2), sum1.created);
+
+    var bucket1 = (try store.getNode(alloc, "aws_s3_bucket.out")).?;
+    defer bucket1.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, bucket1.live_state_json.?, "echo:vpc-") != null);
+
+    // 3. Second plan on identical v1 hits 0-refresh local fast-path cache!
+    var plan1_cached = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{});
+    defer plan1_cached.deinit();
+    try std.testing.expectEqual(@as(usize, 0), plan1_cached.mutationCount());
+    try std.testing.expectEqual(@as(usize, 0), plan1_cached.refreshed_count);
+
+    // 4. v2: Change data.external_echo.lookup config input -> triggers re-read, output change marks
+    //    dirty_upstream, and downstream CLEAN aws_s3_bucket.out automatically plans UPDATE!
+    const ir_v2_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "args": ["--protocol=6"],
+        \\      "env": {{ "TESTPROVIDER_STATE_FILE": "{s}" }},
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{
+        \\      "id": "aws_vpc.base",
+        \\      "account_id": "111122223333",
+        \\      "region": "eu-north-1",
+        \\      "provider_key": "aws:111122223333",
+        \\      "type": "aws_vpc",
+        \\      "config": {{ "cidr_block": "10.77.0.0/16" }}
+        \\    }},
+        \\    {{
+        \\      "id": "data.external_echo.lookup",
+        \\      "kind": "data",
+        \\      "account_id": "111122223333",
+        \\      "region": "eu-north-1",
+        \\      "provider_key": "aws:111122223333",
+        \\      "type": "external_echo",
+        \\      "config": {{ "input": "manual-v2" }}
+        \\    }},
+        \\    {{
+        \\      "id": "aws_s3_bucket.out",
+        \\      "account_id": "111122223333",
+        \\      "region": "eu-north-1",
+        \\      "provider_key": "aws:111122223333",
+        \\      "type": "aws_s3_bucket",
+        \\      "config": {{
+        \\        "bucket": "data-deferred-demo",
+        \\        "tags": {{ "Echo": {{ "$ref": "data.external_echo.lookup", "attr": "output" }} }}
+        \\      }}
+        \\    }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_path });
+    defer alloc.free(ir_v2_json);
+
+    var ir2 = try ir_mod.parseGraphIR(alloc, ir_v2_json);
+    defer ir2.deinit();
+
+    var pm2 = planner.ProviderManager.init(alloc, io, shim, &ir2, null);
+    defer pm2.deinit();
+
+    var plan2 = try planner.planGraph(alloc, io, store, &pm2, &ir2, .{});
+    defer plan2.deinit();
+    try std.testing.expectEqual(@as(usize, 1), plan2.refreshed_count);
+    try std.testing.expectEqual(@as(usize, 1), plan2.mutationCount());
+
+    const sum2 = try executor.applyPlan(alloc, io, store, &pm2, &ir2, &plan2, .{ .run_id = "data-v2" });
+    try std.testing.expectEqual(@as(usize, 1), sum2.updated);
+
+    var bucket2 = (try store.getNode(alloc, "aws_s3_bucket.out")).?;
+    defer bucket2.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, bucket2.live_state_json.?, "echo:manual-v2") != null);
+
+    // 5. Destroy skips persisted read-only data node and deletes only the 2 managed resources!
+    var dplan = try planner.planGraph(alloc, io, store, &pm2, &ir2, .{ .destroy_all = true });
+    defer dplan.deinit();
+    try std.testing.expectEqual(@as(usize, 2), dplan.deleteCount());
+    const dsum = try executor.applyPlan(alloc, io, store, &pm2, &ir2, &dplan, .{ .run_id = "data-destroy" });
+    try std.testing.expectEqual(@as(usize, 2), dsum.deleted);
+}
+
+
 

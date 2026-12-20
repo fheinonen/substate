@@ -436,7 +436,7 @@ pub fn applyPlan(
     defer noop_candidate_ids.deinit(alloc);
 
     for (plan.items) |*item| {
-        if (item.action.isMutation()) {
+        if (item.action.isMutation() or item.deferred_data) {
             try mutating_map.put(alloc, item.node_id, item);
             try mutating_ids.append(alloc, item.node_id);
         } else if (item.kind == .resource) {
@@ -445,6 +445,9 @@ pub fn applyPlan(
                 try noop_candidates.append(alloc, item);
                 try noop_candidate_ids.append(alloc, item.node_id);
             }
+        } else if (item.kind == .data and item.raw_config_json != null and item.planned_state_json != null) {
+            try noop_candidates.append(alloc, item);
+            try noop_candidate_ids.append(alloc, item.node_id);
         }
     }
 
@@ -463,11 +466,16 @@ pub fn applyPlan(
         const seal_now = nowUnixSeconds(io);
 
         for (noop_candidates.items) |item| {
+            const target_live = if (item.kind == .data) item.planned_state_json.? else item.prior_state_json.?;
             const needs_seal = if (stored_by_id.get(item.node_id)) |st|
                 st.status != .IN_FLIGHT and
-                    (st.desired_config_json == null or !std.mem.eql(u8, st.desired_config_json.?, item.raw_config_json.?) or st.status != .CLEAN)
+                    (st.desired_config_json == null or
+                        !std.mem.eql(u8, st.desired_config_json.?, item.raw_config_json.?) or
+                        st.live_state_json == null or
+                        !std.mem.eql(u8, st.live_state_json.?, target_live) or
+                        st.status != .CLEAN)
             else
-                false;
+                item.kind == .data;
             if (needs_seal) {
                 try noop_to_seal.append(alloc, .{
                     .node_id = item.node_id,
@@ -477,7 +485,7 @@ pub fn applyPlan(
                     .type_name = item.type_name,
                     .schema_version = item.schema_version,
                     .desired_config_json = item.raw_config_json,
-                    .live_state_json = item.prior_state_json,
+                    .live_state_json = target_live,
                     .status = .CLEAN,
                     .last_observed_at = seal_now,
                 });
@@ -739,6 +747,46 @@ pub fn applyPlan(
             const pn = self.mutating_map.get(task.id).?;
 
             _ = try self.providers.ensureOpen(pn.provider_key);
+
+            // Deferred data source read (resolved against real live states produced by earlier waves).
+            if (pn.kind == .data) {
+                var resolved_data_cfg: []const u8 = undefined;
+                if (pn.raw_config_json) |raw_cfg| {
+                    self.live_mu.lockUncancelable(self.io);
+                    defer self.live_mu.unlock(self.io);
+                    resolved_data_cfg = try ir_mod.resolveConfigRefs(self.alloc, raw_cfg, self.live_states);
+                } else {
+                    resolved_data_cfg = try self.alloc.dupe(u8, pn.resolved_config_json orelse "{}");
+                }
+                defer self.alloc.free(resolved_data_cfg);
+
+                var dres = try self.providers.client.dataRead(.{
+                    .provider_key = pn.provider_key,
+                    .type_name = pn.type_name,
+                    .config_json = resolved_data_cfg,
+                });
+                defer dres.deinit();
+                if (dres.has_error_diag) return error.ProviderDiagnosticError;
+
+                try self.store.upsertNode(.{
+                    .node_id = pn.node_id,
+                    .account_id = pn.account_id,
+                    .region = pn.region,
+                    .provider_key = pn.provider_key,
+                    .type_name = pn.type_name,
+                    .schema_version = pn.schema_version,
+                    .desired_config_json = pn.raw_config_json,
+                    .live_state_json = dres.state_json,
+                    .status = .CLEAN,
+                    .last_observed_at = nowUnixSeconds(self.io),
+                });
+
+                self.live_mu.lockUncancelable(self.io);
+                defer self.live_mu.unlock(self.io);
+                if (self.live_states.fetchRemove(pn.node_id)) |old| self.alloc.free(old.value);
+                try self.live_states.put(self.alloc, pn.node_id, try self.alloc.dupe(u8, dres.state_json));
+                return;
+            }
 
             const seq = self.intent_seq.fetchAdd(1, .monotonic);
             const intent_id = try std.fmt.allocPrint(self.alloc, "{s}-{d}", .{ self.opts.run_id, seq });

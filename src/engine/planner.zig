@@ -68,6 +68,7 @@ pub const PlannedNode = struct {
     kind: ir_mod.NodeKind,
     action: PlanAction,
     drifted: bool = false,
+    deferred_data: bool = false,
     schema_version: i64 = 0,
     prior_state_json: ?[]const u8 = null,
     raw_config_json: ?[]const u8 = null,
@@ -562,47 +563,7 @@ pub fn planGraph(
                 }
             }
 
-            // Data source evaluation.
-            if (spec.kind == .data) {
-                var data_state: []const u8 = undefined;
-                if (providers) |pm| {
-                    if (opts.force_refresh or opts.shadow_mode or stored == null or stored.?.live_state_json == null or has_dirty_dep) {
-                        _ = try pm.ensureOpen(spec.provider_key);
-                        const resolved_cfg = try ir_mod.resolveConfigRefs(alloc, spec.config_json, &eval_states);
-                        defer alloc.free(resolved_cfg);
-                        var dres = try pm.client.dataRead(.{
-                            .provider_key = spec.provider_key,
-                            .type_name = spec.type_name,
-                            .config_json = resolved_cfg,
-                        });
-                        defer dres.deinit();
-                        if (dres.has_error_diag) return error.ProviderDiagnosticError;
-                        data_state = try alloc.dupe(u8, dres.state_json);
-                        refreshed_count += 1;
-                    } else {
-                        data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
-                    }
-                } else if (stored != null and stored.?.live_state_json != null) {
-                    data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
-                } else {
-                    data_state = try alloc.dupe(u8, "{}");
-                }
-
-                try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state));
-                try planned_items.append(alloc, .{
-                    .node_id = try alloc.dupe(u8, spec.id),
-                    .account_id = try alloc.dupe(u8, spec.account_id),
-                    .region = try alloc.dupe(u8, spec.region),
-                    .provider_key = try alloc.dupe(u8, spec.provider_key),
-                    .type_name = try alloc.dupe(u8, spec.type_name),
-                    .kind = .data,
-                    .action = .DATA_READ,
-                    .planned_state_json = data_state,
-                });
-                continue;
-            }
-
-            // Fast local path: raw string equality avoids JSON parsing for 99.9% of clean nodes!
+            // Fast local path check (shared by both data sources and managed resources).
             const config_unchanged = if (stored) |st|
                 if (st.desired_config_json) |prev_cfg|
                     std.mem.eql(u8, prev_cfg, spec.config_json) or ir_mod.jsonEqual(alloc, prev_cfg, spec.config_json)
@@ -613,6 +574,78 @@ pub fn planGraph(
 
             const is_stale = opts.max_age_sec > 0 and stored != null and
                 (stored.?.last_observed_at <= 0 or (plan_now_sec - stored.?.last_observed_at) > opts.max_age_sec);
+
+            // Data source evaluation:
+            // - Uses cached live_state_json on clean fast-path (0 ms, 0 provider/script invocations).
+            // - Re-reads on config change, staleness (--max-age), DRIFTED status, upstream dirtiness,
+            //   --refresh, --shadow, or missing prior state.
+            // - Defers data.read until apply when resolved config contains $unknown (upstream uncreated).
+            // - Marks dirty_upstream whenever output changes (or is deferred) so downstream resources re-plan.
+            if (spec.kind == .data) {
+                const needs_read = opts.force_refresh or opts.shadow_mode or stored == null or
+                    stored.?.live_state_json == null or stored.?.status != .CLEAN or
+                    !config_unchanged or is_stale or has_dirty_dep;
+
+                var data_state: ?[]const u8 = null;
+                var resolved_data_cfg: ?[]const u8 = null;
+                var deferred_data = false;
+
+                if (providers) |pm| {
+                    if (needs_read) {
+                        const rcfg = try ir_mod.resolveConfigRefs(alloc, spec.config_json, &eval_states);
+                        if (ir_mod.containsUnknown(alloc, rcfg)) {
+                            // Upstream attribute is unknown during plan -> defer data.read until apply!
+                            deferred_data = true;
+                            resolved_data_cfg = rcfg;
+                            try eval_states.put(alloc, nid, try alloc.dupe(u8, "{\"$unknown\":true}"));
+                            try dirty_upstream.put(alloc, nid, {});
+                        } else {
+                            resolved_data_cfg = rcfg;
+                            _ = try pm.ensureOpen(spec.provider_key);
+                            var dres = try pm.client.dataRead(.{
+                                .provider_key = spec.provider_key,
+                                .type_name = spec.type_name,
+                                .config_json = rcfg,
+                            });
+                            defer dres.deinit();
+                            if (dres.has_error_diag) return error.ProviderDiagnosticError;
+                            data_state = try alloc.dupe(u8, dres.state_json);
+                            refreshed_count += 1;
+
+                            const output_changed = stored == null or stored.?.live_state_json == null or
+                                !ir_mod.jsonEqual(alloc, stored.?.live_state_json.?, data_state.?);
+                            if (output_changed) {
+                                try dirty_upstream.put(alloc, nid, {});
+                            }
+                            try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state.?));
+                        }
+                    } else {
+                        data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
+                        try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state.?));
+                    }
+                } else if (stored != null and stored.?.live_state_json != null) {
+                    data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
+                    try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state.?));
+                } else {
+                    data_state = try alloc.dupe(u8, "{}");
+                    try eval_states.put(alloc, nid, try alloc.dupe(u8, "{}"));
+                }
+
+                try planned_items.append(alloc, .{
+                    .node_id = try alloc.dupe(u8, spec.id),
+                    .account_id = try alloc.dupe(u8, spec.account_id),
+                    .region = try alloc.dupe(u8, spec.region),
+                    .provider_key = try alloc.dupe(u8, spec.provider_key),
+                    .type_name = try alloc.dupe(u8, spec.type_name),
+                    .kind = .data,
+                    .action = .DATA_READ,
+                    .deferred_data = deferred_data,
+                    .raw_config_json = try alloc.dupe(u8, spec.config_json),
+                    .resolved_config_json = resolved_data_cfg,
+                    .planned_state_json = data_state,
+                });
+                continue;
+            }
 
             const is_clean_local = !opts.force_refresh and !opts.shadow_mode and !has_dirty_dep and !is_stale and
                 stored != null and stored.?.status == .CLEAN and stored.?.live_state_json != null and config_unchanged;
@@ -822,6 +855,7 @@ pub fn planGraph(
     var del_ids: std.ArrayList([]const u8) = .empty;
     defer del_ids.deinit(alloc);
     for (existing_nodes) |n| {
+        if (isDataNode(n.node_id, &ir_map)) continue;
         if (!ir_set.contains(n.node_id) and n.live_state_json != null) {
             try del_ids.append(alloc, n.node_id);
         }
@@ -873,7 +907,7 @@ pub fn planGraph(
 
     var existing_tracked: usize = 0;
     for (existing_nodes) |n| {
-        if (n.live_state_json != null) existing_tracked += 1;
+        if (n.live_state_json != null and !isDataNode(n.node_id, &ir_map)) existing_tracked += 1;
     }
 
     const end_ns = Io.Clock.awake.now(io).nanoseconds;
@@ -887,6 +921,13 @@ pub fn planGraph(
         .local_eval_ns = @intCast(end_ns - start_ns),
     };
     return plan;
+}
+
+fn isDataNode(node_id: []const u8, ir_map: *const std.StringHashMapUnmanaged(*const ir_mod.NodeSpec)) bool {
+    if (ir_map.get(node_id)) |sp| {
+        return sp.kind == .data;
+    }
+    return std.mem.startsWith(u8, node_id, "data.") or std.mem.indexOf(u8, node_id, ".data.") != null;
 }
 
 /// Exploits AWS provider v6 per-resource `region` attribute when config doesn't override it.
