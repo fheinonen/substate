@@ -83,6 +83,18 @@ Measured on an identical **7-region × 3-lifecycle-env (`dev`, `staging`, `prod`
 | 4-edit rollout apply (`4/504` dirty) | `10,242 ms` | `2,643 ms` | **3.9× faster** |
 | 4 concurrent global teams (4 regions, same state) | `3/3` concurrent teams **blocked** (`state lock`) | **All 4 succeeded in parallel** (`6,454 ms` combined) | **Zero lock contention** (~6.3× vs serialized) |
 
+**Projected real-AWS wall time (modeled, not run live):** The emulator benchmark above has ~0.5 ms loopback RTT and no AWS throttling. Modeling the exact same **504-resource / 7-region** refresh counts against real AWS — assuming ~2.5 AWS Read API calls per `ReadResource` (`~1,260` calls for OpenTofu vs `0–10` for `substate`), ~110 ms average cross-region RTT from a single CI runner across `eu-*`/`us-*`/`ap-*`, OpenTofu's default `-parallelism=10`, S3/DynamoDB remote state fetch/lock (~2–3 s), and realistic IAM/SSM/EC2 `ThrottlingException` backoff retries (~5–15 s on bursty 504-resource refreshes):
+
+| Workload (504 resources, 7 regions — Real-AWS Projection) | OpenTofu v1.13 (est.) | `substate` (est.) | Projected Advantage |
+|---|---|---|---|
+| Zero-change plan (`0/504` dirty → `0` vs `~1,260` API calls) | `~20–35 s` | `~0.35 s` (`0` AWS calls) | **~60–100× faster** |
+| 1-edit plan (`1/504` dirty → `~3` vs `~1,260` API calls) | `~20–35 s` | `~2.5–3.0 s` | **~8–12× faster** |
+| 1-edit apply (`1/504` dirty) | `~22–38 s` | `~2.8–3.4 s` | **~8–11× faster** |
+| 4-edit rollout plan/apply (`4/504` dirty → `~10` vs `~1,260` calls) | `~23–40 s` | `~2.8–3.6 s` | **~8–11× faster** |
+| 4 concurrent global teams (same state, serialized vs parallel) | `~90–150 s` (3 teams blocked on lock) | `~6.5–8.0 s` (all 4 in parallel) | **~14–20× faster** |
+
+*(At 2,000+ resources across 7 regions, OpenTofu's full-state refresh grows linearly to ~80–150+ s per plan and triggers heavier IAM/SSM/EC2 throttling, while `substate`'s dirty-only plan stays near-constant at ~2.5–4 s.)*
+
 ### Optional: Pkl Authoring Layer & Auto-Generated AWS Schemas
 
 Pkl is **strictly optional** — `substate` only consumes Graph IR v1 JSON, so teams can stick with existing HCL (`scripts/tofu-to-ir.py`), use TypeScript/Python/CUE, or optionally adopt [Pkl](https://pkl-lang.org/) (`pkl/substate/Core.pkl`, `pkl/substate/Stack.pkl`) with offline schema codegen:
