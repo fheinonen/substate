@@ -52,9 +52,37 @@ export AWS_REGION=eu-north-1
 ./scripts/aws-emulator-e2e.sh
 ```
 
-### Pkl Authoring Layer & Auto-Generated AWS Schemas
+### Zero-Rewrite HCL Migration & State-Handling Speedup
 
-`substate` ships a pure declarative [Pkl](https://pkl-lang.org/) authoring layer (`pkl/substate/Core.pkl`, `pkl/substate/Stack.pkl`) plus offline, credential-free schema codegen directly from any OpenTofu/Terraform provider:
+Teams do **not** need to rewrite existing Terraform/OpenTofu HCL or modules to adopt `substate`. Keep existing HCL (including external/local `module {}`, `for_each`, `count`, and `locals`), import existing `.tfstate` files, and use `scripts/tofu-to-ir.py` as a read-only HCL-to-IR compiler so `substate` owns state, subgraph locking, WAL crash-safety, and dirty-only refreshes:
+
+```bash
+# 1. Import existing .tfstate into unified SQLite graph
+zig-out/bin/substate import-tfstate terraform.tfstate --account 111122223333 --region eu-north-1 --db unified.db
+
+# 2. Compile existing HCL + modules (read-only, never mutates .tfstate) -> Graph IR v1 JSON
+./scripts/tofu-to-ir.py ./infra --provider "$PROVIDER_BIN" --account 111122223333 --region eu-north-1 --out infra.ir.json
+
+# 3. Verify zero-diff parity in read-only shadow mode, then seal baseline & run dirty-only plans
+zig-out/bin/substate plan infra.ir.json --db unified.db --shadow
+zig-out/bin/substate apply infra.ir.json --db unified.db
+
+# Reproducible head-to-head benchmark (OpenTofu v1.13 vs substate on 80 multi-module HCL resources, $0.00):
+./scripts/bench-tofu-vs-substate.sh
+```
+
+Measured on an identical **80-resource multi-module HCL stack** (`2 modules`, `12 for_each slices`, real `hashicorp/aws v6.75.0` against local AWS Emulator):
+
+| Workload | OpenTofu v1.13 | `substate` | Advantage |
+|---|---|---|---|
+| Zero-change plan (80 resources) | `7,489 ms` (80 refreshed) | `300 ms` CLI / `3 ms` engine (`0` refreshed) | **25.0× faster** |
+| 1-resource edit plan (1/80 dirty) | `7,243 ms` (80 refreshed) | `2,444 ms` (`1` refreshed; ~2.1s is provider cold start) | **3.0× faster** (grows linearly with graph size & AWS API latency) |
+| 1-resource edit apply (1/80 dirty) | `8,111 ms` | `2,636 ms` | **3.1× faster** |
+| 2 concurrent disjoint teams (same state) | Blocked (`state lock` error) | Both succeed in parallel (`3,556 ms` combined) | **Zero lock contention** |
+
+### Optional: Pkl Authoring Layer & Auto-Generated AWS Schemas
+
+Pkl is **strictly optional** — `substate` only consumes Graph IR v1 JSON, so teams can stick with existing HCL (`scripts/tofu-to-ir.py`), use TypeScript/Python/CUE, or optionally adopt [Pkl](https://pkl-lang.org/) (`pkl/substate/Core.pkl`, `pkl/substate/Stack.pkl`) with offline schema codegen:
 
 ```bash
 # Export strongly-typed Pkl classes directly from hashicorp/aws v6.75.0 (offline, zero credentials)

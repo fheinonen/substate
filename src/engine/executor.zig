@@ -201,11 +201,25 @@ pub fn applyPlan(
     var summary = ApplySummary{};
     summary.reconciled = try reconcileInFlight(alloc, io, store, providers);
 
-    // Count noops & collect mutating nodes.
+    // Count noops, collect mutating nodes, and seal baseline desired_config_json for verified
+    // NOOP nodes (e.g., freshly imported from .tfstate) so subsequent plans hit the local fast path.
     var mutating_map: std.StringHashMapUnmanaged(*const planner.PlannedNode) = .{};
     defer mutating_map.deinit(alloc);
     var mutating_ids: std.ArrayList([]const u8) = .empty;
     defer mutating_ids.deinit(alloc);
+
+    const stored_nodes = try store.listNodes(alloc);
+    defer {
+        for (stored_nodes) |*n| n.deinit(alloc);
+        alloc.free(stored_nodes);
+    }
+    var stored_by_id: std.StringHashMapUnmanaged(*const gs.NodeRecord) = .{};
+    defer stored_by_id.deinit(alloc);
+    for (stored_nodes) |*n| try stored_by_id.put(alloc, n.node_id, n);
+
+    var noop_to_seal: std.ArrayList(gs.NodeRecord) = .empty;
+    defer noop_to_seal.deinit(alloc);
+    const seal_now = nowUnixSeconds(io);
 
     for (plan.items) |*item| {
         if (item.action.isMutation()) {
@@ -213,7 +227,31 @@ pub fn applyPlan(
             try mutating_ids.append(alloc, item.node_id);
         } else if (item.kind == .resource) {
             summary.noop += 1;
+            if (item.action == .NOOP and item.raw_config_json != null and item.prior_state_json != null) {
+                const needs_seal = if (stored_by_id.get(item.node_id)) |st|
+                    st.status != .IN_FLIGHT and
+                        (st.desired_config_json == null or !std.mem.eql(u8, st.desired_config_json.?, item.raw_config_json.?) or st.status != .CLEAN)
+                else
+                    false;
+                if (needs_seal) {
+                    try noop_to_seal.append(alloc, .{
+                        .node_id = item.node_id,
+                        .account_id = item.account_id,
+                        .region = item.region,
+                        .provider_key = item.provider_key,
+                        .type_name = item.type_name,
+                        .schema_version = item.schema_version,
+                        .desired_config_json = item.raw_config_json,
+                        .live_state_json = item.prior_state_json,
+                        .status = .CLEAN,
+                        .last_observed_at = seal_now,
+                    });
+                }
+            }
         }
+    }
+    if (noop_to_seal.items.len > 0) {
+        try store.upsertNodesBatch(noop_to_seal.items);
     }
     if (mutating_ids.items.len == 0) return summary;
 
