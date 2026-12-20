@@ -28,6 +28,8 @@ pub const EdgeKind = enum {
 pub const ProviderConfig = struct {
     provider_key: []const u8,
     binary: []const u8,
+    source: ?[]const u8 = null,
+    version: ?[]const u8 = null,
     args: []const []const u8,
     env_json: []const u8,
     config_json: []const u8,
@@ -125,6 +127,18 @@ pub fn parseGraphIR(backing_allocator: Allocator, input: []const u8) ParseError!
                 else => return error.InvalidFieldType,
             } else try alloc.dupe(u8, "");
 
+            const source: ?[]const u8 = if (pobj.get("source")) |sv| switch (sv) {
+                .string => |s| if (s.len > 0) try alloc.dupe(u8, s) else null,
+                .null => null,
+                else => return error.InvalidFieldType,
+            } else null;
+
+            const version: ?[]const u8 = if (pobj.get("version")) |vv| switch (vv) {
+                .string => |s| if (s.len > 0) try alloc.dupe(u8, s) else null,
+                .null => null,
+                else => return error.InvalidFieldType,
+            } else null;
+
             var args_list: std.ArrayList([]const u8) = .empty;
             if (pobj.get("args")) |av| {
                 const arr = switch (av) {
@@ -152,6 +166,8 @@ pub fn parseGraphIR(backing_allocator: Allocator, input: []const u8) ParseError!
             try providers_list.append(alloc, .{
                 .provider_key = pkey,
                 .binary = binary,
+                .source = source,
+                .version = version,
                 .args = try args_list.toOwnedSlice(alloc),
                 .env_json = env_json,
                 .config_json = config_json,

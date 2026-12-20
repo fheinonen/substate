@@ -83,14 +83,15 @@ func splitEmbeddedRefs(s string) ([]any, bool) {
 
 // CompileHCLParams configures native HCL2 -> Graph IR v1 JSON compilation.
 type CompileHCLParams struct {
-	Dir         string            `json:"dir"`
-	ProviderBin string            `json:"provider_bin"`
-	ProviderKey string            `json:"provider_key,omitempty"`
-	AccountID   string            `json:"account_id"`
-	Region      string            `json:"region"`
-	S3PathStyle bool              `json:"s3_path_style,omitempty"`
-	Vars        map[string]string `json:"vars,omitempty"`
-	VarFiles    []string          `json:"var_files,omitempty"`
+	Dir          string            `json:"dir"`
+	ProviderBin  string            `json:"provider_bin"`
+	ProviderBins map[string]string `json:"provider_bins,omitempty"`
+	ProviderKey  string            `json:"provider_key,omitempty"`
+	AccountID    string            `json:"account_id"`
+	Region       string            `json:"region"`
+	S3PathStyle  bool              `json:"s3_path_style,omitempty"`
+	Vars         map[string]string `json:"vars,omitempty"`
+	VarFiles     []string          `json:"var_files,omitempty"`
 }
 
 // CompileHCLResult is returned by the `hcl.compile` JSON-RPC method.
@@ -106,8 +107,10 @@ type irDocument struct {
 }
 
 type irProvider struct {
-	Binary string         `json:"binary"`
-	Config map[string]any `json:"config"`
+	Binary  string         `json:"binary"`
+	Source  string         `json:"source,omitempty"`
+	Version string         `json:"version,omitempty"`
+	Config  map[string]any `json:"config"`
 }
 
 type irNode struct {
@@ -129,23 +132,39 @@ type tfModulesManifest struct {
 	} `json:"Modules"`
 }
 
+type requiredProviderSpec struct {
+	Source  string
+	Version string
+}
+
+type configuredProviderSpec struct {
+	LocalName string
+	Alias     string
+	Config    map[string]any
+}
+
 type hclCompiler struct {
-	rootDir     string
-	providerKey string
-	accountID   string
-	region      string
-	manifest    map[string]string // module key -> dir (from .terraform/modules/modules.json)
-	nodes       []irNode
+	rootDir             string
+	explicitProviderKey string
+	accountID           string
+	region              string
+	manifest            map[string]string // module key -> dir (from .terraform/modules/modules.json)
+	requiredProviders   map[string]requiredProviderSpec
+	configuredProviders map[string]*configuredProviderSpec // provRef ("aws" or "aws.west") -> config
+	usedProviders       map[string]string                  // provRef -> localName
+	nodes               []irNode
 }
 
 type parsedModule struct {
-	dir       string
-	variables []*hcl.Block
-	locals    []*hcl.Block
-	resources []*hcl.Block
-	datas     []*hcl.Block
-	modules   []*hcl.Block
-	outputs   []*hcl.Block
+	dir        string
+	variables  []*hcl.Block
+	locals     []*hcl.Block
+	resources  []*hcl.Block
+	datas      []*hcl.Block
+	modules    []*hcl.Block
+	outputs    []*hcl.Block
+	providers  []*hcl.Block
+	terraforms []*hcl.Block
 }
 
 type instanceMode int
@@ -206,17 +225,15 @@ func CompileHCLDir(params CompileHCLParams) ([]byte, int, error) {
 	if reg == "" {
 		reg = "eu-north-1"
 	}
-	pkey := params.ProviderKey
-	if pkey == "" {
-		pkey = "aws:" + acct
-	}
-
 	c := &hclCompiler{
-		rootDir:     absRoot,
-		providerKey: pkey,
-		accountID:   acct,
-		region:      reg,
-		manifest:    loadModulesManifest(absRoot),
+		rootDir:             absRoot,
+		explicitProviderKey: params.ProviderKey,
+		accountID:           acct,
+		region:              reg,
+		manifest:            loadModulesManifest(absRoot),
+		requiredProviders:   make(map[string]requiredProviderSpec),
+		configuredProviders: make(map[string]*configuredProviderSpec),
+		usedProviders:       make(map[string]string),
 	}
 
 	rootVars, err := loadRootVarOverrides(absRoot, params.VarFiles, params.Vars)
@@ -224,7 +241,7 @@ func CompileHCLDir(params CompileHCLParams) ([]byte, int, error) {
 		return nil, 0, err
 	}
 
-	if _, _, err := c.compileModule(absRoot, "", "", rootVars); err != nil {
+	if _, _, err := c.compileModule(absRoot, "", "", rootVars, nil); err != nil {
 		return nil, 0, err
 	}
 
@@ -233,20 +250,76 @@ func CompileHCLDir(params CompileHCLParams) ([]byte, int, error) {
 		return c.nodes[i].ID < c.nodes[j].ID
 	})
 
-	provCfg := map[string]any{"region": reg}
-	if params.S3PathStyle {
-		provCfg["s3_use_path_style"] = true
+	// Build provider map for every provider referenced by nodes (or configured in root if graph is empty).
+	provRefs := make([]string, 0, len(c.usedProviders))
+	for ref := range c.usedProviders {
+		provRefs = append(provRefs, ref)
+	}
+	if len(provRefs) == 0 {
+		if len(c.configuredProviders) > 0 {
+			for ref := range c.configuredProviders {
+				provRefs = append(provRefs, ref)
+			}
+		} else {
+			provRefs = append(provRefs, "aws")
+			c.usedProviders["aws"] = "aws"
+		}
+	}
+	sort.Strings(provRefs)
+
+	irProviders := make(map[string]irProvider, len(provRefs))
+	for _, ref := range provRefs {
+		localName := c.usedProviders[ref]
+		if localName == "" {
+			localName = providerLocalName(ref)
+		}
+		pkey := c.providerKeyForRef(ref)
+
+		source := "hashicorp/" + localName
+		version := ""
+		if req, ok := c.requiredProviders[localName]; ok {
+			if req.Source != "" {
+				source = req.Source
+			}
+			version = req.Version
+		}
+
+		bin := ""
+		if b, ok := params.ProviderBins[ref]; ok && b != "" {
+			bin = b
+		} else if b, ok := params.ProviderBins[localName]; ok && b != "" {
+			bin = b
+		} else if params.ProviderBin != "" && (len(provRefs) == 1 || localName == "aws") {
+			bin = params.ProviderBin
+		}
+
+		cfg := make(map[string]any)
+		if cp, ok := c.configuredProviders[ref]; ok && cp != nil {
+			for k, v := range cp.Config {
+				cfg[k] = v
+			}
+		}
+		if localName == "aws" {
+			if _, hasReg := cfg["region"]; !hasReg {
+				cfg["region"] = reg
+			}
+			if params.S3PathStyle {
+				cfg["s3_use_path_style"] = true
+			}
+		}
+
+		irProviders[pkey] = irProvider{
+			Binary:  bin,
+			Source:  source,
+			Version: version,
+			Config:  cfg,
+		}
 	}
 
 	doc := irDocument{
 		IRVersion: 1,
-		Providers: map[string]irProvider{
-			pkey: {
-				Binary: params.ProviderBin,
-				Config: provCfg,
-			},
-		},
-		Nodes: c.nodes,
+		Providers: irProviders,
+		Nodes:     c.nodes,
 	}
 	if doc.Nodes == nil {
 		doc.Nodes = []irNode{}
@@ -427,6 +500,10 @@ func parseModuleDir(dir string) (*parsedModule, error) {
 				pm.modules = append(pm.modules, blk)
 			case "output":
 				pm.outputs = append(pm.outputs, blk)
+			case "provider":
+				pm.providers = append(pm.providers, blk)
+			case "terraform":
+				pm.terraforms = append(pm.terraforms, blk)
 			}
 		}
 	}
@@ -441,11 +518,15 @@ func (c *hclCompiler) compileModule(
 	modAddrPrefix string, // "" for root, or "module.stack[\"eu-north-1/prod\"]"
 	manifestKey string, // "" for root, or "stack" / "stack.sub"
 	inputVars map[string]cty.Value,
+	providerMap map[string]string, // child provRef -> root provRef
 ) (map[string]cty.Value, []string, error) {
 	pm, err := parseModuleDir(modDir)
 	if err != nil {
 		return nil, nil, err
 	}
+
+	// 0. Parse `terraform { required_providers { ... } }` blocks (root takes precedence over child modules).
+	c.parseRequiredProviders(pm.terraforms, modAddrPrefix == "")
 
 	cwd, _ := os.Getwd()
 	fns := hclStdFunctions(modDir)
@@ -536,6 +617,17 @@ func (c *hclCompiler) compileModule(
 	}
 	evalLocalsPass(nil, nil)
 
+	// 1b. Evaluate root `provider "<name>" { ... }` blocks (with optional `alias`).
+	if modAddrPrefix == "" && len(pm.providers) > 0 {
+		pctx := &hcl.EvalContext{
+			Variables: baseVars(resolvedLocals, nil),
+			Functions: fns,
+		}
+		if err := c.evalProviderBlocks(pm.providers, pctx); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	// 2. Build instance inventories (single / count / for_each) for resources, datas, and modules.
 	var inventories []*blockInventory
 	preCtx := &hcl.EvalContext{
@@ -582,7 +674,7 @@ func (c *hclCompiler) compileModule(
 			if compiledMods[minv.name] {
 				continue
 			}
-			outVal, childIDs, err := c.compileChildModuleInventory(modDir, manifestKey, minv, resolvedLocals, moduleOutputs, inventories, baseVars, fns)
+			outVal, childIDs, err := c.compileChildModuleInventory(modDir, manifestKey, minv, resolvedLocals, moduleOutputs, inventories, baseVars, fns, providerMap)
 			if err != nil {
 				lastErr = err
 				continue
@@ -616,6 +708,15 @@ func (c *hclCompiler) compileModule(
 
 	// 4. Evaluate all `resource` and `data` instances into Graph IR nodes.
 	for _, inv := range inventories {
+		rawProvRef := extractBlockProviderRef(inv.block.Body)
+		if rawProvRef == "" {
+			rawProvRef = providerNameFromResourceType(inv.resType)
+		}
+		resolvedRef := resolveProviderRef(rawProvRef, providerMap)
+		localProvName := providerLocalName(resolvedRef)
+		c.usedProviders[resolvedRef] = localProvName
+		nodeProviderKey := c.providerKeyForRef(resolvedRef)
+
 		for _, inst := range inv.instances {
 			instCtx := &hcl.EvalContext{
 				Variables: baseVars(resolvedLocals, moduleOutputs),
@@ -641,6 +742,11 @@ func (c *hclCompiler) compileModule(
 			}
 
 			nodeRegion := c.region
+			if cp, ok := c.configuredProviders[resolvedRef]; ok && cp != nil {
+				if pr, ok := cp.Config["region"].(string); ok && pr != "" {
+					nodeRegion = pr
+				}
+			}
 			if rVal, ok := cfgMap["region"].(string); ok && rVal != "" {
 				nodeRegion = rVal
 			}
@@ -654,7 +760,7 @@ func (c *hclCompiler) compileModule(
 				Kind:        kind,
 				AccountID:   c.accountID,
 				Region:      nodeRegion,
-				ProviderKey: c.providerKey,
+				ProviderKey: nodeProviderKey,
 				Type:        inv.resType,
 				Config:      cfgMap,
 				DependsOn:   deps,
@@ -700,6 +806,7 @@ func (c *hclCompiler) compileChildModuleInventory(
 	inventories []*blockInventory,
 	baseVars func(map[string]cty.Value, map[string]cty.Value) map[string]cty.Value,
 	fns map[string]function.Function,
+	parentProviderMap map[string]string,
 ) (cty.Value, []string, error) {
 	attrs, diags := minv.block.Body.JustAttributes()
 	if diags.HasErrors() {
@@ -724,6 +831,8 @@ func (c *hclCompiler) compileChildModuleInventory(
 		return cty.NilVal, nil, fmt.Errorf("module %q: %w", minv.name, err)
 	}
 
+	childProviderMap := parseModuleProvidersMap(attrs["providers"], parentProviderMap)
+
 	allExprs := make([]hcl.Expression, 0, len(attrs))
 	for k, a := range attrs {
 		if k == "source" || k == "version" || k == "count" || k == "for_each" || k == "depends_on" || k == "providers" {
@@ -742,7 +851,7 @@ func (c *hclCompiler) compileChildModuleInventory(
 		if err != nil {
 			return cty.NilVal, nil, err
 		}
-		outs, ids, err := c.compileModule(childDir, inst.fullAddr, childManifestKey, childVars)
+		outs, ids, err := c.compileModule(childDir, inst.fullAddr, childManifestKey, childVars, childProviderMap)
 		if err != nil {
 			return cty.NilVal, nil, err
 		}
@@ -760,7 +869,7 @@ func (c *hclCompiler) compileChildModuleInventory(
 			if err != nil {
 				return cty.NilVal, nil, err
 			}
-			outs, ids, err := c.compileModule(childDir, inst.fullAddr, childManifestKey, childVars)
+			outs, ids, err := c.compileModule(childDir, inst.fullAddr, childManifestKey, childVars, childProviderMap)
 			if err != nil {
 				return cty.NilVal, nil, err
 			}
@@ -782,7 +891,7 @@ func (c *hclCompiler) compileChildModuleInventory(
 			if err != nil {
 				return cty.NilVal, nil, err
 			}
-			outs, ids, err := c.compileModule(childDir, inst.fullAddr, childManifestKey, childVars)
+			outs, ids, err := c.compileModule(childDir, inst.fullAddr, childManifestKey, childVars, childProviderMap)
 			if err != nil {
 				return cty.NilVal, nil, err
 			}
@@ -792,6 +901,224 @@ func (c *hclCompiler) compileChildModuleInventory(
 		return cty.ObjectVal(obj), allChildIDs, nil
 	}
 	return cty.EmptyObjectVal, nil, nil
+}
+
+func (c *hclCompiler) providerKeyForRef(provRef string) string {
+	if c.explicitProviderKey != "" {
+		if provRef == "aws" || strings.HasPrefix(c.explicitProviderKey, provRef+":") {
+			return c.explicitProviderKey
+		}
+	}
+	return provRef + ":" + c.accountID
+}
+
+func providerLocalName(provRef string) string {
+	if dot := strings.IndexByte(provRef, '.'); dot > 0 {
+		return provRef[:dot]
+	}
+	return provRef
+}
+
+func providerNameFromResourceType(resType string) string {
+	if u := strings.IndexByte(resType, '_'); u > 0 {
+		return resType[:u]
+	}
+	return resType
+}
+
+func normalizeProviderSource(raw, fallbackLocal string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "hashicorp/" + fallbackLocal
+	}
+	s = strings.TrimPrefix(s, "registry.opentofu.org/")
+	s = strings.TrimPrefix(s, "registry.terraform.io/")
+	if !strings.Contains(s, "/") {
+		return "hashicorp/" + s
+	}
+	return s
+}
+
+func (c *hclCompiler) parseRequiredProviders(tfBlocks []*hcl.Block, isRoot bool) {
+	reqSchema := &hcl.BodySchema{
+		Blocks: []hcl.BlockHeaderSchema{
+			{Type: "required_providers"},
+		},
+	}
+	for _, tb := range tfBlocks {
+		content, _, _ := tb.Body.PartialContent(reqSchema)
+		if content == nil {
+			continue
+		}
+		for _, rpb := range content.Blocks {
+			attrs, _ := rpb.Body.JustAttributes()
+			for localName, attr := range attrs {
+				val, diags := attr.Expr.Value(nil)
+				if diags.HasErrors() || val.IsNull() || !val.IsKnown() {
+					continue
+				}
+				var spec requiredProviderSpec
+				if val.Type() == cty.String {
+					spec.Source = "hashicorp/" + localName
+					spec.Version = val.AsString()
+				} else if val.Type().IsObjectType() || val.Type().IsMapType() {
+					if val.Type().HasAttribute("source") || val.Type().IsMapType() {
+						if sv := safeGetAttr(val, "source"); sv.Type() == cty.String && !sv.IsNull() {
+							spec.Source = normalizeProviderSource(sv.AsString(), localName)
+						}
+					}
+					if vv := safeGetAttr(val, "version"); vv.Type() == cty.String && !vv.IsNull() {
+						spec.Version = strings.TrimSpace(vv.AsString())
+					}
+				}
+				if spec.Source == "" {
+					spec.Source = "hashicorp/" + localName
+				}
+				existing, exists := c.requiredProviders[localName]
+				if isRoot || !exists {
+					c.requiredProviders[localName] = spec
+				} else {
+					if existing.Source == "" {
+						existing.Source = spec.Source
+					}
+					if existing.Version == "" {
+						existing.Version = spec.Version
+					}
+					c.requiredProviders[localName] = existing
+				}
+			}
+		}
+	}
+}
+
+func safeGetAttr(val cty.Value, key string) cty.Value {
+	if val == cty.NilVal || val.IsNull() || !val.IsKnown() {
+		return cty.NullVal(cty.DynamicPseudoType)
+	}
+	if val.Type().IsObjectType() {
+		if val.Type().HasAttribute(key) {
+			return val.GetAttr(key)
+		}
+		return cty.NullVal(cty.DynamicPseudoType)
+	}
+	if val.Type().IsMapType() {
+		m := val.AsValueMap()
+		if v, ok := m[key]; ok {
+			return v
+		}
+	}
+	return cty.NullVal(cty.DynamicPseudoType)
+}
+
+func (c *hclCompiler) evalProviderBlocks(provBlocks []*hcl.Block, ctx *hcl.EvalContext) error {
+	for _, pb := range provBlocks {
+		if len(pb.Labels) == 0 {
+			continue
+		}
+		localName := pb.Labels[0]
+		cfgMap, _, err := evalResourceBody(pb.Body, ctx, nil, nil, false)
+		if err != nil {
+			return fmt.Errorf("provider %q: %w", localName, err)
+		}
+		alias := ""
+		if aVal, ok := cfgMap["alias"].(string); ok && aVal != "" {
+			alias = aVal
+			delete(cfgMap, "alias")
+		}
+		ref := localName
+		if alias != "" {
+			ref = localName + "." + alias
+		}
+		c.configuredProviders[ref] = &configuredProviderSpec{
+			LocalName: localName,
+			Alias:     alias,
+			Config:    cfgMap,
+		}
+	}
+	return nil
+}
+
+func traversalToProviderRef(expr hcl.Expression) string {
+	if okc, ok := expr.(*hclsyntax.ObjectConsKeyExpr); ok {
+		expr = okc.Wrapped
+	}
+	travs := expr.Variables()
+	if len(travs) == 0 {
+		if v, diags := expr.Value(nil); !diags.HasErrors() && v.Type() == cty.String && !v.IsNull() {
+			return strings.TrimSpace(v.AsString())
+		}
+		return ""
+	}
+	t := travs[0]
+	if len(t) == 0 {
+		return ""
+	}
+	root, ok := t[0].(hcl.TraverseRoot)
+	if !ok {
+		return ""
+	}
+	if len(t) >= 2 {
+		if attr, ok := t[1].(hcl.TraverseAttr); ok {
+			return root.Name + "." + attr.Name
+		}
+	}
+	return root.Name
+}
+
+func extractBlockProviderRef(body hcl.Body) string {
+	if sb, ok := body.(*hclsyntax.Body); ok {
+		if attr, exists := sb.Attributes["provider"]; exists {
+			return traversalToProviderRef(attr.Expr)
+		}
+		return ""
+	}
+	if attrs, _ := body.JustAttributes(); attrs != nil {
+		if attr, exists := attrs["provider"]; exists {
+			return traversalToProviderRef(attr.Expr)
+		}
+	}
+	return ""
+}
+
+func parseModuleProvidersMap(attr *hcl.Attribute, parentMap map[string]string) map[string]string {
+	out := make(map[string]string, len(parentMap))
+	for k, v := range parentMap {
+		out[k] = v
+	}
+	if attr == nil {
+		return out
+	}
+	objExpr, ok := attr.Expr.(*hclsyntax.ObjectConsExpr)
+	if !ok {
+		return out
+	}
+	for _, item := range objExpr.Items {
+		childRef := traversalToProviderRef(item.KeyExpr)
+		if childRef == "" {
+			if kv, diags := item.KeyExpr.Value(nil); !diags.HasErrors() && kv.Type() == cty.String && !kv.IsNull() {
+				childRef = strings.TrimSpace(kv.AsString())
+			}
+		}
+		parentRef := traversalToProviderRef(item.ValueExpr)
+		if childRef != "" && parentRef != "" {
+			out[childRef] = resolveProviderRef(parentRef, parentMap)
+		}
+	}
+	return out
+}
+
+func resolveProviderRef(ref string, providerMap map[string]string) string {
+	if len(providerMap) == 0 {
+		return ref
+	}
+	if mapped, ok := providerMap[ref]; ok && mapped != "" {
+		return mapped
+	}
+	local := providerLocalName(ref)
+	if mapped, ok := providerMap[local]; ok && mapped != "" {
+		return mapped
+	}
+	return ref
 }
 
 func (c *hclCompiler) resolveModuleDir(parentDir, manifestKey, source string) (string, error) {

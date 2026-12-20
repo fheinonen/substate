@@ -357,3 +357,188 @@ resource "aws_s3_bucket_policy" "app" {
 	}
 }
 
+func TestCompileHCLMultiProviderAliasesAndModuleRouting(t *testing.T) {
+	root := t.TempDir()
+	modDir := filepath.Join(root, "modules", "edge")
+	if err := os.MkdirAll(modDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	modTF := `
+variable "bucket_name" { type = string }
+
+resource "aws_s3_bucket" "replica" {
+  bucket = var.bucket_name
+}
+
+output "bucket_id" {
+  value = aws_s3_bucket.replica.id
+}
+`
+	if err := os.WriteFile(filepath.Join(modDir, "main.tf"), []byte(modTF), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rootTF := `
+terraform {
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.75"
+    }
+    cloudflare = {
+      source  = "cloudflare/cloudflare"
+      version = "~> 5.0"
+    }
+    random = {
+      source  = "hashicorp/random"
+      version = "~> 3.6"
+    }
+  }
+}
+
+provider "aws" {
+  region = "eu-north-1"
+}
+
+provider "aws" {
+  alias  = "west"
+  region = "us-west-2"
+}
+
+provider "cloudflare" {
+  api_token = "synthetic-token"
+}
+
+resource "random_id" "suffix" {
+  byte_length = 4
+}
+
+resource "aws_vpc" "primary" {
+  cidr_block = "10.0.0.0/16"
+}
+
+module "west_bucket" {
+  source      = "./modules/edge"
+  bucket_name = "app-${random_id.suffix.hex}"
+  providers = {
+    aws = aws.west
+  }
+}
+
+resource "cloudflare_record" "cdn" {
+  zone_id = "zone-123"
+  name    = "assets"
+  content = "${module.west_bucket.bucket_id}.s3.amazonaws.com"
+  type    = "CNAME"
+}
+`
+	if err := os.WriteFile(filepath.Join(root, "main.tf"), []byte(rootTF), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, count, err := CompileHCLDir(CompileHCLParams{
+		Dir:          root,
+		AccountID:    "111122223333",
+		Region:       "eu-north-1",
+		S3PathStyle:  true,
+		ProviderBins: map[string]string{"random": "/tmp/fake-random"},
+	})
+	if err != nil {
+		t.Fatalf("CompileHCLDir multi-provider failed: %v", err)
+	}
+	if count != 4 {
+		t.Fatalf("expected 4 nodes, got %d", count)
+	}
+
+	var doc struct {
+		Providers map[string]struct {
+			Binary  string         `json:"binary"`
+			Source  string         `json:"source"`
+			Version string         `json:"version"`
+			Config  map[string]any `json:"config"`
+		} `json:"providers"`
+		Nodes []struct {
+			ID          string         `json:"id"`
+			Region      string         `json:"region"`
+			ProviderKey string         `json:"provider_key"`
+			Type        string         `json:"type"`
+			Config      map[string]any `json:"config"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	if len(doc.Providers) != 4 {
+		t.Fatalf("expected 4 providers (aws, aws.west, cloudflare, random), got %d: %#v", len(doc.Providers), doc.Providers)
+	}
+
+	cf := doc.Providers["cloudflare:111122223333"]
+	if cf.Source != "cloudflare/cloudflare" || cf.Version != "~> 5.0" {
+		t.Fatalf("unexpected cloudflare provider metadata: %#v", cf)
+	}
+	if cf.Config["api_token"] != "synthetic-token" {
+		t.Fatalf("expected cloudflare api_token, got %#v", cf.Config)
+	}
+	if _, leaked := cf.Config["region"]; leaked {
+		t.Fatalf("AWS region leaked into cloudflare provider config: %#v", cf.Config)
+	}
+	if _, leaked := cf.Config["s3_use_path_style"]; leaked {
+		t.Fatalf("AWS s3_use_path_style leaked into cloudflare provider config: %#v", cf.Config)
+	}
+
+	rnd := doc.Providers["random:111122223333"]
+	if rnd.Source != "hashicorp/random" || rnd.Version != "~> 3.6" || rnd.Binary != "/tmp/fake-random" {
+		t.Fatalf("unexpected random provider entry: %#v", rnd)
+	}
+	if len(rnd.Config) != 0 {
+		t.Fatalf("expected empty config for random provider, got %#v", rnd.Config)
+	}
+
+	awsWest := doc.Providers["aws.west:111122223333"]
+	if awsWest.Source != "hashicorp/aws" || awsWest.Config["region"] != "us-west-2" || awsWest.Config["s3_use_path_style"] != true {
+		t.Fatalf("unexpected aws.west provider entry: %#v", awsWest)
+	}
+
+	byID := make(map[string]struct {
+		Region      string
+		ProviderKey string
+		Config      map[string]any
+	})
+	for _, n := range doc.Nodes {
+		byID[n.ID] = struct {
+			Region      string
+			ProviderKey string
+			Config      map[string]any
+		}{n.Region, n.ProviderKey, n.Config}
+	}
+
+	if byID["module.west_bucket.aws_s3_bucket.replica"].ProviderKey != "aws.west:111122223333" {
+		t.Fatalf("expected child module routed to aws.west, got %s", byID["module.west_bucket.aws_s3_bucket.replica"].ProviderKey)
+	}
+	if byID["module.west_bucket.aws_s3_bucket.replica"].Region != "us-west-2" {
+		t.Fatalf("expected child module region us-west-2 from aliased provider, got %s", byID["module.west_bucket.aws_s3_bucket.replica"].Region)
+	}
+	if byID["cloudflare_record.cdn"].ProviderKey != "cloudflare:111122223333" {
+		t.Fatalf("expected cloudflare_record routed to cloudflare, got %s", byID["cloudflare_record.cdn"].ProviderKey)
+	}
+	if byID["random_id.suffix"].ProviderKey != "random:111122223333" {
+		t.Fatalf("expected random_id routed to random, got %s", byID["random_id.suffix"].ProviderKey)
+	}
+	// Cross-provider $concat from aliased AWS child module output into Cloudflare record!
+	cdnContent, ok := byID["cloudflare_record.cdn"].Config["content"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected $concat on cloudflare_record.cdn content, got %#v", byID["cloudflare_record.cdn"].Config["content"])
+	}
+	parts2, ok := cdnContent["$concat"].([]any)
+	if !ok || len(parts2) != 2 {
+		t.Fatalf("expected 2 $concat parts on cloudflare_record.cdn, got %#v", cdnContent["$concat"])
+	}
+	ref0, _ := parts2[0].(map[string]any)
+	if ref0["$ref"] != "module.west_bucket.aws_s3_bucket.replica" || ref0["attr"] != "id" {
+		t.Fatalf("expected cross-provider ref to module.west_bucket.aws_s3_bucket.replica.id, got %#v", ref0)
+	}
+}
+
+

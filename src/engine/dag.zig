@@ -239,34 +239,49 @@ pub fn transitiveDependents(
     return out;
 }
 
-/// Maps a Terraform AWS resource type name (e.g. `aws_s3_bucket`, `aws_vpc`, `aws_organizations_organizational_unit`)
-/// to its logical AWS API service bucket (`s3`, `ec2`, `organizations`, `iam`, etc.) for per-(account, service) throttling.
+/// Maps any Terraform/OpenTofu resource type name to its logical API service bucket for
+/// per-(account, service) rate-limit isolation:
+/// - AWS (`aws_s3_bucket`, `aws_vpc`) -> `s3`, `ec2`, `organizations`, etc.
+/// - Other clouds/providers (`google_compute_instance`, `azurerm_storage_account`,
+///   `cloudflare_record`, `kubernetes_deployment_v1`) -> `<provider>_<service>`
+///   (`google_compute`, `azurerm_storage`, `cloudflare_record`, `kubernetes_deployment`).
+pub fn extractProviderService(type_name: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, type_name, "aws_")) {
+        const rest = type_name[4..];
+        const ec2_prefixes = [_][]const u8{
+            "vpc",
+            "subnet",
+            "route",
+            "internet_gateway",
+            "nat_gateway",
+            "security_group",
+            "network_acl",
+            "eip",
+            "instance",
+            "ec2",
+        };
+        for (ec2_prefixes) |p| {
+            if (std.mem.startsWith(u8, rest, p)) return "ec2";
+        }
+        if (std.mem.indexOfScalar(u8, rest, '_')) |u| {
+            return rest[0..u];
+        }
+        return rest;
+    }
+
+    // Generic `<provider>_<service>_...` -> `<provider>_<service>`.
+    if (std.mem.indexOfScalar(u8, type_name, '_')) |first_u| {
+        const after_first = first_u + 1;
+        if (std.mem.indexOfScalarPos(u8, type_name, after_first, '_')) |second_u| {
+            return type_name[0..second_u];
+        }
+    }
+    return type_name;
+}
+
+/// Backwards-compatible alias for `extractProviderService`.
 pub fn extractAwsService(type_name: []const u8) []const u8 {
-    const rest = if (std.mem.startsWith(u8, type_name, "aws_"))
-        type_name[4..]
-    else
-        return type_name;
-
-    const ec2_prefixes = [_][]const u8{
-        "vpc",
-        "subnet",
-        "route",
-        "internet_gateway",
-        "nat_gateway",
-        "security_group",
-        "network_acl",
-        "eip",
-        "instance",
-        "ec2",
-    };
-    for (ec2_prefixes) |p| {
-        if (std.mem.startsWith(u8, rest, p)) return "ec2";
-    }
-
-    if (std.mem.indexOfScalar(u8, rest, '_')) |u| {
-        return rest[0..u];
-    }
-    return rest;
+    return extractProviderService(type_name);
 }
 
 fn sortStrings(items: [][]const u8) void {
@@ -319,4 +334,9 @@ test "DAG topoSort, cycle detection, and parallel waves" {
     try std.testing.expectEqualStrings("ec2", extractAwsService("aws_subnet"));
     try std.testing.expectEqualStrings("s3", extractAwsService("aws_s3_bucket"));
     try std.testing.expectEqualStrings("organizations", extractAwsService("aws_organizations_organizational_unit"));
+    try std.testing.expectEqualStrings("google_compute", extractProviderService("google_compute_instance"));
+    try std.testing.expectEqualStrings("azurerm_storage", extractProviderService("azurerm_storage_account"));
+    try std.testing.expectEqualStrings("cloudflare_record", extractProviderService("cloudflare_record"));
+    try std.testing.expectEqualStrings("kubernetes_deployment", extractProviderService("kubernetes_deployment_v1"));
+    try std.testing.expectEqualStrings("random_id", extractProviderService("random_id"));
 }

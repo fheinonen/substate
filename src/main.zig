@@ -136,6 +136,7 @@ const CliConfig = struct {
     allowed_prefixes: std.ArrayList([]const u8) = .empty,
     hcl_vars: std.ArrayList([]const u8) = .empty,
     hcl_var_files: std.ArrayList([]const u8) = .empty,
+    provider_maps: std.ArrayList([]const u8) = .empty,
     positionals: std.ArrayList([]const u8) = .empty,
 };
 
@@ -313,6 +314,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--var-file") and i + 1 < args.len) {
             i += 1;
             try cfg.hcl_var_files.append(alloc, args[i]);
+        } else if (std.mem.eql(u8, arg, "--provider-map") and i + 1 < args.len) {
+            i += 1;
+            try cfg.provider_maps.append(alloc, args[i]);
         } else {
             try cfg.positionals.append(alloc, arg);
         }
@@ -357,24 +361,16 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "provider")) {
         if (cfg.positionals.items.len >= 1 and std.mem.eql(u8, cfg.positionals.items[0], "fetch")) {
-            var ns: []const u8 = substate.opentofu.DEFAULT_AWS_NAMESPACE;
-            var ptype: []const u8 = substate.opentofu.DEFAULT_AWS_TYPE;
-            var ver: []const u8 = substate.opentofu.DEFAULT_AWS_VERSION;
-            if (cfg.positionals.items.len >= 2) {
-                const spec = cfg.positionals.items[1];
-                if (std.mem.indexOfScalar(u8, spec, '/')) |sl| {
-                    ns = spec[0..sl];
-                    ptype = spec[sl + 1 ..];
-                } else {
-                    ptype = spec;
-                }
-            }
-            if (cfg.positionals.items.len >= 3) ver = cfg.positionals.items[2];
-            const bin_path = try substate.opentofu.fetchProviderBinary(alloc, io, ns, ptype, ver);
+            const spec: []const u8 = if (cfg.positionals.items.len >= 2)
+                cfg.positionals.items[1]
+            else
+                substate.opentofu.DEFAULT_AWS_NAMESPACE ++ "/" ++ substate.opentofu.DEFAULT_AWS_TYPE;
+            const ver: []const u8 = if (cfg.positionals.items.len >= 3) cfg.positionals.items[2] else "";
+            const bin_path = try substate.opentofu.fetchProviderBinaryBySource(alloc, io, spec, ver);
             try out.print("{s}\n", .{bin_path});
             return;
         }
-        try out.writeAll("Usage: substate provider fetch [namespace/type] [version]\n");
+        try out.writeAll("Usage: substate provider fetch [namespace/type] [version-or-constraint]\n");
         return;
     }
 
@@ -924,19 +920,18 @@ fn compileHclDirToIR(
     cfg: *const CliConfig,
     env_map: *const std.process.Environ.Map,
 ) ![]u8 {
-    const provider_bin = cfg.provider_bin orelse try substate.opentofu.fetchProviderBinary(
-        alloc,
-        io,
-        substate.opentofu.DEFAULT_AWS_NAMESPACE,
-        substate.opentofu.DEFAULT_AWS_TYPE,
-        substate.opentofu.DEFAULT_AWS_VERSION,
-    );
-
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(alloc);
 
     if (env_map.get("SUBSTATE_HCL_COMPILER")) |custom_compiler| {
         if (custom_compiler.len > 0) {
+            const provider_bin = cfg.provider_bin orelse try substate.opentofu.fetchProviderBinary(
+                alloc,
+                io,
+                substate.opentofu.DEFAULT_AWS_NAMESPACE,
+                substate.opentofu.DEFAULT_AWS_TYPE,
+                substate.opentofu.DEFAULT_AWS_VERSION,
+            );
             if (std.mem.endsWith(u8, custom_compiler, ".py")) {
                 try argv.appendSlice(alloc, &.{ "python3", custom_compiler });
             } else {
@@ -958,18 +953,23 @@ fn compileHclDirToIR(
         }
     }
 
-    // Default: built-in native Go HCL2 compiler inside `tfshim` (zero `tofu`/Python dependency).
+    // Default: built-in native Go HCL2 compiler inside `tfshim` (zero `tofu`/Python dependency,
+    // supports arbitrary & mixed providers via `required_providers` and `provider` blocks).
     try argv.appendSlice(alloc, &.{
         cfg.tfshim_bin,
         "--compile-hcl",
         hcl_dir,
-        "--provider",
-        provider_bin,
         "--account",
         cfg.account_id,
         "--region",
         cfg.region,
     });
+    if (cfg.provider_bin) |pb| {
+        try argv.appendSlice(alloc, &.{ "--provider", pb });
+    }
+    for (cfg.provider_maps.items) |pm| {
+        try argv.appendSlice(alloc, &.{ "--provider-map", pm });
+    }
     for (cfg.hcl_vars.items) |kv| {
         try argv.appendSlice(alloc, &.{ "--var", kv });
     }

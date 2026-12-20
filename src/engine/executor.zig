@@ -279,6 +279,10 @@ fn naturalIdAttrForType(type_name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, type_name, "aws_secretsmanager_secret")) return "arn";
     if (std.mem.eql(u8, type_name, "aws_ecs_cluster")) return "arn";
     if (std.mem.eql(u8, type_name, "aws_sfn_state_machine")) return "arn";
+    if (std.mem.eql(u8, type_name, "google_storage_bucket")) return "name";
+    if (std.mem.eql(u8, type_name, "google_project")) return "project_id";
+    if (std.mem.eql(u8, type_name, "github_repository")) return "name";
+    if (std.mem.eql(u8, type_name, "azurerm_resource_group")) return "name";
     return null;
 }
 

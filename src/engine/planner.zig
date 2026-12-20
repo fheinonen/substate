@@ -4,6 +4,7 @@ const Io = std.Io;
 const ir_mod = @import("../ir/graph_ir.zig");
 const gs = @import("../store/graph_store.zig");
 const shim_mod = @import("../shim/client.zig");
+const opentofu = @import("../registry/opentofu.zig");
 const dag = @import("dag.zig");
 
 pub const PolicyError = error{
@@ -336,6 +337,8 @@ pub const ProviderManager = struct {
         if (self.opened.get(provider_key)) |proto| return proto;
 
         var binary: []const u8 = self.default_binary orelse "";
+        var source: ?[]const u8 = null;
+        var version: ?[]const u8 = null;
         var args: []const []const u8 = self.default_args;
         var env_json: []const u8 = "{}";
         var cfg_json: []const u8 = self.default_config_json;
@@ -343,9 +346,22 @@ pub const ProviderManager = struct {
         if (self.ir) |graph_ir| {
             if (graph_ir.findProvider(provider_key)) |pcfg| {
                 if (pcfg.binary.len > 0) binary = pcfg.binary;
+                source = pcfg.source;
+                version = pcfg.version;
                 if (pcfg.args.len > 0) args = pcfg.args;
                 env_json = pcfg.env_json;
                 cfg_json = pcfg.config_json;
+            }
+        }
+
+        var owned_binary: ?[]u8 = null;
+        defer if (owned_binary) |b| self.alloc.free(b);
+        if (binary.len == 0) {
+            if (source) |src| {
+                if (src.len > 0) {
+                    owned_binary = try opentofu.fetchProviderBinaryBySource(self.alloc, self.io, src, version orelse "");
+                    binary = owned_binary.?;
+                }
             }
         }
         if (binary.len == 0) return error.ProviderBinaryNotConfigured;

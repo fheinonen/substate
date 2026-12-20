@@ -285,8 +285,10 @@ func main() {
 	hclS3PathStyle := flag.Bool("s3-path-style", false, "Set s3_use_path_style=true in provider config for --compile-hcl")
 	var hclVars stringSliceFlag
 	var hclVarFiles stringSliceFlag
+	var hclProviderMaps stringSliceFlag
 	flag.Var(&hclVars, "var", "Repeatable key=value variable override for --compile-hcl")
 	flag.Var(&hclVarFiles, "var-file", "Repeatable .tfvars file for --compile-hcl")
+	flag.Var(&hclProviderMaps, "provider-map", "Repeatable <local_name>=<binary_path> override for --compile-hcl")
 	flag.Parse()
 
 	if *compileHCL != "" {
@@ -296,15 +298,22 @@ func main() {
 				varsMap[kv[:idx]] = kv[idx+1:]
 			}
 		}
+		provBins := make(map[string]string, len(hclProviderMaps))
+		for _, kv := range hclProviderMaps {
+			if idx := bytes.IndexByte([]byte(kv), '='); idx > 0 {
+				provBins[kv[:idx]] = kv[idx+1:]
+			}
+		}
 		raw, _, err := CompileHCLDir(CompileHCLParams{
-			Dir:         *compileHCL,
-			ProviderBin: *hclProvider,
-			ProviderKey: *hclProviderKey,
-			AccountID:   *hclAccount,
-			Region:      *hclRegion,
-			S3PathStyle: *hclS3PathStyle,
-			Vars:        varsMap,
-			VarFiles:    hclVarFiles,
+			Dir:          *compileHCL,
+			ProviderBin:  *hclProvider,
+			ProviderBins: provBins,
+			ProviderKey:  *hclProviderKey,
+			AccountID:    *hclAccount,
+			Region:       *hclRegion,
+			S3PathStyle:  *hclS3PathStyle,
+			Vars:         varsMap,
+			VarFiles:     hclVarFiles,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "tfshim hcl compile error: %v\n", err)

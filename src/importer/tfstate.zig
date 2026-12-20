@@ -47,8 +47,6 @@ pub fn importTfStates(
     var addr_to_node: std.StringHashMapUnmanaged([]const u8) = .{};
     var id_attr_to_node: std.StringHashMapUnmanaged([]const u8) = .{};
 
-    const provider_key = opts.provider_key orelse try std.fmt.allocPrint(a, "aws:{s}", .{opts.account_id});
-
     for (state_json_blobs) |blob| {
         const parsed = std.json.parseFromSlice(std.json.Value, a, blob, .{}) catch {
             return error.InvalidTfStateJson;
@@ -73,6 +71,8 @@ pub fn importTfStates(
             const type_name = if (robj.get("type")) |t| (if (t == .string) t.string else continue) else continue;
             const res_name = if (robj.get("name")) |n| (if (n == .string) n.string else continue) else continue;
             const module_prefix = if (robj.get("module")) |m| (if (m == .string) m.string else "") else "";
+            const provider_raw = if (robj.get("provider")) |p| (if (p == .string) p.string else "") else "";
+            const provider_key = opts.provider_key orelse try deriveProviderKeyFromTfState(a, provider_raw, type_name, opts.account_id);
 
             const instances_val = robj.get("instances") orelse continue;
             if (instances_val != .array) continue;
@@ -324,15 +324,82 @@ test "import multiple fragmented .tfstate files with private bytes, identity, an
 // ==================== R-12: Rollback / Escape Hatch (`export-tfstate`) ====================
 
 pub const ExportOptions = struct {
-    /// Optional AWS account ID filter (null = export all accounts).
+    /// Optional account ID filter (null = export all accounts).
     account_id: ?[]const u8 = null,
     /// Optional node ID prefix filter (stripped from exported Terraform addresses).
     node_id_prefix: []const u8 = "",
     terraform_version: []const u8 = "1.12.0",
     serial: u64 = 1,
     lineage: []const u8 = "substate-export-lineage",
-    provider_addr: []const u8 = "provider[\"registry.opentofu.org/hashicorp/aws\"]",
+    /// Optional explicit provider address override for all exported resources; when null,
+    /// derived automatically per-resource from `provider_key` / `type_name`.
+    provider_addr: ?[]const u8 = null,
 };
+
+fn deriveProviderKeyFromTfState(
+    a: Allocator,
+    provider_raw: []const u8,
+    type_name: []const u8,
+    account_id: []const u8,
+) ![]const u8 {
+    // Parse strings like:
+    //   provider["registry.opentofu.org/hashicorp/aws"]
+    //   provider["registry.terraform.io/hashicorp/aws"].west
+    //   module.net.provider["registry.opentofu.org/cloudflare/cloudflare"]
+    if (std.mem.indexOf(u8, provider_raw, "provider[\"")) |pidx| {
+        const start = pidx + "provider[\"".len;
+        if (std.mem.indexOf(u8, provider_raw[start..], "\"]")) |rel_end| {
+            const addr = provider_raw[start .. start + rel_end];
+            const after = provider_raw[start + rel_end + 2 ..];
+            var ptype = addr;
+            if (std.mem.lastIndexOfScalar(u8, addr, '/')) |sl| {
+                ptype = addr[sl + 1 ..];
+            }
+            if (ptype.len > 0) {
+                if (after.len > 1 and after[0] == '.') {
+                    return try std.fmt.allocPrint(a, "{s}.{s}:{s}", .{ ptype, after[1..], account_id });
+                }
+                return try std.fmt.allocPrint(a, "{s}:{s}", .{ ptype, account_id });
+            }
+        }
+    }
+    const pfx = if (std.mem.indexOfScalar(u8, type_name, '_')) |u| type_name[0..u] else type_name;
+    return try std.fmt.allocPrint(a, "{s}:{s}", .{ pfx, account_id });
+}
+
+fn defaultNamespaceForProvider(local_name: []const u8) []const u8 {
+    if (std.mem.eql(u8, local_name, "cloudflare")) return "cloudflare";
+    if (std.mem.eql(u8, local_name, "github")) return "integrations";
+    if (std.mem.eql(u8, local_name, "datadog")) return "DataDog";
+    if (std.mem.eql(u8, local_name, "digitalocean")) return "digitalocean";
+    if (std.mem.eql(u8, local_name, "grafana")) return "grafana";
+    if (std.mem.eql(u8, local_name, "tailscale")) return "tailscale";
+    if (std.mem.eql(u8, local_name, "linode")) return "linode";
+    if (std.mem.eql(u8, local_name, "mongodbatlas")) return "mongodb";
+    return "hashicorp";
+}
+
+fn deriveProviderAddrForExport(a: Allocator, provider_key: []const u8, type_name: []const u8) ![]const u8 {
+    const prov_ref = if (std.mem.indexOfScalar(u8, provider_key, ':')) |colon|
+        provider_key[0..colon]
+    else
+        provider_key;
+
+    var local_name = prov_ref;
+    var alias: ?[]const u8 = null;
+    if (std.mem.indexOfScalar(u8, prov_ref, '.')) |dot| {
+        local_name = prov_ref[0..dot];
+        if (dot + 1 < prov_ref.len) alias = prov_ref[dot + 1 ..];
+    }
+    if (local_name.len == 0) {
+        local_name = if (std.mem.indexOfScalar(u8, type_name, '_')) |u| type_name[0..u] else type_name;
+    }
+    const ns = defaultNamespaceForProvider(local_name);
+    if (alias) |al| {
+        return try std.fmt.allocPrint(a, "provider[\"registry.opentofu.org/{s}/{s}\"].{s}", .{ ns, local_name, al });
+    }
+    return try std.fmt.allocPrint(a, "provider[\"registry.opentofu.org/{s}/{s}\"]", .{ ns, local_name });
+}
 
 pub const ExportResult = struct {
     json: []u8,
@@ -486,6 +553,7 @@ pub fn exportTfState(alloc: Allocator, store: gs.GraphStore, opts: ExportOptions
 
     for (selected.items, 0..) |n, idx| {
         const addr = node_to_addr.get(n.node_id).?;
+        const prov_addr = opts.provider_addr orelse try deriveProviderAddrForExport(a, n.provider_key, n.type_name);
         if (idx > 0) try w.writeByte(',');
         try w.writeAll("\n    {\n");
         if (addr.module_prefix.len > 0) {
@@ -500,7 +568,7 @@ pub fn exportTfState(alloc: Allocator, store: gs.GraphStore, opts: ExportOptions
         try w.writeAll(",\n      \"name\": ");
         try std.json.Stringify.value(addr.res_name, .{}, w);
         try w.writeAll(",\n      \"provider\": ");
-        try std.json.Stringify.value(opts.provider_addr, .{}, w);
+        try std.json.Stringify.value(prov_addr, .{}, w);
         try w.writeAll(",\n      \"instances\": [\n        {\n");
         if (addr.index_key_int) |ik| {
             try w.print("          \"index_key\": {d},\n", .{ik});
@@ -623,3 +691,70 @@ test "exportTfState round-trips live state, private bytes, identity, and edges t
     }
     try std.testing.expectEqual(@as(usize, 2), sub.len);
 }
+
+test "multi-provider importTfStates and exportTfState preserve provider keys and aliases" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const multi_state =
+        \\{
+        \\  "version": 4,
+        \\  "resources": [
+        \\    {
+        \\      "mode": "managed",
+        \\      "type": "aws_vpc",
+        \\      "name": "west",
+        \\      "provider": "provider[\"registry.opentofu.org/hashicorp/aws\"].west",
+        \\      "instances": [
+        \\        { "schema_version": 1, "attributes": { "id": "vpc-west-1", "region": "us-west-2" } }
+        \\      ]
+        \\    },
+        \\    {
+        \\      "mode": "managed",
+        \\      "type": "cloudflare_record",
+        \\      "name": "app",
+        \\      "provider": "provider[\"registry.opentofu.org/cloudflare/cloudflare\"]",
+        \\      "instances": [
+        \\        { "schema_version": 0, "attributes": { "id": "rec-12345", "content": "vpc-west-1" } }
+        \\      ]
+        \\    },
+        \\    {
+        \\      "mode": "managed",
+        \\      "type": "random_id",
+        \\      "name": "tok",
+        \\      "provider": "provider[\"registry.terraform.io/hashicorp/random\"]",
+        \\      "instances": [
+        \\        { "schema_version": 0, "attributes": { "id": "abcd1234", "hex": "abcd1234" } }
+        \\      ]
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    const imp = try importTfStates(alloc, store, &.{multi_state}, .{ .account_id = "111122223333" });
+    try std.testing.expectEqual(@as(usize, 3), imp.resources_imported);
+
+    var n_west = (try store.getNode(alloc, "aws_vpc.west")).?;
+    defer n_west.deinit(alloc);
+    try std.testing.expectEqualStrings("aws.west:111122223333", n_west.provider_key);
+
+    var n_cf = (try store.getNode(alloc, "cloudflare_record.app")).?;
+    defer n_cf.deinit(alloc);
+    try std.testing.expectEqualStrings("cloudflare:111122223333", n_cf.provider_key);
+
+    var n_rnd = (try store.getNode(alloc, "random_id.tok")).?;
+    defer n_rnd.deinit(alloc);
+    try std.testing.expectEqualStrings("random:111122223333", n_rnd.provider_key);
+
+    var exported = try exportTfState(alloc, store, .{ .account_id = "111122223333" });
+    defer exported.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, exported.json, "registry.opentofu.org/hashicorp/aws\\\"].west") != null);
+    try std.testing.expect(std.mem.indexOf(u8, exported.json, "registry.opentofu.org/cloudflare/cloudflare") != null);
+    try std.testing.expect(std.mem.indexOf(u8, exported.json, "registry.opentofu.org/hashicorp/random") != null);
+}
+
