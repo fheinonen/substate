@@ -131,9 +131,12 @@ pub const GraphStore = struct {
     pub const VTable = struct {
         deinit: *const fn (ptr: *anyopaque) void,
         upsertNode: *const fn (ptr: *anyopaque, node: NodeRecord) StoreError!void,
+        upsertNodesBatch: *const fn (ptr: *anyopaque, nodes: []const NodeRecord) StoreError!void,
         getNode: *const fn (ptr: *anyopaque, alloc: Allocator, node_id: []const u8) StoreError!?NodeRecord,
         listNodes: *const fn (ptr: *anyopaque, alloc: Allocator) StoreError![]NodeRecord,
+        listNodesByAccount: *const fn (ptr: *anyopaque, alloc: Allocator, account_id: []const u8) StoreError![]NodeRecord,
         replaceEdgesForNode: *const fn (ptr: *anyopaque, to_node_id: []const u8, edges: []const EdgeRecord) StoreError!void,
+        replaceEdgesBatch: *const fn (ptr: *anyopaque, to_node_ids: []const []const u8, edges: []const EdgeRecord) StoreError!void,
         listEdges: *const fn (ptr: *anyopaque, alloc: Allocator) StoreError![]EdgeRecord,
         computeSubgraph: *const fn (ptr: *anyopaque, alloc: Allocator, seed_node_ids: []const []const u8) StoreError![][]const u8,
         acquireSubgraphLease: *const fn (
@@ -205,6 +208,10 @@ pub const GraphStore = struct {
         return self.vtable.upsertNode(self.ptr, node);
     }
 
+    pub fn upsertNodesBatch(self: GraphStore, nodes: []const NodeRecord) StoreError!void {
+        return self.vtable.upsertNodesBatch(self.ptr, nodes);
+    }
+
     pub fn getNode(self: GraphStore, alloc: Allocator, node_id: []const u8) StoreError!?NodeRecord {
         return self.vtable.getNode(self.ptr, alloc, node_id);
     }
@@ -213,8 +220,16 @@ pub const GraphStore = struct {
         return self.vtable.listNodes(self.ptr, alloc);
     }
 
+    pub fn listNodesByAccount(self: GraphStore, alloc: Allocator, account_id: []const u8) StoreError![]NodeRecord {
+        return self.vtable.listNodesByAccount(self.ptr, alloc, account_id);
+    }
+
     pub fn replaceEdgesForNode(self: GraphStore, to_node_id: []const u8, edges: []const EdgeRecord) StoreError!void {
         return self.vtable.replaceEdgesForNode(self.ptr, to_node_id, edges);
+    }
+
+    pub fn replaceEdgesBatch(self: GraphStore, to_node_ids: []const []const u8, edges: []const EdgeRecord) StoreError!void {
+        return self.vtable.replaceEdgesBatch(self.ptr, to_node_ids, edges);
     }
 
     pub fn listEdges(self: GraphStore, alloc: Allocator) StoreError![]EdgeRecord {

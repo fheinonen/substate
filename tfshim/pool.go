@@ -6,7 +6,11 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
 
 	"github.com/fheinonen/substate/tfshim/internal/tfplugin5"
 	"github.com/fheinonen/substate/tfshim/internal/tfplugin6"
@@ -69,17 +73,31 @@ type ProviderInstance struct {
 	resourceSchemas map[string]*UnifiedSchema
 	dataSchemas     map[string]*UnifiedSchema
 	identitySchemas map[string]*UnifiedSchema
+
+	inFlight atomic.Int64
+	lastUsed atomic.Int64
 }
 
 type ProviderPool struct {
-	mu        sync.RWMutex
-	instances map[string]*ProviderInstance
-	logger    hclog.Logger
+	mu          sync.RWMutex
+	instances   map[string]*ProviderInstance
+	savedParams map[string]OpenParams
+	maxOpen     int // 0 = unlimited; >0 enforces LRU eviction of idle providers
+	evictions   atomic.Int64
+	logger      hclog.Logger
 }
 
 func NewProviderPool() *ProviderPool {
+	maxOpen := 0
+	if raw := os.Getenv("SUBSTATE_MAX_OPEN_PROVIDERS"); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			maxOpen = v
+		}
+	}
 	return &ProviderPool{
-		instances: make(map[string]*ProviderInstance),
+		instances:   make(map[string]*ProviderInstance),
+		savedParams: make(map[string]OpenParams),
+		maxOpen:     maxOpen,
 		logger: hclog.New(&hclog.LoggerOptions{
 			Name:   "tfshim",
 			Output: os.Stderr,
@@ -115,6 +133,7 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult
 	// Reuse if already open under this provider_key.
 	p.mu.RLock()
 	if existing, ok := p.instances[params.ProviderKey]; ok {
+		existing.lastUsed.Store(time.Now().UnixNano())
 		res := &OpenResult{
 			ProviderKey:     existing.Key,
 			ProtocolVersion: existing.ProtocolVersion,
@@ -126,7 +145,10 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult
 	}
 	p.mu.RUnlock()
 
+	p.evictIdleLRUIfNeeded(ctx)
+
 	cmd := exec.Command(params.BinaryPath, params.Args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
 	cmd.Env = os.Environ()
 	for k, v := range params.Env {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%s", k, v))
@@ -165,6 +187,7 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult
 		dataSchemas:     make(map[string]*UnifiedSchema),
 		identitySchemas: make(map[string]*UnifiedSchema),
 	}
+	inst.lastUsed.Store(time.Now().UnixNano())
 
 	var diags []Diagnostic
 
@@ -187,6 +210,7 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult
 	}
 
 	p.mu.Lock()
+	p.savedParams[params.ProviderKey] = params
 	if prev, ok := p.instances[params.ProviderKey]; ok {
 		prev.client.Kill()
 	}
@@ -200,6 +224,41 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (*OpenResult
 		DataSources:     sortedKeys(inst.dataSchemas),
 		Diagnostics:     diags,
 	}, nil
+}
+
+func (p *ProviderPool) evictIdleLRUIfNeeded(ctx context.Context) {
+	if p.maxOpen <= 0 {
+		return
+	}
+	p.mu.Lock()
+	var victims []*ProviderInstance
+	for len(p.instances) >= p.maxOpen {
+		var oldestKey string
+		var oldestInst *ProviderInstance
+		var oldestTs int64 = 1<<63 - 1
+		for k, inst := range p.instances {
+			if inst.inFlight.Load() > 0 {
+				continue
+			}
+			ts := inst.lastUsed.Load()
+			if ts < oldestTs {
+				oldestTs = ts
+				oldestKey = k
+				oldestInst = inst
+			}
+		}
+		if oldestInst == nil {
+			break // all open providers are actively serving RPCs
+		}
+		delete(p.instances, oldestKey)
+		victims = append(victims, oldestInst)
+	}
+	p.mu.Unlock()
+
+	for _, v := range victims {
+		p.evictions.Add(1)
+		stopInstance(ctx, v)
+	}
 }
 
 func (inst *ProviderInstance) initV5(ctx context.Context, cfg map[string]any) ([]Diagnostic, error) {
@@ -351,12 +410,33 @@ func (inst *ProviderInstance) initV6(ctx context.Context, cfg map[string]any) ([
 	return diags, nil
 }
 
-func (p *ProviderPool) get(key string) (*ProviderInstance, error) {
+func (p *ProviderPool) acquire(ctx context.Context, key string) (*ProviderInstance, error) {
 	p.mu.RLock()
 	inst, ok := p.instances[key]
+	if ok {
+		inst.inFlight.Add(1)
+		inst.lastUsed.Store(time.Now().UnixNano())
+		p.mu.RUnlock()
+		return inst, nil
+	}
+	saved, hasSaved := p.savedParams[key]
+	p.mu.RUnlock()
+
+	if !hasSaved {
+		return nil, fmt.Errorf("provider %q is not open", key)
+	}
+	if _, err := p.Open(ctx, saved); err != nil {
+		return nil, err
+	}
+	p.mu.RLock()
+	inst, ok = p.instances[key]
+	if ok {
+		inst.inFlight.Add(1)
+		inst.lastUsed.Store(time.Now().UnixNano())
+	}
 	p.mu.RUnlock()
 	if !ok {
-		return nil, fmt.Errorf("provider %q is not open", key)
+		return nil, fmt.Errorf("provider %q failed to reopen after LRU eviction", key)
 	}
 	return inst, nil
 }
@@ -379,10 +459,11 @@ type ResourceReadResult struct {
 }
 
 func (p *ProviderPool) ResourceRead(ctx context.Context, params ResourceReadParams) (*ResourceReadResult, error) {
-	inst, err := p.get(params.ProviderKey)
+	inst, err := p.acquire(ctx, params.ProviderKey)
 	if err != nil {
 		return nil, err
 	}
+	defer inst.inFlight.Add(-1)
 	schema, ok := inst.resourceSchemas[params.TypeName]
 	if !ok {
 		return nil, fmt.Errorf("unknown resource type %q in provider %q", params.TypeName, params.ProviderKey)
@@ -485,10 +566,11 @@ type ResourcePlanResult struct {
 }
 
 func (p *ProviderPool) ResourcePlan(ctx context.Context, params ResourcePlanParams) (*ResourcePlanResult, error) {
-	inst, err := p.get(params.ProviderKey)
+	inst, err := p.acquire(ctx, params.ProviderKey)
 	if err != nil {
 		return nil, err
 	}
+	defer inst.inFlight.Add(-1)
 	schema, ok := inst.resourceSchemas[params.TypeName]
 	if !ok {
 		return nil, fmt.Errorf("unknown resource type %q in provider %q", params.TypeName, params.ProviderKey)
@@ -617,10 +699,11 @@ type ResourceApplyResult struct {
 }
 
 func (p *ProviderPool) ResourceApply(ctx context.Context, params ResourceApplyParams) (*ResourceApplyResult, error) {
-	inst, err := p.get(params.ProviderKey)
+	inst, err := p.acquire(ctx, params.ProviderKey)
 	if err != nil {
 		return nil, err
 	}
+	defer inst.inFlight.Add(-1)
 	schema, ok := inst.resourceSchemas[params.TypeName]
 	if !ok {
 		return nil, fmt.Errorf("unknown resource type %q in provider %q", params.TypeName, params.ProviderKey)
@@ -726,10 +809,11 @@ type DataReadResult struct {
 }
 
 func (p *ProviderPool) DataRead(ctx context.Context, params DataReadParams) (*DataReadResult, error) {
-	inst, err := p.get(params.ProviderKey)
+	inst, err := p.acquire(ctx, params.ProviderKey)
 	if err != nil {
 		return nil, err
 	}
+	defer inst.inFlight.Add(-1)
 	schema, ok := inst.dataSchemas[params.TypeName]
 	if !ok {
 		return nil, fmt.Errorf("unknown data source %q in provider %q", params.TypeName, params.ProviderKey)

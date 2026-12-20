@@ -99,4 +99,27 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Build binaries and run all Zig and Go tests");
     test_step.dependOn(&run_lib_tests.step);
     test_step.dependOn(&go_tests.step);
+
+    // 7. Massive-scale zero-cost PoC benchmark (`zig build scale-poc`).
+    const scale_exe = b.addExecutable(.{
+        .name = "substate-scale-poc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench/scale_poc.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "substate", .module = lib_mod },
+                .{ .name = "sqlite3", .module = sqlite_mod },
+            },
+        }),
+    });
+    const run_scale_poc = b.addRunArtifact(scale_exe);
+    run_scale_poc.step.dependOn(b.getInstallStep());
+    run_scale_poc.setEnvironmentVariable("SUBSTATE_TFSHIM_BIN", "zig-out/bin/tfshim");
+    run_scale_poc.setEnvironmentVariable("SUBSTATE_TESTPROVIDER_BIN", "zig-out/bin/testprovider");
+    run_scale_poc.setEnvironmentVariable("SUBSTATE_MAX_OPEN_PROVIDERS", "8");
+
+    const scale_step = b.step("scale-poc", "Run 200-account / 10,000-node zero-cost massive-scale PoC");
+    scale_step.dependOn(&run_scale_poc.step);
 }

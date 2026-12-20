@@ -34,6 +34,7 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\    fencing_token INTEGER NOT NULL DEFAULT 0,
     \\    last_observed_at INTEGER NOT NULL DEFAULT 0
     \\);
+    \\CREATE INDEX IF NOT EXISTS idx_nodes_account ON nodes(account_id);
     \\
     \\CREATE TABLE IF NOT EXISTS edges (
     \\    from_node_id TEXT NOT NULL,
@@ -109,9 +110,12 @@ pub const SqliteStore = struct {
     const vtable = GraphStore.VTable{
         .deinit = deinitImpl,
         .upsertNode = upsertNodeImpl,
+        .upsertNodesBatch = upsertNodesBatchImpl,
         .getNode = getNodeImpl,
         .listNodes = listNodesImpl,
+        .listNodesByAccount = listNodesByAccountImpl,
         .replaceEdgesForNode = replaceEdgesForNodeImpl,
+        .replaceEdgesBatch = replaceEdgesBatchImpl,
         .listEdges = listEdgesImpl,
         .computeSubgraph = computeSubgraphImpl,
         .acquireSubgraphLease = acquireSubgraphLeaseImpl,
@@ -275,6 +279,59 @@ pub const SqliteStore = struct {
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
     }
 
+    fn upsertNodesBatchImpl(ptr: *anyopaque, nodes: []const NodeRecord) StoreError!void {
+        if (nodes.len == 0) return;
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const sql =
+            \\INSERT INTO nodes (
+            \\  node_id, account_id, region, provider_key, type_name, schema_version,
+            \\  desired_config_json, live_state_json, private_state_blob, identity_json,
+            \\  status, fencing_token, last_observed_at
+            \\) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+            \\ON CONFLICT(node_id) DO UPDATE SET
+            \\  account_id = excluded.account_id,
+            \\  region = excluded.region,
+            \\  provider_key = excluded.provider_key,
+            \\  type_name = excluded.type_name,
+            \\  schema_version = CASE WHEN excluded.schema_version > 0 THEN excluded.schema_version ELSE nodes.schema_version END,
+            \\  desired_config_json = COALESCE(excluded.desired_config_json, nodes.desired_config_json),
+            \\  live_state_json = COALESCE(excluded.live_state_json, nodes.live_state_json),
+            \\  private_state_blob = COALESCE(excluded.private_state_blob, nodes.private_state_blob),
+            \\  identity_json = COALESCE(excluded.identity_json, nodes.identity_json),
+            \\  status = CASE WHEN nodes.status = 'IN_FLIGHT' THEN nodes.status ELSE excluded.status END,
+            \\  last_observed_at = CASE WHEN excluded.last_observed_at > 0 THEN excluded.last_observed_at ELSE nodes.last_observed_at END;
+        ;
+
+        try execSimple(self.db, "BEGIN IMMEDIATE;");
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        const stmt = try prepare(self.db, sql);
+        defer _ = c.sqlite3_finalize(stmt);
+
+        for (nodes) |node| {
+            _ = c.sqlite3_reset(stmt);
+            try bindText(stmt, 1, node.node_id);
+            try bindText(stmt, 2, node.account_id);
+            try bindText(stmt, 3, node.region);
+            try bindText(stmt, 4, node.provider_key);
+            try bindText(stmt, 5, node.type_name);
+            _ = c.sqlite3_bind_int64(stmt, 6, node.schema_version);
+            try bindText(stmt, 7, node.desired_config_json);
+            try bindText(stmt, 8, node.live_state_json);
+            try bindBlob(stmt, 9, node.private_state_blob);
+            try bindText(stmt, 10, node.identity_json);
+            try bindText(stmt, 11, node.status.toString());
+            _ = c.sqlite3_bind_int64(stmt, 12, node.fencing_token);
+            _ = c.sqlite3_bind_int64(stmt, 13, node.last_observed_at);
+            if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+
+        try execSimple(self.db, "COMMIT;");
+    }
+
     fn getNodeImpl(ptr: *anyopaque, alloc: Allocator, node_id: []const u8) StoreError!?NodeRecord {
         const self = fromPtr(ptr);
         self.mu.lockUncancelable(self.io);
@@ -325,6 +382,36 @@ pub const SqliteStore = struct {
         return try list.toOwnedSlice(alloc);
     }
 
+    fn listNodesByAccountImpl(ptr: *anyopaque, alloc: Allocator, account_id: []const u8) StoreError![]NodeRecord {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const sql =
+            \\SELECT node_id, account_id, region, provider_key, type_name, schema_version,
+            \\       desired_config_json, live_state_json, private_state_blob, identity_json,
+            \\       status, fencing_token, last_observed_at
+            \\FROM nodes WHERE account_id = ?1 ORDER BY node_id;
+        ;
+        const stmt = try prepare(self.db, sql);
+        defer _ = c.sqlite3_finalize(stmt);
+        try bindText(stmt, 1, account_id);
+
+        var list: std.ArrayList(NodeRecord) = .empty;
+        errdefer {
+            for (list.items) |*item| item.deinit(alloc);
+            list.deinit(alloc);
+        }
+
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+            try list.append(alloc, try readNodeRow(alloc, stmt, 0));
+        }
+        return try list.toOwnedSlice(alloc);
+    }
+
     fn replaceEdgesForNodeImpl(ptr: *anyopaque, to_node_id: []const u8, edges: []const EdgeRecord) StoreError!void {
         const self = fromPtr(ptr);
         self.mu.lockUncancelable(self.io);
@@ -350,6 +437,41 @@ pub const SqliteStore = struct {
             try bindText(ins_stmt, 3, e.edge_kind);
             try bindText(ins_stmt, 4, e.ref_path);
             if (c.sqlite3_step(ins_stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+
+        try execSimple(self.db, "COMMIT;");
+    }
+
+    fn replaceEdgesBatchImpl(ptr: *anyopaque, to_node_ids: []const []const u8, edges: []const EdgeRecord) StoreError!void {
+        if (to_node_ids.len == 0 and edges.len == 0) return;
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        try execSimple(self.db, "BEGIN IMMEDIATE;");
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        if (to_node_ids.len > 0) {
+            const del_stmt = try prepare(self.db, "DELETE FROM edges WHERE to_node_id = ?1;");
+            defer _ = c.sqlite3_finalize(del_stmt);
+            for (to_node_ids) |nid| {
+                _ = c.sqlite3_reset(del_stmt);
+                try bindText(del_stmt, 1, nid);
+                if (c.sqlite3_step(del_stmt) != c.SQLITE_DONE) return error.DatabaseError;
+            }
+        }
+
+        if (edges.len > 0) {
+            const ins_stmt = try prepare(self.db, "INSERT OR REPLACE INTO edges (from_node_id, to_node_id, edge_kind, ref_path) VALUES (?1, ?2, ?3, ?4);");
+            defer _ = c.sqlite3_finalize(ins_stmt);
+            for (edges) |e| {
+                _ = c.sqlite3_reset(ins_stmt);
+                try bindText(ins_stmt, 1, e.from_node_id);
+                try bindText(ins_stmt, 2, e.to_node_id);
+                try bindText(ins_stmt, 3, e.edge_kind);
+                try bindText(ins_stmt, 4, e.ref_path);
+                if (c.sqlite3_step(ins_stmt) != c.SQLITE_DONE) return error.DatabaseError;
+            }
         }
 
         try execSimple(self.db, "COMMIT;");

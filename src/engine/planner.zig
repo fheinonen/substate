@@ -233,51 +233,101 @@ pub fn planGraph(
         try stored_map.put(alloc, n.node_id, n);
     }
 
-    // 2. Sync IR metadata & edges to store when not in strict read-only shadow mode.
+    // Build O(1) IR lookup & incoming-edge index to eliminate O(N*E) scans at 10,000+ nodes.
+    var ir_map: std.StringHashMapUnmanaged(*const ir_mod.NodeSpec) = .{};
+    defer ir_map.deinit(alloc);
+    try ir_map.ensureTotalCapacity(alloc, @intCast(graph_ir.nodes.len));
+    for (graph_ir.nodes) |*n| ir_map.putAssumeCapacity(n.id, n);
+
+    var incoming_edges: std.StringHashMapUnmanaged(std.ArrayList(*const ir_mod.EdgeSpec)) = .{};
+    defer {
+        var it = incoming_edges.valueIterator();
+        while (it.next()) |l| l.deinit(alloc);
+        incoming_edges.deinit(alloc);
+    }
+    for (graph_ir.edges) |*e| {
+        const gop = try incoming_edges.getOrPut(alloc, e.to_node_id);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(alloc, e);
+    }
+
+    // 2. Sync ONLY new or metadata-changed IR nodes & edges in ONE batched SQLite transaction.
     if (!opts.shadow_mode and !opts.destroy_all) {
+        var nodes_to_sync: std.ArrayList(gs.NodeRecord) = .empty;
+        defer nodes_to_sync.deinit(alloc);
+        var edge_targets_to_sync: std.ArrayList([]const u8) = .empty;
+        defer edge_targets_to_sync.deinit(alloc);
+        var edges_to_sync: std.ArrayList(gs.EdgeRecord) = .empty;
+        defer edges_to_sync.deinit(alloc);
+
         for (graph_ir.nodes) |node| {
             const prev = stored_map.get(node.id);
-            try store.upsertNode(.{
-                .node_id = node.id,
-                .account_id = node.account_id,
-                .region = node.region,
-                .provider_key = node.provider_key,
-                .type_name = node.type_name,
-                .schema_version = if (prev) |p| p.schema_version else 0,
-                .desired_config_json = null, // only updated atomically by commitApplyIntent
-                .live_state_json = null, // upsert preserves existing live_state via COALESCE
-                .private_state_blob = null,
-                .identity_json = null,
-                .status = if (prev) |p| p.status else .CLEAN,
-                .fencing_token = if (prev) |p| p.fencing_token else 0,
-                .last_observed_at = if (prev) |p| p.last_observed_at else 0,
-            });
+            const meta_same = if (prev) |p|
+                std.mem.eql(u8, p.account_id, node.account_id) and
+                    std.mem.eql(u8, p.region, node.region) and
+                    std.mem.eql(u8, p.provider_key, node.provider_key) and
+                    std.mem.eql(u8, p.type_name, node.type_name)
+            else
+                false;
 
-            var node_edges: std.ArrayList(gs.EdgeRecord) = .empty;
-            defer node_edges.deinit(alloc);
-            for (graph_ir.edges) |e| {
-                if (std.mem.eql(u8, e.to_node_id, node.id)) {
-                    try node_edges.append(alloc, .{
-                        .from_node_id = e.from_node_id,
-                        .to_node_id = e.to_node_id,
-                        .edge_kind = e.edge_kind.toString(),
-                        .ref_path = e.ref_path,
-                    });
+            const cfg_same = if (prev) |p|
+                if (p.desired_config_json) |dc| std.mem.eql(u8, dc, node.config_json) else false
+            else
+                false;
+
+            if (!meta_same) {
+                try nodes_to_sync.append(alloc, .{
+                    .node_id = node.id,
+                    .account_id = node.account_id,
+                    .region = node.region,
+                    .provider_key = node.provider_key,
+                    .type_name = node.type_name,
+                    .schema_version = if (prev) |p| p.schema_version else 0,
+                    .desired_config_json = null, // only updated atomically by commitApplyIntent
+                    .live_state_json = null,
+                    .private_state_blob = null,
+                    .identity_json = null,
+                    .status = if (prev) |p| p.status else .CLEAN,
+                    .fencing_token = if (prev) |p| p.fencing_token else 0,
+                    .last_observed_at = if (prev) |p| p.last_observed_at else 0,
+                });
+            }
+
+            // Re-sync edges only when node is new or its config/metadata changed.
+            if (!meta_same or !cfg_same) {
+                try edge_targets_to_sync.append(alloc, node.id);
+                if (incoming_edges.get(node.id)) |elist| {
+                    for (elist.items) |e| {
+                        try edges_to_sync.append(alloc, .{
+                            .from_node_id = e.from_node_id,
+                            .to_node_id = e.to_node_id,
+                            .edge_kind = e.edge_kind.toString(),
+                            .ref_path = e.ref_path,
+                        });
+                    }
                 }
             }
-            try store.replaceEdgesForNode(node.id, node_edges.items);
+        }
+
+        if (nodes_to_sync.items.len > 0) {
+            try store.upsertNodesBatch(nodes_to_sync.items);
+        }
+        if (edge_targets_to_sync.items.len > 0) {
+            try store.replaceEdgesBatch(edge_targets_to_sync.items, edges_to_sync.items);
         }
     }
 
-    // 3. Build topological order for IR nodes.
+    // 3. Build topological order for IR nodes in O((V + E) log V).
     var ir_ids: std.ArrayList([]const u8) = .empty;
     defer ir_ids.deinit(alloc);
-    for (graph_ir.nodes) |n| try ir_ids.append(alloc, n.id);
+    try ir_ids.ensureTotalCapacity(alloc, graph_ir.nodes.len);
+    for (graph_ir.nodes) |n| ir_ids.appendAssumeCapacity(n.id);
 
     var dag_edges: std.ArrayList(dag.Edge) = .empty;
     defer dag_edges.deinit(alloc);
+    try dag_edges.ensureTotalCapacity(alloc, graph_ir.edges.len);
     for (graph_ir.edges) |e| {
-        try dag_edges.append(alloc, .{ .from = e.from_node_id, .to = e.to_node_id });
+        dag_edges.appendAssumeCapacity(.{ .from = e.from_node_id, .to = e.to_node_id });
     }
 
     const sorted_ids = try dag.topoSort(alloc, ir_ids.items, dag_edges.items);
@@ -313,15 +363,17 @@ pub fn planGraph(
 
     if (!opts.destroy_all) {
         for (sorted_ids) |nid| {
-            const spec = graph_ir.findNode(nid).?;
+            const spec = ir_map.get(nid).?;
             const stored = stored_map.get(nid);
 
-            // Check if any upstream dependency is dirty/mutating.
+            // O(in_degree) check if any upstream dependency is dirty/mutating.
             var has_dirty_dep = false;
-            for (graph_ir.edges) |e| {
-                if (std.mem.eql(u8, e.to_node_id, nid) and dirty_upstream.contains(e.from_node_id)) {
-                    has_dirty_dep = true;
-                    break;
+            if (incoming_edges.get(nid)) |elist| {
+                for (elist.items) |e| {
+                    if (dirty_upstream.contains(e.from_node_id)) {
+                        has_dirty_dep = true;
+                        break;
+                    }
                 }
             }
 
@@ -365,10 +417,10 @@ pub fn planGraph(
                 continue;
             }
 
-            // Fast local path: node is CLEAN, has live_state, desired config unchanged, no dirty upstream, not forcing refresh.
+            // Fast local path: raw string equality avoids JSON parsing for 99.9% of clean nodes!
             const config_unchanged = if (stored) |st|
                 if (st.desired_config_json) |prev_cfg|
-                    ir_mod.jsonEqual(alloc, prev_cfg, spec.config_json)
+                    std.mem.eql(u8, prev_cfg, spec.config_json) or ir_mod.jsonEqual(alloc, prev_cfg, spec.config_json)
                 else
                     false
             else
@@ -554,12 +606,6 @@ pub fn planGraph(
         for (graph_ir.nodes) |n| try ir_set.put(alloc, n.id, {});
     }
 
-    const stored_edges = try store.listEdges(alloc);
-    defer {
-        for (stored_edges) |*e| e.deinit(alloc);
-        alloc.free(stored_edges);
-    }
-
     var del_ids: std.ArrayList([]const u8) = .empty;
     defer del_ids.deinit(alloc);
     for (existing_nodes) |n| {
@@ -568,6 +614,11 @@ pub fn planGraph(
         }
     }
     if (del_ids.items.len > 0) {
+        const stored_edges = try store.listEdges(alloc);
+        defer {
+            for (stored_edges) |*e| e.deinit(alloc);
+            alloc.free(stored_edges);
+        }
         var del_edges: std.ArrayList(dag.Edge) = .empty;
         defer del_edges.deinit(alloc);
         for (stored_edges) |e| {

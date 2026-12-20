@@ -59,7 +59,10 @@ pub fn ingestCloudTrailEvent(
     }
     if (needles.items.len == 0) return 0;
 
-    const nodes = try store.listNodes(alloc);
+    const nodes = if (event_account) |acc|
+        try store.listNodesByAccount(alloc, acc)
+    else
+        try store.listNodes(alloc);
     defer {
         for (nodes) |*n| n.deinit(alloc);
         alloc.free(nodes);

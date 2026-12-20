@@ -11,117 +11,153 @@ pub const Edge = struct {
     to: []const u8,
 };
 
-/// Returns node IDs in deterministic topological order (dependencies before dependents).
-/// Detects cycles and returns `error.CycleDetected`.
+const IndexedGraph = struct {
+    in_degree: []u32,
+    adj: []std.ArrayList(u32),
+
+    fn init(alloc: Allocator, node_ids: []const []const u8, edges: []const Edge) DagError!IndexedGraph {
+        const n = node_ids.len;
+        var id_to_idx: std.StringHashMapUnmanaged(u32) = .{};
+        defer id_to_idx.deinit(alloc);
+        try id_to_idx.ensureTotalCapacity(alloc, @intCast(n));
+
+        for (node_ids, 0..) |id, i| {
+            id_to_idx.putAssumeCapacity(id, @intCast(i));
+        }
+
+        const in_degree = try alloc.alloc(u32, n);
+        errdefer alloc.free(in_degree);
+        @memset(in_degree, 0);
+
+        const adj = try alloc.alloc(std.ArrayList(u32), n);
+        errdefer {
+            for (adj) |*list| list.deinit(alloc);
+            alloc.free(adj);
+        }
+        for (adj) |*list| list.* = .empty;
+
+        var seen_edges: std.AutoHashMapUnmanaged(u64, void) = .{};
+        defer seen_edges.deinit(alloc);
+        try seen_edges.ensureTotalCapacity(alloc, @intCast(edges.len));
+
+        for (edges) |e| {
+            const u = id_to_idx.get(e.from) orelse continue;
+            const v = id_to_idx.get(e.to) orelse continue;
+            if (u == v) return error.CycleDetected;
+            const key: u64 = (@as(u64, u) << 32) | @as(u64, v);
+            const gop = seen_edges.getOrPutAssumeCapacity(key);
+            if (!gop.found_existing) {
+                try adj[u].append(alloc, v);
+                in_degree[v] += 1;
+            }
+        }
+
+        return .{ .in_degree = in_degree, .adj = adj };
+    }
+
+    fn deinit(self: *IndexedGraph, alloc: Allocator) void {
+        alloc.free(self.in_degree);
+        for (self.adj) |*list| list.deinit(alloc);
+        alloc.free(self.adj);
+    }
+};
+
+/// Binary min-heap of node indices ordered lexicographically by `node_ids[idx]`.
+const IndexMinHeap = struct {
+    items: std.ArrayList(u32) = .empty,
+    node_ids: []const []const u8,
+
+    fn deinit(self: *IndexMinHeap, alloc: Allocator) void {
+        self.items.deinit(alloc);
+    }
+
+    fn less(self: *const IndexMinHeap, a: u32, b: u32) bool {
+        return std.mem.order(u8, self.node_ids[a], self.node_ids[b]) == .lt;
+    }
+
+    fn push(self: *IndexMinHeap, alloc: Allocator, idx: u32) Allocator.Error!void {
+        try self.items.append(alloc, idx);
+        var i = self.items.items.len - 1;
+        while (i > 0) {
+            const parent = (i - 1) / 2;
+            if (!self.less(self.items.items[i], self.items.items[parent])) break;
+            std.mem.swap(u32, &self.items.items[i], &self.items.items[parent]);
+            i = parent;
+        }
+    }
+
+    fn pop(self: *IndexMinHeap) ?u32 {
+        if (self.items.items.len == 0) return null;
+        const top = self.items.items[0];
+        const last = self.items.pop().?;
+        if (self.items.items.len > 0) {
+            self.items.items[0] = last;
+            var i: usize = 0;
+            const len = self.items.items.len;
+            while (true) {
+                const left = 2 * i + 1;
+                const right = 2 * i + 2;
+                var smallest = i;
+                if (left < len and self.less(self.items.items[left], self.items.items[smallest])) {
+                    smallest = left;
+                }
+                if (right < len and self.less(self.items.items[right], self.items.items[smallest])) {
+                    smallest = right;
+                }
+                if (smallest == i) break;
+                std.mem.swap(u32, &self.items.items[i], &self.items.items[smallest]);
+                i = smallest;
+            }
+        }
+        return top;
+    }
+};
+
+/// Returns node IDs in deterministic topological order (dependencies before dependents)
+/// in O((V + E) log V) time. Detects cycles and returns `error.CycleDetected`.
 pub fn topoSort(alloc: Allocator, node_ids: []const []const u8, edges: []const Edge) DagError![][]const u8 {
-    var in_degree: std.StringHashMapUnmanaged(usize) = .{};
-    defer in_degree.deinit(alloc);
+    var g = try IndexedGraph.init(alloc, node_ids, edges);
+    defer g.deinit(alloc);
 
-    var adj: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .{};
-    defer {
-        var it = adj.valueIterator();
-        while (it.next()) |list| list.deinit(alloc);
-        adj.deinit(alloc);
+    var heap = IndexMinHeap{ .node_ids = node_ids };
+    defer heap.deinit(alloc);
+
+    for (g.in_degree, 0..) |deg, i| {
+        if (deg == 0) try heap.push(alloc, @intCast(i));
     }
 
-    for (node_ids) |id| {
-        try in_degree.put(alloc, id, 0);
-        try adj.put(alloc, id, .empty);
-    }
+    var result = try alloc.alloc([]const u8, node_ids.len);
+    errdefer alloc.free(result);
+    var out_len: usize = 0;
 
-    for (edges) |e| {
-        if (!in_degree.contains(e.from) or !in_degree.contains(e.to)) continue;
-        if (std.mem.eql(u8, e.from, e.to)) return error.CycleDetected;
-        const list = adj.getPtr(e.from).?;
-        // Avoid duplicate edges inflating in-degree.
-        var dup = false;
-        for (list.items) |existing| {
-            if (std.mem.eql(u8, existing, e.to)) {
-                dup = true;
-                break;
+    while (heap.pop()) |u| {
+        result[out_len] = node_ids[u];
+        out_len += 1;
+        for (g.adj[u].items) |v| {
+            g.in_degree[v] -= 1;
+            if (g.in_degree[v] == 0) {
+                try heap.push(alloc, v);
             }
         }
-        if (!dup) {
-            try list.append(alloc, e.to);
-            in_degree.getPtr(e.to).?.* += 1;
-        }
     }
 
-    var ready: std.ArrayList([]const u8) = .empty;
-    defer ready.deinit(alloc);
-
-    for (node_ids) |id| {
-        if (in_degree.get(id).? == 0) {
-            try ready.append(alloc, id);
-        }
-    }
-    sortStrings(ready.items);
-
-    var result: std.ArrayList([]const u8) = .empty;
-    errdefer result.deinit(alloc);
-
-    while (ready.items.len > 0) {
-        const cur = ready.orderedRemove(0);
-        try result.append(alloc, cur);
-
-        const neighbors = adj.get(cur).?;
-        var added = false;
-        for (neighbors.items) |nxt| {
-            const deg_ptr = in_degree.getPtr(nxt).?;
-            deg_ptr.* -= 1;
-            if (deg_ptr.* == 0) {
-                try ready.append(alloc, nxt);
-                added = true;
-            }
-        }
-        if (added) sortStrings(ready.items);
-    }
-
-    if (result.items.len != node_ids.len) {
-        return error.CycleDetected;
-    }
-    return try result.toOwnedSlice(alloc);
+    if (out_len != node_ids.len) return error.CycleDetected;
+    return result;
 }
 
-/// Groups nodes into parallel execution waves: all nodes in wave `k` have their
-/// dependencies satisfied by waves `0..k-1`, so every node inside a wave can execute concurrently.
+/// Groups nodes into parallel execution waves in O((V + E) log V) time: all nodes in wave `k`
+/// have their dependencies satisfied by waves `0..k-1`, so every node inside a wave can run concurrently.
 pub fn computeWaves(alloc: Allocator, node_ids: []const []const u8, edges: []const Edge) DagError![][][]const u8 {
-    var in_degree: std.StringHashMapUnmanaged(usize) = .{};
-    defer in_degree.deinit(alloc);
+    var g = try IndexedGraph.init(alloc, node_ids, edges);
+    defer g.deinit(alloc);
 
-    var adj: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .{};
-    defer {
-        var it = adj.valueIterator();
-        while (it.next()) |list| list.deinit(alloc);
-        adj.deinit(alloc);
-    }
-
-    for (node_ids) |id| {
-        try in_degree.put(alloc, id, 0);
-        try adj.put(alloc, id, .empty);
-    }
-
-    for (edges) |e| {
-        if (!in_degree.contains(e.from) or !in_degree.contains(e.to)) continue;
-        if (std.mem.eql(u8, e.from, e.to)) return error.CycleDetected;
-        const list = adj.getPtr(e.from).?;
-        var dup = false;
-        for (list.items) |existing| {
-            if (std.mem.eql(u8, existing, e.to)) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup) {
-            try list.append(alloc, e.to);
-            in_degree.getPtr(e.to).?.* += 1;
-        }
-    }
-
-    var current: std.ArrayList([]const u8) = .empty;
+    var current: std.ArrayList(u32) = .empty;
     defer current.deinit(alloc);
-    for (node_ids) |id| {
-        if (in_degree.get(id).? == 0) try current.append(alloc, id);
+    var next: std.ArrayList(u32) = .empty;
+    defer next.deinit(alloc);
+
+    for (g.in_degree, 0..) |deg, i| {
+        if (deg == 0) try current.append(alloc, @intCast(i));
     }
 
     var waves: std.ArrayList([][]const u8) = .empty;
@@ -132,21 +168,22 @@ pub fn computeWaves(alloc: Allocator, node_ids: []const []const u8, edges: []con
 
     var visited: usize = 0;
     while (current.items.len > 0) {
-        sortStrings(current.items);
-        const wave = try alloc.dupe([]const u8, current.items);
+        const wave = try alloc.alloc([]const u8, current.items.len);
+        for (current.items, 0..) |u, idx| wave[idx] = node_ids[u];
+        sortStrings(wave);
         try waves.append(alloc, wave);
         visited += wave.len;
 
-        current.clearRetainingCapacity();
-        for (wave) |cur| {
-            for (adj.get(cur).?.items) |nxt| {
-                const deg = in_degree.getPtr(nxt).?;
-                deg.* -= 1;
-                if (deg.* == 0) {
-                    try current.append(alloc, nxt);
+        next.clearRetainingCapacity();
+        for (current.items) |u| {
+            for (g.adj[u].items) |v| {
+                g.in_degree[v] -= 1;
+                if (g.in_degree[v] == 0) {
+                    try next.append(alloc, v);
                 }
             }
         }
+        std.mem.swap(std.ArrayList(u32), &current, &next);
     }
 
     if (visited != node_ids.len) return error.CycleDetected;
@@ -159,6 +196,18 @@ pub fn transitiveDependents(
     seeds: []const []const u8,
     edges: []const Edge,
 ) Allocator.Error![][]const u8 {
+    var adj: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .{};
+    defer {
+        var it = adj.valueIterator();
+        while (it.next()) |l| l.deinit(alloc);
+        adj.deinit(alloc);
+    }
+    for (edges) |e| {
+        const gop = try adj.getOrPut(alloc, e.from);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(alloc, e.to);
+    }
+
     var visited: std.StringHashMapUnmanaged(void) = .{};
     defer visited.deinit(alloc);
 
@@ -175,10 +224,12 @@ pub fn transitiveDependents(
     var idx: usize = 0;
     while (idx < queue.items.len) : (idx += 1) {
         const cur = queue.items[idx];
-        for (edges) |e| {
-            if (std.mem.eql(u8, e.from, cur) and !visited.contains(e.to)) {
-                try visited.put(alloc, e.to, {});
-                try queue.append(alloc, e.to);
+        if (adj.get(cur)) |neighbors| {
+            for (neighbors.items) |nxt| {
+                if (!visited.contains(nxt)) {
+                    try visited.put(alloc, nxt, {});
+                    try queue.append(alloc, nxt);
+                }
             }
         }
     }
@@ -196,7 +247,6 @@ pub fn extractAwsService(type_name: []const u8) []const u8 {
     else
         return type_name;
 
-    // EC2 networking resources share the EC2 API rate-limit bucket in AWS.
     const ec2_prefixes = [_][]const u8{
         "vpc",
         "subnet",
