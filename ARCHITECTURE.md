@@ -226,7 +226,7 @@ sequenceDiagram
 
 Drift detection is decoupled from CI plans so plans stay fast without blinding operators to out-of-band console changes:
 
-1. **Event-Driven Dirty Marking (Option B)**: Each AWS account's free default EventBridge bus routes mutating CloudTrail API calls (`readOnly = false`) to an SQS queue (zero extra CloudTrail trails, zero CloudTrail Data Events, zero AWS Config). `substate observe` long-polls SQS (`WaitTimeSeconds = 20`), matches resource IDs/ARNs against tracked nodes, and marks them `DRIFTED`.
+1. **Event-Driven Dirty Marking (Option B)**: Each AWS account's free default EventBridge bus routes mutating CloudTrail API calls (`readOnly = false`) to an SQS queue (zero extra CloudTrail trails, zero CloudTrail Data Events, zero AWS Config). `substate observe` long-polls SQS (`WaitTimeSeconds = 20`), suppresses self-echoes from `substate`'s own applies via both `detail.eventTime <= node.last_observed_at` causality filtering and optional `--ignore-principal` / `$SUBSTATE_IGNORE_PRINCIPALS` IAM ARN prefix filtering (while still deleting filtered SQS messages), matches remaining resource IDs/ARNs against tracked nodes, and marks them `DRIFTED`.
 2. **Prioritized Background Sweeps**: Polls `DRIFTED` / `RECONCILE_NEEDED` nodes first, then oldest `last_observed_at`, under a low-rate adaptive scheduler.
 3. **Coalescing & Safety**:
    - `ReadSingleflight` coalesces concurrent reads targeting the same `node_id` into a single `resource.read` RPC (propagating read errors to coalesced waiters).

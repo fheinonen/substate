@@ -70,6 +70,7 @@ const usage_text =
     \\  --daemon                       Run continuous observer loop
     \\  --interval <sec>               Observer poll interval in seconds (default: 30)
     \\  --sqs-queue-url <url>          SQS queue URL for Option B EventBridge CloudTrail events
+    \\  --ignore-principal <prefix>    Ignore CloudTrail events from IAM ARN/prefix (repeatable; or $SUBSTATE_IGNORE_PRINCIPALS)
     \\  --aws-profile <name>           AWS CLI profile for SQS polling (default: $AWS_PROFILE)
     \\  --wait-sec <0..20>             SQS long-poll wait time in seconds (default: 20)
     \\  --drifted-only                 Only refresh DRIFTED/RECONCILE_NEEDED nodes during observe sweep
@@ -146,6 +147,7 @@ const CliConfig = struct {
     out_path: ?[]const u8 = null,
     protected_types: std.ArrayList([]const u8) = .empty,
     allowed_prefixes: std.ArrayList([]const u8) = .empty,
+    ignore_principals: std.ArrayList([]const u8) = .empty,
     hcl_vars: std.ArrayList([]const u8) = .empty,
     hcl_var_files: std.ArrayList([]const u8) = .empty,
     provider_maps: std.ArrayList([]const u8) = .empty,
@@ -188,6 +190,13 @@ fn runCli(init: std.process.Init) !void {
         if (v.len > 0) cfg.metrics_out = v;
     }
     if (init.environ_map.get("SUBSTATE_SQS_QUEUE_URL")) |v| cfg.sqs_queue_url = v;
+    if (init.environ_map.get("SUBSTATE_IGNORE_PRINCIPALS")) |v| {
+        var it = std.mem.splitScalar(u8, v, ',');
+        while (it.next()) |tok| {
+            const trimmed = std.mem.trim(u8, tok, " \t\r\n");
+            if (trimmed.len > 0) try cfg.ignore_principals.append(alloc, trimmed);
+        }
+    }
     if (init.environ_map.get("SUBSTATE_OBSERVER_ID")) |v| {
         if (v.len > 0) cfg.observer_id = v;
     }
@@ -337,6 +346,9 @@ fn runCli(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--sqs-queue-url") and i + 1 < args.len) {
             i += 1;
             cfg.sqs_queue_url = args[i];
+        } else if (std.mem.eql(u8, arg, "--ignore-principal") and i + 1 < args.len) {
+            i += 1;
+            try cfg.ignore_principals.append(alloc, args[i]);
         } else if (std.mem.eql(u8, arg, "--aws-profile") and i + 1 < args.len) {
             i += 1;
             cfg.aws_profile = args[i];
@@ -571,7 +583,9 @@ fn runCli(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "ingest-event")) {
         if (cfg.positionals.items.len == 0) return error.MissingArgument;
         const ev_bytes = try Io.Dir.cwd().readFileAlloc(io, cfg.positionals.items[0], alloc, .limited(16 * 1024 * 1024));
-        const marked = try substate.observer.ingestCloudTrailEvent(alloc, io, store, ev_bytes);
+        const marked = try substate.observer.ingestCloudTrailEventWithOptions(alloc, io, store, ev_bytes, .{
+            .ignore_principals = cfg.ignore_principals.items,
+        });
         try out.print("Marked {d} node(s) DRIFTED from event.\n", .{marked});
         return;
     }
@@ -640,6 +654,7 @@ fn runCli(init: std.process.Init) !void {
                     .region = cfg.region,
                     .aws_profile = cfg.aws_profile,
                     .wait_time_sec = cfg.wait_sec,
+                    .ignore_principals = cfg.ignore_principals.items,
                 }) catch |err| {
                     const err_now = substate.executor.nowUnixSeconds(io);
                     health_state.recordFailure(err_now, @errorName(err));

@@ -220,6 +220,7 @@ Use the built-in `substate observe-health` command directly as your ECS containe
     "substate", "observe", "--daemon",
     "--db", "postgres://user:pass@rds-host:5432/substate?sslmode=verify-full",
     "--sqs-queue-url", "https://sqs.eu-north-1.amazonaws.com/111122223333/substate-drift",
+    "--ignore-principal", "arn:aws:iam::111122223333:role/substate-ci-deployer",
     "--observer-id", "fargate-observer-eu-north-1",
     "--health-file", "/tmp/substate-observe-health.json"
   ],

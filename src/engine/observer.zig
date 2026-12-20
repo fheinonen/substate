@@ -138,6 +138,132 @@ pub const ReadSingleflight = struct {
     }
 };
 
+pub const IngestOptions = struct {
+    /// IAM principal ARN/ID prefixes to ignore when ingesting CloudTrail events
+    /// (e.g. `arn:aws:iam::111122223333:role/substate-deployer` or
+    /// `arn:aws:sts::111122223333:assumed-role/substate-deployer/`).
+    /// Checked against `detail.userIdentity.arn`, `detail.userIdentity.principalId`,
+    /// and `detail.userIdentity.sessionContext.sessionIssuer.arn`.
+    ignore_principals: []const []const u8 = &.{},
+};
+
+/// Parses an RFC3339 timestamp (e.g. CloudTrail `2026-12-20T18:55:12Z`,
+/// `2026-12-20T18:55:12.123Z`, or `2026-12-20T20:55:12+02:00`) into Unix epoch seconds.
+pub fn parseRfc3339Unix(raw: []const u8) ?i64 {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len < 20) return null;
+    if (s[4] != '-' or s[7] != '-' or (s[10] != 'T' and s[10] != 't' and s[10] != ' ') or s[13] != ':' or s[16] != ':') {
+        return null;
+    }
+
+    const year = std.fmt.parseInt(i64, s[0..4], 10) catch return null;
+    const month = std.fmt.parseInt(i64, s[5..7], 10) catch return null;
+    const day = std.fmt.parseInt(i64, s[8..10], 10) catch return null;
+    const hour = std.fmt.parseInt(i64, s[11..13], 10) catch return null;
+    const minute = std.fmt.parseInt(i64, s[14..16], 10) catch return null;
+    const second = std.fmt.parseInt(i64, s[17..19], 10) catch return null;
+
+    if (month < 1 or month > 12 or day < 1 or day > 31) return null;
+    if (hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 60) return null;
+
+    var pos: usize = 19;
+    if (pos < s.len and s[pos] == '.') {
+        pos += 1;
+        const frac_start = pos;
+        while (pos < s.len and s[pos] >= '0' and s[pos] <= '9') : (pos += 1) {}
+        if (pos == frac_start) return null;
+    }
+
+    if (pos >= s.len) return null;
+    var tz_offset_sec: i64 = 0;
+    if (s[pos] == 'Z' or s[pos] == 'z') {
+        if (pos + 1 != s.len) return null;
+    } else if (s[pos] == '+' or s[pos] == '-') {
+        const sign: i64 = if (s[pos] == '+') 1 else -1;
+        if (pos + 6 != s.len or s[pos + 3] != ':') return null;
+        const tz_h = std.fmt.parseInt(i64, s[pos + 1 .. pos + 3], 10) catch return null;
+        const tz_m = std.fmt.parseInt(i64, s[pos + 4 .. pos + 6], 10) catch return null;
+        if (tz_h < 0 or tz_h > 23 or tz_m < 0 or tz_m > 59) return null;
+        tz_offset_sec = sign * (tz_h * 3600 + tz_m * 60);
+    } else {
+        return null;
+    }
+
+    // Howard Hinnant's civil-to-days algorithm (exact proleptic Gregorian calendar).
+    const yr: i64 = if (month <= 2) year - 1 else year;
+    const era: i64 = @divFloor(yr, 400);
+    const yoe: i64 = yr - era * 400;
+    const mp: i64 = if (month > 2) month - 3 else month + 9;
+    const doy: i64 = @divFloor(153 * mp + 2, 5) + day - 1;
+    const doe: i64 = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
+    const days: i64 = era * 146097 + doe - 719468;
+
+    return days * 86400 + hour * 3600 + minute * 60 + second - tz_offset_sec;
+}
+
+fn matchesAnyPrefix(candidate: []const u8, prefixes: []const []const u8) bool {
+    for (prefixes) |raw_pref| {
+        const pref = std.mem.trim(u8, raw_pref, " \t\r\n");
+        if (pref.len == 0) continue;
+        if (std.mem.startsWith(u8, candidate, pref)) return true;
+    }
+    return false;
+}
+
+fn isIgnoredPrincipal(root: std.json.ObjectMap, ignore_principals: []const []const u8) bool {
+    if (ignore_principals.len == 0) return false;
+    const det_val = root.get("detail") orelse return false;
+    const det = switch (det_val) {
+        .object => |o| o,
+        else => return false,
+    };
+    const ui_val = det.get("userIdentity") orelse return false;
+    const ui = switch (ui_val) {
+        .object => |o| o,
+        else => return false,
+    };
+
+    if (ui.get("arn")) |v| {
+        if (v == .string and matchesAnyPrefix(v.string, ignore_principals)) return true;
+    }
+    if (ui.get("principalId")) |v| {
+        if (v == .string and matchesAnyPrefix(v.string, ignore_principals)) return true;
+    }
+    if (ui.get("sessionContext")) |sc_val| {
+        if (sc_val == .object) {
+            if (sc_val.object.get("sessionIssuer")) |si_val| {
+                if (si_val == .object) {
+                    if (si_val.object.get("arn")) |v| {
+                        if (v == .string and matchesAnyPrefix(v.string, ignore_principals)) return true;
+                    }
+                    if (si_val.object.get("principalId")) |v| {
+                        if (v == .string and matchesAnyPrefix(v.string, ignore_principals)) return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn extractEventTimestamp(root: std.json.ObjectMap) ?i64 {
+    if (root.get("detail")) |det_val| {
+        if (det_val == .object) {
+            if (det_val.object.get("eventTime")) |et| {
+                if (et == .string) {
+                    if (parseRfc3339Unix(et.string)) |ts| return ts;
+                }
+            }
+        }
+    }
+    if (root.get("time")) |t| {
+        if (t == .string) {
+            if (parseRfc3339Unix(t.string)) |ts| return ts;
+        }
+    }
+    return null;
+}
+
 /// Ingests an AWS EventBridge / CloudTrail JSON event and marks matching resource nodes
 /// in the `GraphStore` as `DRIFTED` so the background observer prioritizes them for
 /// immediate `resource.read` refresh.
@@ -146,6 +272,21 @@ pub fn ingestCloudTrailEvent(
     io: Io,
     store: gs.GraphStore,
     event_json: []const u8,
+) !usize {
+    return ingestCloudTrailEventWithOptions(alloc, io, store, event_json, .{});
+}
+
+/// Ingests an AWS EventBridge / CloudTrail JSON event with self-echo suppression:
+/// 1. Skips events initiated by any IAM principal matching `opts.ignore_principals`.
+/// 2. Skips delayed CloudTrail echoes whose `detail.eventTime` (or top-level `time`)
+///    is `<= node.last_observed_at` on already-`CLEAN` nodes (e.g., `substate apply`'s
+///    own mutation arriving 10-60s late via EventBridge/SQS).
+pub fn ingestCloudTrailEventWithOptions(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    event_json: []const u8,
+    opts: IngestOptions,
 ) !usize {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -158,6 +299,10 @@ pub fn ingestCloudTrailEvent(
         .object => |o| o,
         else => return error.InvalidEventJson,
     };
+
+    if (isIgnoredPrincipal(root, opts.ignore_principals)) return 0;
+
+    const event_time = extractEventTimestamp(root);
 
     const event_account: ?[]const u8 = if (root.get("account")) |av|
         if (av == .string) av.string else null
@@ -194,7 +339,17 @@ pub fn ingestCloudTrailEvent(
         if (event_account) |acc| {
             if (!std.mem.eql(u8, node.account_id, acc)) continue;
         }
+        if (node.status == .IN_FLIGHT) continue;
         const live = node.live_state_json orelse continue;
+
+        // Causality filter: if this event occurred at or before the node's last verified-clean
+        // commit/observation timestamp (e.g. a delayed CloudTrail echo from `substate apply`),
+        // do not re-mark the node DRIFTED.
+        if (event_time) |et| {
+            if (node.status == .CLEAN and node.last_observed_at > 0 and et <= node.last_observed_at) {
+                continue;
+            }
+        }
 
         var matched = false;
         for (needles.items) |needle| {
@@ -513,6 +668,7 @@ pub const SqsPollOptions = struct {
     aws_profile: ?[]const u8 = null,
     max_messages: u8 = 10,
     wait_time_sec: u8 = 20, // SQS long polling (AGENTS.md cost guardrail #4)
+    ignore_principals: []const []const u8 = &.{},
 };
 
 pub const SqsPollSummary = struct {
@@ -539,6 +695,19 @@ pub fn processSqsReceivePayload(
     io: Io,
     store: gs.GraphStore,
     sqs_json: []const u8,
+) !SqsParseOutcome {
+    return processSqsReceivePayloadWithOptions(alloc, io, store, sqs_json, .{});
+}
+
+/// Parses an AWS SQS `receive-message` JSON response with CloudTrail self-echo filtering
+/// (`eventTime <= last_observed_at` and `opts.ignore_principals`). Receipt handles are
+/// always returned so ignored self-echo messages are cleanly deleted from SQS.
+pub fn processSqsReceivePayloadWithOptions(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    sqs_json: []const u8,
+    opts: IngestOptions,
 ) !SqsParseOutcome {
     const trimmed = std.mem.trim(u8, sqs_json, " \r\n\t");
     if (trimmed.len == 0) {
@@ -591,7 +760,7 @@ pub fn processSqsReceivePayload(
 
         if (msg_val.object.get("Body")) |body_val| {
             if (body_val == .string and body_val.string.len > 0) {
-                marked += ingestCloudTrailEvent(alloc, io, store, body_val.string) catch 0;
+                marked += ingestCloudTrailEventWithOptions(alloc, io, store, body_val.string, opts) catch 0;
             }
         }
         if (msg_val.object.get("ReceiptHandle")) |rh_val| {
@@ -646,7 +815,9 @@ pub fn pollSqsQueueOnce(
     const recv_out = try runAwsCaptureStdout(alloc, io, argv.items);
     defer alloc.free(recv_out);
 
-    var outcome = try processSqsReceivePayload(alloc, io, store, recv_out);
+    var outcome = try processSqsReceivePayloadWithOptions(alloc, io, store, recv_out, .{
+        .ignore_principals = opts.ignore_principals,
+    });
     defer outcome.deinit(alloc);
 
     var deleted: usize = 0;
@@ -849,3 +1020,167 @@ test "ReadSingleflight coalesces concurrent observer reads for the same node_id 
     try std.testing.expectEqual(@as(usize, 5), shared.coalesced.load(.acquire));
     try std.testing.expectEqual(@as(usize, 6), shared.drifted_seen.load(.acquire));
 }
+
+test "parseRfc3339Unix parses CloudTrail UTC, fractional seconds, leap days, and offsets" {
+    try std.testing.expectEqual(@as(?i64, 0), parseRfc3339Unix("1970-01-01T00:00:00Z"));
+    try std.testing.expectEqual(@as(?i64, 1709210096), parseRfc3339Unix("2024-02-29T12:34:56Z"));
+    try std.testing.expectEqual(@as(?i64, 1709210096), parseRfc3339Unix("2024-02-29T12:34:56.789Z"));
+    try std.testing.expectEqual(@as(?i64, 1709210096), parseRfc3339Unix("2024-02-29T14:34:56+02:00"));
+    try std.testing.expectEqual(@as(?i64, 1709210096), parseRfc3339Unix("2024-02-29T07:34:56-05:00"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339Unix("not-a-timestamp"));
+    try std.testing.expectEqual(@as(?i64, null), parseRfc3339Unix("2024-13-01T00:00:00Z"));
+}
+
+test "CloudTrail eventTime causality ignores delayed echoes from substate apply and catches newer drift" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    // Node committed CLEAN by `substate apply` at 2026-12-20T18:00:10Z (1797789610).
+    const commit_ts = parseRfc3339Unix("2026-12-20T18:00:10Z").?;
+    try store.upsertNode(.{
+        .node_id = "s3/app-bucket",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_s3_bucket",
+        .live_state_json = "{\"id\":\"echo-test-bucket\",\"bucket\":\"echo-test-bucket\"}",
+        .status = .CLEAN,
+        .last_observed_at = commit_ts,
+    });
+
+    // 1. Delayed CloudTrail echo from substate's own apply (eventTime 18:00:08Z <= commit_ts) -> ignored!
+    const delayed_echo =
+        \\{
+        \\  "source": "aws.s3",
+        \\  "account": "111122223333",
+        \\  "time": "2026-12-20T18:00:45Z",
+        \\  "detail": {
+        \\    "eventTime": "2026-12-20T18:00:08Z",
+        \\    "eventName": "PutBucketTagging",
+        \\    "requestParameters": { "bucketName": "echo-test-bucket" }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 0), try ingestCloudTrailEvent(alloc, io, store, delayed_echo));
+    {
+        var n = (try store.getNode(alloc, "s3/app-bucket")).?;
+        defer n.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.CLEAN, n.status);
+    }
+
+    // 2. Exact same-second eventTime (18:00:10Z == commit_ts) -> also ignored!
+    const same_sec_echo =
+        \\{
+        \\  "source": "aws.s3",
+        \\  "account": "111122223333",
+        \\  "detail": {
+        \\    "eventTime": "2026-12-20T18:00:10Z",
+        \\    "eventName": "PutBucketTagging",
+        \\    "requestParameters": { "bucketName": "echo-test-bucket" }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 0), try ingestCloudTrailEvent(alloc, io, store, same_sec_echo));
+
+    // 3. Real out-of-band Console edit AFTER apply (18:00:12Z > commit_ts) -> marked DRIFTED!
+    const real_drift =
+        \\{
+        \\  "source": "aws.s3",
+        \\  "account": "111122223333",
+        \\  "detail": {
+        \\    "eventTime": "2026-12-20T18:00:12Z",
+        \\    "eventName": "PutBucketTagging",
+        \\    "requestParameters": { "bucketName": "echo-test-bucket" }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 1), try ingestCloudTrailEvent(alloc, io, store, real_drift));
+    {
+        var n = (try store.getNode(alloc, "s3/app-bucket")).?;
+        defer n.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, n.status);
+    }
+}
+
+test "ignore_principals suppresses deployer role events while catching human edits and deleting SQS echoes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    try store.upsertNode(.{
+        .node_id = "s3/ci-bucket",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_s3_bucket",
+        .live_state_json = "{\"id\":\"ci-managed-bucket\",\"bucket\":\"ci-managed-bucket\"}",
+        .status = .CLEAN,
+        .last_observed_at = 1000,
+    });
+
+    const ignore = [_][]const u8{
+        "arn:aws:iam::111122223333:role/substate-ci-deployer",
+    };
+
+    // 1. Deployer role event (matched via sessionContext.sessionIssuer.arn) via SQS ->
+    //    0 nodes marked drifted, AND receipt handle still returned so SQS deletes the message!
+    const sqs_deployer =
+        \\{
+        \\  "Messages": [
+        \\    {
+        \\      "MessageId": "m-ci",
+        \\      "ReceiptHandle": "rh-ci-echo",
+        \\      "Body": "{\"source\":\"aws.s3\",\"account\":\"111122223333\",\"detail\":{\"eventTime\":\"2026-12-20T18:05:00Z\",\"eventName\":\"PutBucketTagging\",\"userIdentity\":{\"type\":\"AssumedRole\",\"arn\":\"arn:aws:sts::111122223333:assumed-role/substate-ci-deployer/run-99\",\"sessionContext\":{\"sessionIssuer\":{\"arn\":\"arn:aws:iam::111122223333:role/substate-ci-deployer\"}}},\"requestParameters\":{\"bucketName\":\"ci-managed-bucket\"}}}"
+        \\    }
+        \\  ]
+        \\}
+    ;
+    var res_ci = try processSqsReceivePayloadWithOptions(alloc, io, store, sqs_deployer, .{
+        .ignore_principals = &ignore,
+    });
+    defer res_ci.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), res_ci.messages_received);
+    try std.testing.expectEqual(@as(usize, 0), res_ci.nodes_marked_drifted);
+    try std.testing.expectEqual(@as(usize, 1), res_ci.receipt_handles.len);
+    try std.testing.expectEqualStrings("rh-ci-echo", res_ci.receipt_handles[0]);
+    {
+        var n = (try store.getNode(alloc, "s3/ci-bucket")).?;
+        defer n.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.CLEAN, n.status);
+    }
+
+    // 2. Human Console user event with the SAME ignore list -> marked DRIFTED!
+    const human_event =
+        \\{
+        \\  "source": "aws.s3",
+        \\  "account": "111122223333",
+        \\  "detail": {
+        \\    "eventTime": "2026-12-20T18:06:00Z",
+        \\    "eventName": "PutBucketTagging",
+        \\    "userIdentity": {
+        \\      "type": "IAMUser",
+        \\      "arn": "arn:aws:iam::111122223333:user/human-operator"
+        \\    },
+        \\    "requestParameters": { "bucketName": "ci-managed-bucket" }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 1), try ingestCloudTrailEventWithOptions(alloc, io, store, human_event, .{
+        .ignore_principals = &ignore,
+    }));
+    {
+        var n = (try store.getNode(alloc, "s3/ci-bucket")).?;
+        defer n.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, n.status);
+    }
+}
+
