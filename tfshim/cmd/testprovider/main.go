@@ -46,25 +46,30 @@ func (db *simulatedCloudDB) withLock(write bool, fn func(data map[string]map[str
 	if err := os.MkdirAll(filepath.Dir(db.filePath), 0o755); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(db.filePath, os.O_CREATE|os.O_RDWR, 0o644)
+	// Lock a dedicated sidecar .lock file so atomic os.Rename of db.filePath never swaps
+	// the locked inode out from under concurrent processes or leaves a truncated cloud DB
+	// when testprovider receives SIGKILL (Pdeathsig) mid-write.
+	lockFile, err := os.OpenFile(db.filePath+".lock", os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer lockFile.Close()
 
 	lockType := syscall.LOCK_SH
 	if write {
 		lockType = syscall.LOCK_EX
 	}
-	if err := syscall.Flock(int(f.Fd()), lockType); err != nil {
+	if err := syscall.Flock(int(lockFile.Fd()), lockType); err != nil {
 		return err
 	}
-	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 
 	data := make(map[string]map[string]any)
 	raw, err := os.ReadFile(db.filePath)
 	if err == nil && len(raw) > 0 {
-		_ = json.Unmarshal(raw, &data)
+		if uerr := json.Unmarshal(raw, &data); uerr != nil {
+			return fmt.Errorf("corrupt simulated cloud DB %s: %w", db.filePath, uerr)
+		}
 	}
 
 	if err := fn(data); err != nil {
@@ -76,16 +81,29 @@ func (db *simulatedCloudDB) withLock(write bool, fn func(data map[string]map[str
 		if err != nil {
 			return err
 		}
-		if err := f.Truncate(0); err != nil {
+		tmpPath := fmt.Sprintf("%s.tmp.%d.%d", db.filePath, os.Getpid(), time.Now().UnixNano())
+		tf, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
 			return err
 		}
-		if _, err := f.Seek(0, 0); err != nil {
+		if _, err := tf.Write(encoded); err != nil {
+			tf.Close()
+			_ = os.Remove(tmpPath)
 			return err
 		}
-		if _, err := f.Write(encoded); err != nil {
+		if err := tf.Sync(); err != nil {
+			tf.Close()
+			_ = os.Remove(tmpPath)
 			return err
 		}
-		_ = f.Sync()
+		if err := tf.Close(); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		if err := os.Rename(tmpPath, db.filePath); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
 	}
 	return nil
 }
