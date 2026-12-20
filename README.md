@@ -80,6 +80,7 @@ AWS_PROFILE=<your-profile> ./scripts/aws-multi-account-e2e.sh      # 2-account S
 AWS_PROFILE=<your-profile> ./scripts/aws-tfstate-shadow-e2e.sh     # Real OpenTofu .tfstate v4 import & --shadow parity
 AWS_PROFILE=<your-profile> ./scripts/aws-spot-compute-e2e.sh       # Cheapest Spot nano EC2 + 1 GiB gp3 EBS lifecycle & drift
 AWS_PROFILE=<your-profile> ./scripts/aws-dsql-e2e.sh               # Amazon Aurora DSQL (Plugin Framework, $0 Free Tier) lifecycle & drift
+AWS_PROFILE=<your-profile> ./scripts/aws-always-free-stack-e2e.sh  # 14-resource 8-service Always-Free stack (DDB/Lambda/SNS/SQS/SSM/SFN/Cognito/CW)
 ```
 
 ## Verification Gates (`zig build test`)
