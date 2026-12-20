@@ -73,8 +73,11 @@ zig-out/bin/substate observe landing-zone.ir.json \
 zig-out/bin/substate ingest-event cloudtrail-event.json --db unified.db
 zig-out/bin/substate observe landing-zone.ir.json --db unified.db --once
 
-# Run the disposable live AWS Option B drift detection & remediation E2E test (auto-cleans on exit)
-AWS_PROFILE=<your-profile> ./scripts/aws-observe-e2e.sh
+# Live AWS verification scripts (all resolve STS/profile dynamically and auto-clean on exit):
+AWS_PROFILE=<your-profile> ./scripts/aws-observe-e2e.sh            # Option B SQS + EventBridge pattern check
+AWS_PROFILE=<your-profile> ./scripts/aws-cloudtrail-observe-e2e.sh # Native CloudTrail -> EventBridge -> SQS auto-delivery
+AWS_PROFILE=<your-profile> ./scripts/aws-multi-account-e2e.sh      # 2-account STS AssumeRole + cross-account EventBridge
+AWS_PROFILE=<your-profile> ./scripts/aws-tfstate-shadow-e2e.sh     # Real OpenTofu .tfstate v4 import & --shadow parity
 ```
 
 ## Verification Gates (`zig build test`)

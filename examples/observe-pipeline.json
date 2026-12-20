@@ -17,8 +17,9 @@
       "type": "aws_cloudwatch_event_rule",
       "config": {
         "name": "substate-observe-mutating-api",
-        "description": "Option B: route mutating (readOnly=false) CloudTrail management events to substate SQS queue",
-        "event_pattern": "{\"detail-type\":[\"AWS API Call via CloudTrail\"],\"detail\":{\"readOnly\":[false],\"eventSource\":[\"s3.amazonaws.com\",\"ec2.amazonaws.com\",\"organizations.amazonaws.com\",\"iam.amazonaws.com\"]}}",
+        "state": "ENABLED",
+        "description": "Option B: route mutating CloudTrail management events to substate SQS queue (ENABLED drops read-only natively)",
+        "event_pattern": "{\"detail-type\":[\"AWS API Call via CloudTrail\"],\"detail\":{\"eventSource\":[\"s3.amazonaws.com\",\"ec2.amazonaws.com\",\"organizations.amazonaws.com\",\"iam.amazonaws.com\"]}}",
         "tags": {
           "managed_by": "substate",
           "component": "observe-option-b"

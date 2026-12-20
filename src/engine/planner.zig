@@ -550,10 +550,11 @@ pub fn planGraph(
                 } else if (requires_replace.len > 0) {
                     action = .REPLACE;
                 } else if (planned_state) |ps| {
-                    if (drifted or !ir_mod.jsonEqual(alloc, prior_state.?, ps) or ir_mod.containsUnknown(alloc, ps)) {
+                    if (!ir_mod.jsonEqual(alloc, prior_state.?, ps) or ir_mod.containsUnknown(alloc, ps)) {
                         action = .UPDATE;
                     } else {
                         action = .NOOP;
+                        drifted = false;
                     }
                 }
             } else {
