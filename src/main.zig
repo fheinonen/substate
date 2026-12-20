@@ -10,14 +10,14 @@ const usage_text =
     \\  substate <command> [options]
     \\
     \\Commands:
-    \\  plan <ir.json>                 Compute topological DAG plan (supports --shadow, --refresh)
-    \\  apply <ir.json>                Reconcile IN_FLIGHT, lock dirty subgraph, and apply DAG plan
-    \\  destroy <ir.json>              Destroy all tracked resources in reverse DAG order
-    \\  refresh <ir.json>              Force-refresh live state from providers
-    \\  reconcile [ir.json]            Reconcile expired IN_FLIGHT WAL intents via resource.read
+    \\  plan <dir|file>                Compute topological DAG plan from HCL dir, .pkl, or IR JSON (--shadow, --refresh)
+    \\  apply <dir|file>               Reconcile IN_FLIGHT, lock dirty subgraph, and apply DAG plan
+    \\  destroy <dir|file>             Destroy all tracked resources in reverse DAG order
+    \\  refresh <dir|file>             Force-refresh live state from providers
+    \\  reconcile [dir|file]           Reconcile expired IN_FLIGHT WAL intents via resource.read
     \\  import-tfstate <f1.tfstate>... Import one or more .tfstate v4 JSON files into unified graph
     \\  export-tfstate [--out <path>]  Export tracked live state back to a Terraform v4 .tfstate JSON file
-    \\  observe [ir.json]              Run continuous/one-shot drift observer sweep
+    \\  observe [dir|file]             Run continuous/one-shot drift observer sweep
     \\  ingest-event <event.json>      Mark nodes DRIFTED from an EventBridge/CloudTrail JSON event
     \\  provider fetch [ns/type] [ver] Fetch & verify provider binary from OpenTofu Registry
     \\  schema export-pkl <bin>        Generate strongly-typed Pkl classes from provider schema
@@ -489,7 +489,7 @@ pub fn main(init: std.process.Init) !void {
     var maybe_ir: ?substate.graph_ir.GraphIR = null;
     var raw_ir_bytes: []const u8 = "";
     if (cfg.positionals.items.len >= 1) {
-        raw_ir_bytes = try Io.Dir.cwd().readFileAlloc(io, cfg.positionals.items[0], alloc, .limited(64 * 1024 * 1024));
+        raw_ir_bytes = try loadRawGraphIR(alloc, io, cfg.positionals.items[0], &cfg, init.environ_map);
         maybe_ir = try substate.graph_ir.parseGraphIR(alloc, raw_ir_bytes);
     }
     defer if (maybe_ir) |*ir| ir.deinit();
@@ -875,4 +875,109 @@ fn printPlan(out: anytype, plan: *const substate.planner.GraphPlan, shadow_mode:
             if (item.drifted) " [DRIFTED]" else "",
         });
     }
+}
+
+/// Loads Graph IR v1 JSON transparently from:
+/// - An HCL/OpenTofu directory (or `.tf` file inside it), compiled read-only in memory via
+///   `$SUBSTATE_HCL_COMPILER` (default `scripts/tofu-to-ir.py`) with zero intermediate IR files.
+/// - A `.pkl` file, evaluated in memory via `$SUBSTATE_PKL_BIN` (default `pkl eval`).
+/// - A Graph IR v1 `.json` file read directly from disk.
+fn loadRawGraphIR(
+    alloc: Allocator,
+    io: Io,
+    target_path: []const u8,
+    cfg: *const CliConfig,
+    env_map: *const std.process.Environ.Map,
+) ![]u8 {
+    if (Io.Dir.cwd().openDir(io, target_path, .{})) |dir| {
+        dir.close(io);
+        return compileHclDirToIR(alloc, io, target_path, cfg, env_map);
+    } else |_| {}
+
+    if (std.mem.endsWith(u8, target_path, ".tf")) {
+        const dir_path = std.fs.path.dirname(target_path) orelse ".";
+        return compileHclDirToIR(alloc, io, dir_path, cfg, env_map);
+    }
+
+    if (std.mem.endsWith(u8, target_path, ".pkl")) {
+        const pkl_bin = env_map.get("SUBSTATE_PKL_BIN") orelse "pkl";
+        return runCommandCaptureStdout(alloc, io, &.{ pkl_bin, "eval", target_path });
+    }
+
+    return try Io.Dir.cwd().readFileAlloc(io, target_path, alloc, .limited(64 * 1024 * 1024));
+}
+
+fn compileHclDirToIR(
+    alloc: Allocator,
+    io: Io,
+    hcl_dir: []const u8,
+    cfg: *const CliConfig,
+    env_map: *const std.process.Environ.Map,
+) ![]u8 {
+    const compiler = env_map.get("SUBSTATE_HCL_COMPILER") orelse "scripts/tofu-to-ir.py";
+    const provider_bin = cfg.provider_bin orelse try substate.opentofu.fetchProviderBinary(
+        alloc,
+        io,
+        substate.opentofu.DEFAULT_AWS_NAMESPACE,
+        substate.opentofu.DEFAULT_AWS_TYPE,
+        substate.opentofu.DEFAULT_AWS_VERSION,
+    );
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(alloc);
+
+    if (std.mem.endsWith(u8, compiler, ".py")) {
+        try argv.appendSlice(alloc, &.{ "python3", compiler });
+    } else {
+        try argv.append(alloc, compiler);
+    }
+    try argv.appendSlice(alloc, &.{
+        hcl_dir,
+        "--provider",
+        provider_bin,
+        "--account",
+        cfg.account_id,
+        "--region",
+        cfg.region,
+    });
+    if (env_map.get("AWS_ENDPOINT_URL")) |ep| {
+        if (ep.len > 0) try argv.append(alloc, "--s3-path-style");
+    }
+
+    return runCommandCaptureStdout(alloc, io, argv.items);
+}
+
+fn runCommandCaptureStdout(alloc: Allocator, io: Io, argv: []const []const u8) ![]u8 {
+    var child = try std.process.spawn(io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .inherit,
+    });
+    var waited = false;
+    errdefer if (!waited) child.kill(io);
+
+    var buf_out: std.ArrayList(u8) = .empty;
+    errdefer buf_out.deinit(alloc);
+
+    if (child.stdout) |stdout_file| {
+        var tmp: [8192]u8 = undefined;
+        while (true) {
+            var slices = [_][]u8{&tmp};
+            const n = stdout_file.readStreaming(io, &slices) catch break;
+            if (n == 0) break;
+            if (buf_out.items.len + n > 64 * 1024 * 1024) return error.StreamTooLong;
+            try buf_out.appendSlice(alloc, tmp[0..n]);
+        }
+        stdout_file.close(io);
+        child.stdout = null;
+    }
+
+    waited = true;
+    const term = try child.wait(io);
+    switch (term) {
+        .exited => |code| if (code != 0) return error.FrontendCompileFailed,
+        else => return error.FrontendCompileFailed,
+    }
+    return try buf_out.toOwnedSlice(alloc);
 }

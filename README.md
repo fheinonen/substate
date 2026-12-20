@@ -16,12 +16,12 @@ For a deep dive into how `substate` works under the hood (dataflows, subgraph lo
 
 ## Adopt `substate` in Your Existing Workflow (No HCL Rewrite)
 
-You do **not** need to rewrite existing Terraform or OpenTofu HCL/modules to adopt `substate`. Start safely in read-only shadow mode alongside your existing repo, cut over one domain at a time, and keep a lossless escape hatch back to `.tfstate`:
+You do **not** need to rewrite existing Terraform or OpenTofu HCL/modules—or manage any intermediate IR files—to adopt `substate`. Pass your existing HCL directory (or `.pkl` file) directly to `substate`; Graph IR compilation happens transparently in memory:
 
 ### Step 1: Build `substate` and fetch the AWS provider
 ```bash
 zig build
-PROVIDER_BIN="$(zig-out/bin/substate provider fetch hashicorp/aws 6.75.0)"
+zig-out/bin/substate provider fetch hashicorp/aws 6.75.0
 ```
 
 ### Step 2: Import your existing `.tfstate` (read-only on your current state)
@@ -34,31 +34,32 @@ zig-out/bin/substate import-tfstate terraform.tfstate \
   --db substate.db
 ```
 
-### Step 3: Compile your existing HCL to Graph IR and verify zero-diff parity
+### Step 3: Verify zero-diff parity in strict read-only shadow mode
 ```bash
-# Compiles existing HCL + modules read-only (never mutates your .tfstate)
-./scripts/tofu-to-ir.py ./infra \
-  --provider "$PROVIDER_BIN" \
+# Point substate directly at your existing HCL directory (never acquires locks or mutates AWS)
+zig-out/bin/substate plan ./infra \
   --account 111122223333 \
   --region eu-north-1 \
-  --out infra.ir.json
-
-# Strict read-only shadow plan: never acquires locks or mutates AWS
-zig-out/bin/substate plan infra.ir.json --db substate.db --shadow
+  --db substate.db \
+  --shadow
 ```
 Once `--shadow` shows `0 mutations`, you have proven bit-for-bit parity with your existing Terraform/OpenTofu stack.
 
 ### Step 4: Use `substate` in your day-to-day PR & CI loop
 ```bash
 # PR check: fast dirty-only plan + guardrails + signed SHA-256 receipt + SLI metrics
-zig-out/bin/substate plan infra.ir.json \
+zig-out/bin/substate plan ./infra \
+  --account 111122223333 \
+  --region eu-north-1 \
   --db substate.db \
   --max-delete-ratio 20 \
   --plan-out pr.plan.json \
   --metrics-out run-sli.jsonl
 
 # Merge/deploy: verify exact receipt, retry-safe idempotency key, staged rollout
-zig-out/bin/substate apply infra.ir.json \
+zig-out/bin/substate apply ./infra \
+  --account 111122223333 \
+  --region eu-north-1 \
   --db substate.db \
   --plan-in pr.plan.json \
   --idempotency-key "deploy-${GITHUB_RUN_ID:-local-1}" \

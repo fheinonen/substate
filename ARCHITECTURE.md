@@ -115,7 +115,7 @@ flowchart LR
 Key mechanics:
 - **Dependency Extraction**: `parseGraphIR` scans every node's `config` for `{"$ref": "<from_node_id>", "attr": "<path>"}` (supporting dotted paths and list indices like `roots[0].id`) plus explicit `depends_on` arrays, constructing the directed edge list.
 - **`$unknown` Propagation**: During planning, if an upstream node's referenced attribute is not yet known (e.g., `CREATE` or `ForceNew` `REPLACE`), the reference resolves to `{"$unknown": true}`. `tfshim` translates this sentinel into a genuine `tftypes.UnknownValue` so providers accurately compute cascading `requires_replace` plans.
-- **Zero-Rewrite Migration**: Existing Terraform/OpenTofu repos do not need to be rewritten. `scripts/tofu-to-ir.py` compiles existing HCL (including external/local modules, `for_each`, `count`, and `locals`) in read-only mode into Graph IR v1 JSON, and `substate export-tfstate` provides a lossless rollback escape hatch back to `.tfstate` v4 at any time.
+- **Zero-Rewrite, Invisible-IR UX**: Users do not need to hand-edit or manage `.ir.json` files. Passing an HCL directory (e.g., `substate plan ./infra`), a `.tf` file, or a `.pkl` entrypoint automatically compiles to Graph IR v1 JSON in memory (via `$SUBSTATE_HCL_COMPILER` / `scripts/tofu-to-ir.py` or `pkl eval`) with zero intermediate files on disk. `substate export-tfstate` provides a lossless rollback escape hatch back to `.tfstate` v4 at any time.
 
 ---
 

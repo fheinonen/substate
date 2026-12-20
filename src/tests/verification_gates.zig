@@ -2115,4 +2115,186 @@ test "Verification Gate 8 (R-08): Real OS SIGKILL idempotency recovery, warm dae
     }
 }
 
+test "CLI transparent HCL directory and .tf auto-compilation hides IR step" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tmp = try makeTempDir(alloc, io, "hidden-ir");
+    defer alloc.free(tmp);
+    const hcl_dir = try std.fmt.allocPrint(alloc, "{s}/infra", .{tmp});
+    defer alloc.free(hcl_dir);
+    try Io.Dir.cwd().createDirPath(io, hcl_dir);
+
+    const tf_file = try std.fmt.allocPrint(alloc, "{s}/main.tf", .{hcl_dir});
+    defer alloc.free(tf_file);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = tf_file, .data = "# placeholder HCL\n" });
+
+    const db_path = try std.fmt.allocPrint(alloc, "{s}/state.db", .{tmp});
+    defer alloc.free(db_path);
+    const cloud_path = try std.fmt.allocPrint(alloc, "{s}/cloud.json", .{tmp});
+    defer alloc.free(cloud_path);
+    const compiler_py = try std.fmt.allocPrint(alloc, "{s}/mock_hcl_compiler.py", .{tmp});
+    defer alloc.free(compiler_py);
+
+    const py_src = try std.fmt.allocPrint(alloc,
+        \\import json, os, sys
+        \\assert os.path.isdir(sys.argv[1]), f"expected dir, got {{sys.argv[1]}}"
+        \\prov = sys.argv[sys.argv.index("--provider") + 1]
+        \\acct = sys.argv[sys.argv.index("--account") + 1]
+        \\reg = sys.argv[sys.argv.index("--region") + 1]
+        \\ir = {{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    f"aws:{{acct}}": {{
+        \\      "binary": prov,
+        \\      "args": ["-protocol", "6"],
+        \\      "config": {{ "region": reg, "account_id": acct, "state_file": "{s}" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{
+        \\      "id": "aws_s3_bucket.hidden_ir",
+        \\      "account_id": acct,
+        \\      "region": reg,
+        \\      "type": "aws_s3_bucket",
+        \\      "config": {{ "bucket": "hidden-ir-demo-bucket", "region": reg }}
+        \\    }}
+        \\  ]
+        \\}}
+        \\sys.stdout.write(json.dumps(ir))
+        \\
+    , .{cloud_path});
+    defer alloc.free(py_src);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = compiler_py, .data = py_src });
+
+    const env_kv = try std.fmt.allocPrint(alloc, "SUBSTATE_HCL_COMPILER={s}", .{compiler_py});
+    defer alloc.free(env_kv);
+
+    // 1. `substate plan <hcl_dir>` compiles transparently in memory.
+    {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{
+                "/usr/bin/env",
+                env_kv,
+                substateBin(),
+                "plan",
+                hcl_dir,
+                "--db",
+                db_path,
+                "--tfshim",
+                tfshimBin(),
+                "--provider",
+                testproviderBin(),
+                "--account",
+                "111122223333",
+                "--region",
+                "eu-north-1",
+            },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        var out_buf: std.ArrayList(u8) = .empty;
+        defer out_buf.deinit(alloc);
+        if (child.stdout) |sf| {
+            var tmp_b: [4096]u8 = undefined;
+            while (true) {
+                var sl = [_][]u8{&tmp_b};
+                const n = sf.readStreaming(io, &sl) catch break;
+                if (n == 0) break;
+                try out_buf.appendSlice(alloc, tmp_b[0..n]);
+            }
+            sf.close(io);
+            child.stdout = null;
+        }
+        const term = try child.wait(io);
+        switch (term) {
+            .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "1 mutations") != null);
+    }
+
+    // 2. `substate apply <hcl_dir>/main.tf` applies cleanly with an idempotency key.
+    {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{
+                "/usr/bin/env",
+                env_kv,
+                substateBin(),
+                "apply",
+                tf_file,
+                "--db",
+                db_path,
+                "--tfshim",
+                tfshimBin(),
+                "--provider",
+                testproviderBin(),
+                "--account",
+                "111122223333",
+                "--region",
+                "eu-north-1",
+                "--idempotency-key",
+                "hidden-ir-apply-1",
+            },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const term = try child.wait(io);
+        switch (term) {
+            .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), try countCloudResources(alloc, io, cloud_path));
+
+    // 3. Re-running `substate apply <hcl_dir>` with the same key hits `[IDEMPOTENT REPLAY]`.
+    {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{
+                "/usr/bin/env",
+                env_kv,
+                substateBin(),
+                "apply",
+                hcl_dir,
+                "--db",
+                db_path,
+                "--tfshim",
+                tfshimBin(),
+                "--provider",
+                testproviderBin(),
+                "--account",
+                "111122223333",
+                "--region",
+                "eu-north-1",
+                "--idempotency-key",
+                "hidden-ir-apply-1",
+            },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .ignore,
+        });
+        var out_buf: std.ArrayList(u8) = .empty;
+        defer out_buf.deinit(alloc);
+        if (child.stdout) |sf| {
+            var tmp_b: [4096]u8 = undefined;
+            while (true) {
+                var sl = [_][]u8{&tmp_b};
+                const n = sf.readStreaming(io, &sl) catch break;
+                if (n == 0) break;
+                try out_buf.appendSlice(alloc, tmp_b[0..n]);
+            }
+            sf.close(io);
+            child.stdout = null;
+        }
+        const term = try child.wait(io);
+        switch (term) {
+            .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "[IDEMPOTENT REPLAY]") != null);
+    }
+}
+
 
