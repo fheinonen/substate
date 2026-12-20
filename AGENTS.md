@@ -15,3 +15,7 @@ Follow these rules strictly on all AWS work and sandbox tests:
    - Every live AWS test script must register a `trap cleanup EXIT` (including defensive AWS CLI `terminate-instances` / delete fallbacks) so all disposable resources are destroyed immediately on success or failure.
 5. **Run slow global E2E tests (`scripts/aws-cloudfront-e2e.sh`) only on major engine or `tfshim` changes.**
    - CloudFront deployments and teardowns take ~6–12 minutes end-to-end; reserve them for major codec, planner, or execution changes rather than routine edits.
+6. **NEVER run `gh run watch` with streaming output to monitor CI.**
+   - `gh run watch` reprints the entire job tree every 3 seconds in non-TTY shells and burns excessive context tokens.
+   - Do not auto-watch CI after every push; if checking CI is needed, run a single quiet one-shot check (`gh run view <id> --json status,conclusion`) or, when explicitly waiting for completion, redirect output (`gh run watch <id> --exit-status >/dev/null && gh run view <id> --json status,conclusion`) and fetch `--log-failed` only on failure.
+
