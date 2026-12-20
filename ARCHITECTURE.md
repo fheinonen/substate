@@ -17,9 +17,9 @@ It solves three structural bottlenecks in traditional monolithic-state IaC tools
 ```mermaid
 flowchart LR
     subgraph Authoring["1. Authoring Layer (Decoupled)"]
-        HCL["Existing HCL / Modules<br/>(scripts/tofu-to-ir.py)"]
+        HCL["Existing HCL2 / Modules<br/>(Built-in Go tfshim --compile-hcl)"]
         Lang["Pkl / CUE / TS / Python"]
-        IR["Graph IR v1 JSON<br/>($ref & $unknown)"]
+        IR["In-Memory Graph IR v1<br/>($ref · $concat · $unknown)"]
         TFState["Terraform v4 .tfstate<br/>(import / export)"]
         HCL --> IR
         Lang --> IR
@@ -70,16 +70,16 @@ flowchart LR
 | Layer | Choice | Rationale |
 |---|---|---|
 | **Core Engine** | **Zig 0.17.1** (`std.Io`) | Fast startup, predictable memory with zero GC pauses, native C interop (`zig translate-c`) for SQLite3 and PostgreSQL `libpq`, explicit error handling, and small static-friendly binaries. |
-| **Provider Bridge (`tfshim`)** | **Go 1.26** + `terraform-plugin-go v0.31.0` | Reuses the official Go gRPC provider protocol stack (`tfprotov5` and `tfprotov6`), `go-plugin` mTLS handshakes, and `cty`/MessagePack serialization without reimplementing HashiCorp's plugin ecosystem in Zig. |
-| **Providers** | **OpenTofu Registry** (`hashicorp/aws v6.75.0+`) | Zero Terraform CLI dependency. Exploits AWS provider v6's per-resource `region` attribute so **one provider process serves an entire AWS account across all regions**, bounding memory usage. |
+| **Provider Bridge & HCL2 Compiler (`tfshim`)** | **Go 1.26** + `terraform-plugin-go v0.31.0` + `hcl/v2` + `go-cty` | Reuses the official Go gRPC provider protocol stack (`tfprotov5` and `tfprotov6`), `go-plugin` mTLS handshakes, `cty`/MessagePack serialization, and official `hashicorp/hcl/v2` + `go-cty` stdlib for zero-dependency native `.tf` compilation without reimplementing HashiCorp's Go libraries in Zig. |
+| **Providers** | **OpenTofu Registry** (`hashicorp/aws v6.75.0+`) | Zero Terraform/OpenTofu CLI dependency at runtime. Exploits AWS provider v6's per-resource `region` attribute so **one provider process serves an entire AWS account across all regions**, bounding memory usage. |
 | **State Storage** | **SQLite3** → **PostgreSQL (`libpq`)** | One narrow `GraphStore` VTable abstracts both backends. Local dev and single-runner CI run zero-ops SQLite3; multi-team production runs boring single-primary PostgreSQL with native `libpq` TLS (`sslmode=verify-full`), `SCRAM-SHA-256`, and bounded pooling. |
-| **Authoring** | **Flat Graph IR v1 JSON** | Keeps the engine free of HCL parsing complexity. Teams can keep existing Terraform/OpenTofu HCL via `scripts/tofu-to-ir.py`, or generate IR directly from Pkl, CUE, TypeScript, or Python. |
+| **Authoring** | **Native HCL2 → In-Memory Graph IR v1** | Keeps the Zig core clean and schema-free. Engineers edit ordinary `.tf` directories compiled natively by `tfshim --compile-hcl` (~50 ms for 504 multi-module resources) with zero provider coupling — or optionally author in Pkl, CUE, TypeScript, or Python. |
 
 ---
 
 ## 2. The Decoupled Authoring Boundary (`Graph IR v1`)
 
-`substate` never parses `.tf` files directly. Instead, every frontend emits a deterministic, versioned JSON graph (`src/ir/graph_ir.zig`):
+The Zig engine consumes a deterministic, versioned JSON graph (`src/ir/graph_ir.zig`) internally while presenting a direct `.tf` / `.pkl` UX to engineers:
 
 ```json
 {
@@ -113,9 +113,10 @@ flowchart LR
 ```
 
 Key mechanics:
-- **Dependency Extraction**: `parseGraphIR` scans every node's `config` for `{"$ref": "<from_node_id>", "attr": "<path>"}` (supporting dotted paths and list indices like `roots[0].id`) plus explicit `depends_on` arrays, constructing the directed edge list.
-- **`$unknown` Propagation**: During planning, if an upstream node's referenced attribute is not yet known (e.g., `CREATE` or `ForceNew` `REPLACE`), the reference resolves to `{"$unknown": true}`. `tfshim` translates this sentinel into a genuine `tftypes.UnknownValue` so providers accurately compute cascading `requires_replace` plans.
-- **Zero-Rewrite, Invisible-IR UX**: Users do not need to hand-edit or manage `.ir.json` files. Passing an HCL directory (e.g., `substate plan ./infra`), a `.tf` file, or a `.pkl` entrypoint automatically compiles to Graph IR v1 JSON in memory (via `$SUBSTATE_HCL_COMPILER` / `scripts/tofu-to-ir.py` or `pkl eval`) with zero intermediate files on disk. `substate export-tfstate` provides a lossless rollback escape hatch back to `.tfstate` v4 at any time.
+- **Schema-Free Native HCL2 Compiler (`tfshim/hcl_compile.go`)**: Built on `github.com/hashicorp/hcl/v2` and `github.com/zclconf/go-cty/cty/function/stdlib`. Evaluates multi-file `.tf`/`.tf.json`, `terraform.tfvars` / `*.auto.tfvars`, `TF_VAR_*`, `--var`, `--var-file`, `locals`, recursive `module` blocks (local paths + `.terraform/modules/modules.json`), `count`, `for_each`, `dynamic` blocks, `depends_on`, and cross-module outputs **without hardcoding any provider schemas** — `tfshim/codec.go` automatically coerces 1-element nested block arrays to `cty.Object` when a provider schema declares `NestingSingle`/`NestingGroup`, and `injectRefProxies` dynamically synthesizes `$ref` proxy trees directly from HCL AST traversals.
+- **Dependency Extraction & `$concat`**: `parseGraphIR` scans every node's `config` for direct `{"$ref": "<from_node_id>", "attr": "<path>"}` references (supporting dotted paths, list indices `roots[0].id`, and quoted map keys `tags["Owner"]`), interpolated `{"$concat": [...]}` strings (used for `"${aws_s3_bucket.app.arn}/*"` and `jsonencode(...)` policies containing live resource refs), and explicit `depends_on` arrays.
+- **`$unknown` Propagation**: During planning, if an upstream node's referenced attribute is not yet known (e.g., `CREATE` or `ForceNew` `REPLACE`), both `$ref` and any enclosing `$concat` resolve to `{"$unknown": true}`. `tfshim` translates this sentinel into a genuine `tftypes.UnknownValue` so providers accurately compute cascading `requires_replace` plans.
+- **Zero-Rewrite, Invisible-IR UX**: Users do not hand-edit or commit `.ir.json` files. Passing an HCL directory (`substate plan ./infra`), a `.tf` file, or a `.pkl` entrypoint compiles to Graph IR v1 JSON in memory (defaulting to `tfshim --compile-hcl`, with `$SUBSTATE_HCL_COMPILER=scripts/tofu-to-ir.py` available as an opt-in fallback). `substate export-tfstate` provides a lossless rollback escape hatch back to `.tfstate` v4 at any time.
 
 ---
 

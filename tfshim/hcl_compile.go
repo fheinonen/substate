@@ -1,0 +1,1489 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"math/big"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclparse"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
+	"github.com/zclconf/go-cty/cty/function"
+)
+
+const (
+	substateRefPrefix = "__SUBSTATE_REF_OPEN__"
+	substateRefSep    = "__SUBSTATE_REF_SEP__"
+	substateRefSuffix = "__SUBSTATE_REF_CLOSE__"
+)
+
+func makeRefVal(nodeID, attrPath string) cty.Value {
+	return cty.StringVal(substateRefPrefix + nodeID + substateRefSep + attrPath + substateRefSuffix)
+}
+
+func parseRefSentinel(s string) (string, string, bool) {
+	if !strings.HasPrefix(s, substateRefPrefix) || !strings.HasSuffix(s, substateRefSuffix) {
+		return "", "", false
+	}
+	inner := s[len(substateRefPrefix) : len(s)-len(substateRefSuffix)]
+	// Ensure there isn't a second embedded ref inside this string.
+	if strings.Contains(inner, substateRefPrefix) || strings.Contains(inner, substateRefSuffix) {
+		return "", "", false
+	}
+	idx := strings.Index(inner, substateRefSep)
+	if idx <= 0 || idx+len(substateRefSep) >= len(inner) {
+		return "", "", false
+	}
+	return inner[:idx], inner[idx+len(substateRefSep):], true
+}
+
+func splitEmbeddedRefs(s string) ([]any, bool) {
+	if !strings.Contains(s, substateRefPrefix) {
+		return nil, false
+	}
+	var parts []any
+	rest := s
+	found := false
+	for len(rest) > 0 {
+		openIdx := strings.Index(rest, substateRefPrefix)
+		if openIdx < 0 {
+			parts = append(parts, rest)
+			break
+		}
+		if openIdx > 0 {
+			parts = append(parts, rest[:openIdx])
+		}
+		afterOpen := rest[openIdx+len(substateRefPrefix):]
+		closeIdx := strings.Index(afterOpen, substateRefSuffix)
+		if closeIdx < 0 {
+			parts = append(parts, rest[openIdx:])
+			break
+		}
+		inner := afterOpen[:closeIdx]
+		sepIdx := strings.Index(inner, substateRefSep)
+		if sepIdx > 0 && sepIdx+len(substateRefSep) < len(inner) {
+			parts = append(parts, map[string]any{
+				"$ref": inner[:sepIdx],
+				"attr": inner[sepIdx+len(substateRefSep):],
+			})
+			found = true
+		} else {
+			parts = append(parts, rest[openIdx:openIdx+len(substateRefPrefix)+closeIdx+len(substateRefSuffix)])
+		}
+		rest = afterOpen[closeIdx+len(substateRefSuffix):]
+	}
+	return parts, found
+}
+
+// CompileHCLParams configures native HCL2 -> Graph IR v1 JSON compilation.
+type CompileHCLParams struct {
+	Dir         string            `json:"dir"`
+	ProviderBin string            `json:"provider_bin"`
+	ProviderKey string            `json:"provider_key,omitempty"`
+	AccountID   string            `json:"account_id"`
+	Region      string            `json:"region"`
+	S3PathStyle bool              `json:"s3_path_style,omitempty"`
+	Vars        map[string]string `json:"vars,omitempty"`
+	VarFiles    []string          `json:"var_files,omitempty"`
+}
+
+// CompileHCLResult is returned by the `hcl.compile` JSON-RPC method.
+type CompileHCLResult struct {
+	IRJSON    string `json:"ir_json"`
+	NodeCount int    `json:"node_count"`
+}
+
+type irDocument struct {
+	IRVersion int                   `json:"ir_version"`
+	Providers map[string]irProvider `json:"providers"`
+	Nodes     []irNode              `json:"nodes"`
+}
+
+type irProvider struct {
+	Binary string         `json:"binary"`
+	Config map[string]any `json:"config"`
+}
+
+type irNode struct {
+	ID          string         `json:"id"`
+	Kind        string         `json:"kind,omitempty"`
+	AccountID   string         `json:"account_id"`
+	Region      string         `json:"region"`
+	ProviderKey string         `json:"provider_key"`
+	Type        string         `json:"type"`
+	Config      map[string]any `json:"config"`
+	DependsOn   []string       `json:"depends_on,omitempty"`
+}
+
+type tfModulesManifest struct {
+	Modules []struct {
+		Key    string `json:"Key"`
+		Source string `json:"Source"`
+		Dir    string `json:"Dir"`
+	} `json:"Modules"`
+}
+
+type hclCompiler struct {
+	rootDir     string
+	providerKey string
+	accountID   string
+	region      string
+	manifest    map[string]string // module key -> dir (from .terraform/modules/modules.json)
+	nodes       []irNode
+}
+
+type parsedModule struct {
+	dir       string
+	variables []*hcl.Block
+	locals    []*hcl.Block
+	resources []*hcl.Block
+	datas     []*hcl.Block
+	modules   []*hcl.Block
+	outputs   []*hcl.Block
+}
+
+type instanceMode int
+
+const (
+	instSingle instanceMode = iota
+	instCount
+	instForEach
+)
+
+type expandedInstance struct {
+	indexInt  int
+	indexKey  string
+	eachVal   cty.Value
+	fullAddr  string
+	shortAddr string
+}
+
+type blockInventory struct {
+	kind      string // "resource", "data", "module"
+	resType   string // for resource/data
+	name      string // local label name
+	block     *hcl.Block
+	mode      instanceMode
+	instances []expandedInstance
+}
+
+var topLevelSchema = &hcl.BodySchema{
+	Blocks: []hcl.BlockHeaderSchema{
+		{Type: "variable", LabelNames: []string{"name"}},
+		{Type: "locals"},
+		{Type: "resource", LabelNames: []string{"type", "name"}},
+		{Type: "data", LabelNames: []string{"type", "name"}},
+		{Type: "module", LabelNames: []string{"name"}},
+		{Type: "output", LabelNames: []string{"name"}},
+		{Type: "provider", LabelNames: []string{"name"}},
+		{Type: "terraform"},
+	},
+}
+
+// CompileHCLDir compiles a Terraform/OpenTofu HCL2 directory (including local & cached
+// modules, locals, variables, count, for_each, dynamic blocks, outputs, and cross-resource
+// $ref dependencies) directly into deterministic substate Graph IR v1 JSON with zero
+// external `tofu`/`terraform` CLI invocations.
+func CompileHCLDir(params CompileHCLParams) ([]byte, int, error) {
+	if params.Dir == "" {
+		return nil, 0, fmt.Errorf("hcl compile: dir is required")
+	}
+	absRoot, err := filepath.Abs(params.Dir)
+	if err != nil {
+		return nil, 0, fmt.Errorf("hcl compile: abs dir: %w", err)
+	}
+	acct := params.AccountID
+	if acct == "" {
+		acct = "111122223333"
+	}
+	reg := params.Region
+	if reg == "" {
+		reg = "eu-north-1"
+	}
+	pkey := params.ProviderKey
+	if pkey == "" {
+		pkey = "aws:" + acct
+	}
+
+	c := &hclCompiler{
+		rootDir:     absRoot,
+		providerKey: pkey,
+		accountID:   acct,
+		region:      reg,
+		manifest:    loadModulesManifest(absRoot),
+	}
+
+	rootVars, err := loadRootVarOverrides(absRoot, params.VarFiles, params.Vars)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	if _, _, err := c.compileModule(absRoot, "", "", rootVars); err != nil {
+		return nil, 0, err
+	}
+
+	// Deterministic node ordering for stable SHA-256 idempotency fingerprints.
+	sort.Slice(c.nodes, func(i, j int) bool {
+		return c.nodes[i].ID < c.nodes[j].ID
+	})
+
+	provCfg := map[string]any{"region": reg}
+	if params.S3PathStyle {
+		provCfg["s3_use_path_style"] = true
+	}
+
+	doc := irDocument{
+		IRVersion: 1,
+		Providers: map[string]irProvider{
+			pkey: {
+				Binary: params.ProviderBin,
+				Config: provCfg,
+			},
+		},
+		Nodes: c.nodes,
+	}
+	if doc.Nodes == nil {
+		doc.Nodes = []irNode{}
+	}
+	encoded, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, 0, err
+	}
+	encoded = append(encoded, '\n')
+	return encoded, len(doc.Nodes), nil
+}
+
+func loadModulesManifest(rootDir string) map[string]string {
+	out := make(map[string]string)
+	p := filepath.Join(rootDir, ".terraform", "modules", "modules.json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return out
+	}
+	var m tfModulesManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return out
+	}
+	for _, entry := range m.Modules {
+		if entry.Key != "" && entry.Dir != "" {
+			out[entry.Key] = entry.Dir
+		}
+	}
+	return out
+}
+
+func loadRootVarOverrides(rootDir string, extraFiles []string, cliVars map[string]string) (map[string]cty.Value, error) {
+	vals := make(map[string]cty.Value)
+
+	// 1. TF_VAR_* environment variables (lowest override precedence, matching Terraform).
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "TF_VAR_") {
+			continue
+		}
+		eq := strings.IndexByte(kv, '=')
+		if eq <= len("TF_VAR_") {
+			continue
+		}
+		name := kv[len("TF_VAR_"):eq]
+		raw := kv[eq+1:]
+		vals[name] = parseLooseVarString(raw)
+	}
+
+	// 2. terraform.tfvars, terraform.tfvars.json, *.auto.tfvars, *.auto.tfvars.json
+	var tfvarFiles []string
+	if _, err := os.Stat(filepath.Join(rootDir, "terraform.tfvars")); err == nil {
+		tfvarFiles = append(tfvarFiles, filepath.Join(rootDir, "terraform.tfvars"))
+	}
+	if _, err := os.Stat(filepath.Join(rootDir, "terraform.tfvars.json")); err == nil {
+		tfvarFiles = append(tfvarFiles, filepath.Join(rootDir, "terraform.tfvars.json"))
+	}
+	entries, _ := os.ReadDir(rootDir)
+	var autos []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		n := e.Name()
+		if strings.HasSuffix(n, ".auto.tfvars") || strings.HasSuffix(n, ".auto.tfvars.json") {
+			autos = append(autos, filepath.Join(rootDir, n))
+		}
+	}
+	sort.Strings(autos)
+	tfvarFiles = append(tfvarFiles, autos...)
+	tfvarFiles = append(tfvarFiles, extraFiles...)
+
+	parser := hclparse.NewParser()
+	for _, vf := range tfvarFiles {
+		var f *hcl.File
+		var diags hcl.Diagnostics
+		if strings.HasSuffix(vf, ".json") {
+			f, diags = parser.ParseJSONFile(vf)
+		} else {
+			f, diags = parser.ParseHCLFile(vf)
+		}
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("parse tfvars %s: %s", vf, diags.Error())
+		}
+		attrs, diags := f.Body.JustAttributes()
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("read tfvars %s: %s", vf, diags.Error())
+		}
+		for k, attr := range attrs {
+			v, diags := attr.Expr.Value(nil)
+			if diags.HasErrors() {
+				return nil, fmt.Errorf("eval tfvar %s in %s: %s", k, vf, diags.Error())
+			}
+			vals[k] = v
+		}
+	}
+
+	// 3. Explicit CLI --var overrides (highest precedence).
+	for k, raw := range cliVars {
+		vals[k] = parseLooseVarString(raw)
+	}
+	return vals, nil
+}
+
+func parseLooseVarString(raw string) cty.Value {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "true" {
+		return cty.True
+	}
+	if trimmed == "false" {
+		return cty.False
+	}
+	if trimmed != "" && (trimmed[0] == '[' || trimmed[0] == '{') {
+		var parsed any
+		dec := json.NewDecoder(strings.NewReader(trimmed))
+		dec.UseNumber()
+		if err := dec.Decode(&parsed); err == nil {
+			if cv, err := inferDynamicCty(parsed); err == nil {
+				return cv
+			}
+		}
+	}
+	if _, err := strconv.ParseFloat(trimmed, 64); err == nil && trimmed != "" {
+		if nv, err := cty.ParseNumberVal(trimmed); err == nil {
+			return nv
+		}
+	}
+	return cty.StringVal(raw)
+}
+
+func parseModuleDir(dir string) (*parsedModule, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("read hcl dir %s: %w", dir, err)
+	}
+	var tfFiles []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		n := e.Name()
+		if strings.HasSuffix(n, ".tf") || strings.HasSuffix(n, ".tf.json") {
+			tfFiles = append(tfFiles, filepath.Join(dir, n))
+		}
+	}
+	sort.Strings(tfFiles)
+	if len(tfFiles) == 0 {
+		return nil, fmt.Errorf("no .tf files found in %s", dir)
+	}
+
+	parser := hclparse.NewParser()
+	pm := &parsedModule{dir: dir}
+	for _, path := range tfFiles {
+		var f *hcl.File
+		var diags hcl.Diagnostics
+		if strings.HasSuffix(path, ".tf.json") {
+			f, diags = parser.ParseJSONFile(path)
+		} else {
+			f, diags = parser.ParseHCLFile(path)
+		}
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("parse %s: %s", path, diags.Error())
+		}
+		content, _, diags := f.Body.PartialContent(topLevelSchema)
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("decode %s: %s", path, diags.Error())
+		}
+		for _, blk := range content.Blocks {
+			switch blk.Type {
+			case "variable":
+				pm.variables = append(pm.variables, blk)
+			case "locals":
+				pm.locals = append(pm.locals, blk)
+			case "resource":
+				pm.resources = append(pm.resources, blk)
+			case "data":
+				pm.datas = append(pm.datas, blk)
+			case "module":
+				pm.modules = append(pm.modules, blk)
+			case "output":
+				pm.outputs = append(pm.outputs, blk)
+			}
+		}
+	}
+	return pm, nil
+}
+
+// compileModule evaluates one module instance recursively and returns:
+// 1. its evaluated outputs map (`output_name -> cty.Value`)
+// 2. all node IDs created inside this module (for parent `depends_on = [module.foo]`).
+func (c *hclCompiler) compileModule(
+	modDir string,
+	modAddrPrefix string, // "" for root, or "module.stack[\"eu-north-1/prod\"]"
+	manifestKey string, // "" for root, or "stack" / "stack.sub"
+	inputVars map[string]cty.Value,
+) (map[string]cty.Value, []string, error) {
+	pm, err := parseModuleDir(modDir)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	cwd, _ := os.Getwd()
+	fns := hclStdFunctions(modDir)
+
+	// 1. Evaluate `variable` blocks using inputVars + defaults.
+	varMap := make(map[string]cty.Value, len(pm.variables))
+	varBaseCtx := &hcl.EvalContext{Functions: fns}
+	for _, vb := range pm.variables {
+		vname := vb.Labels[0]
+		if supplied, ok := inputVars[vname]; ok {
+			varMap[vname] = supplied
+			continue
+		}
+		attrs, _ := vb.Body.JustAttributes()
+		if defAttr, ok := attrs["default"]; ok {
+			dv, diags := defAttr.Expr.Value(varBaseCtx)
+			if diags.HasErrors() {
+				return nil, nil, fmt.Errorf("module %q variable %q default: %s", modAddrPrefix, vname, diags.Error())
+			}
+			varMap[vname] = dv
+		} else {
+			varMap[vname] = cty.NullVal(cty.DynamicPseudoType)
+		}
+	}
+
+	pathObj := cty.ObjectVal(map[string]cty.Value{
+		"module": cty.StringVal(modDir),
+		"root":   cty.StringVal(c.rootDir),
+		"cwd":    cty.StringVal(cwd),
+	})
+	tfObj := cty.ObjectVal(map[string]cty.Value{
+		"workspace": cty.StringVal("default"),
+	})
+
+	baseVars := func(locals map[string]cty.Value, modules map[string]cty.Value) map[string]cty.Value {
+		m := map[string]cty.Value{
+			"var":       cty.ObjectVal(varMap),
+			"local":     cty.ObjectVal(locals),
+			"path":      pathObj,
+			"terraform": tfObj,
+		}
+		if len(modules) > 0 {
+			m["module"] = cty.ObjectVal(modules)
+		} else {
+			m["module"] = cty.EmptyObjectVal
+		}
+		return m
+	}
+
+	// Collect all local attribute expressions across all `locals {}` blocks.
+	localExprs := make(map[string]hcl.Expression)
+	for _, lb := range pm.locals {
+		attrs, diags := lb.Body.JustAttributes()
+		if diags.HasErrors() {
+			return nil, nil, fmt.Errorf("module %q locals: %s", modAddrPrefix, diags.Error())
+		}
+		for k, a := range attrs {
+			localExprs[k] = a.Expr
+		}
+	}
+
+	// Pass 1 of `locals`: resolve all locals that only depend on var/path/local.
+	resolvedLocals := make(map[string]cty.Value, len(localExprs))
+	evalLocalsPass := func(modOutputs map[string]cty.Value, invs []*blockInventory) {
+		for pass := 0; pass <= len(localExprs); pass++ {
+			progress := false
+			for k, expr := range localExprs {
+				if _, done := resolvedLocals[k]; done {
+					continue
+				}
+				ctx := &hcl.EvalContext{
+					Variables: baseVars(resolvedLocals, modOutputs),
+					Functions: fns,
+				}
+				if len(invs) > 0 {
+					injectRefProxies(ctx, invs, []hcl.Expression{expr})
+				}
+				v, diags := expr.Value(ctx)
+				if !diags.HasErrors() {
+					resolvedLocals[k] = v
+					progress = true
+				}
+			}
+			if !progress {
+				break
+			}
+		}
+	}
+	evalLocalsPass(nil, nil)
+
+	// 2. Build instance inventories (single / count / for_each) for resources, datas, and modules.
+	var inventories []*blockInventory
+	preCtx := &hcl.EvalContext{
+		Variables: baseVars(resolvedLocals, nil),
+		Functions: fns,
+	}
+
+	for _, rb := range pm.resources {
+		inv, err := expandBlockInventory("resource", rb.Labels[0], rb.Labels[1], rb, modAddrPrefix, preCtx)
+		if err != nil {
+			return nil, nil, err
+		}
+		inventories = append(inventories, inv)
+	}
+	for _, db := range pm.datas {
+		inv, err := expandBlockInventory("data", db.Labels[0], db.Labels[1], db, modAddrPrefix, preCtx)
+		if err != nil {
+			return nil, nil, err
+		}
+		inventories = append(inventories, inv)
+	}
+	var modInventories []*blockInventory
+	for _, mb := range pm.modules {
+		inv, err := expandBlockInventory("module", "", mb.Labels[0], mb, modAddrPrefix, preCtx)
+		if err != nil {
+			return nil, nil, err
+		}
+		modInventories = append(modInventories, inv)
+	}
+
+	// Pass 2 of `locals` (now that resource/data proxies exist, e.g. locals referencing aws_vpc.this.id).
+	evalLocalsPass(nil, inventories)
+
+	// 3. Compile child `module` blocks in dependency order (multi-pass so module B can use module A's outputs).
+	moduleOutputs := make(map[string]cty.Value)
+	moduleNodeIDs := make(map[string][]string)
+	compiledMods := make(map[string]bool)
+	var myNodeIDs []string
+
+	for pass := 0; pass <= len(modInventories); pass++ {
+		progress := false
+		var lastErr error
+		for _, minv := range modInventories {
+			if compiledMods[minv.name] {
+				continue
+			}
+			outVal, childIDs, err := c.compileChildModuleInventory(modDir, manifestKey, minv, resolvedLocals, moduleOutputs, inventories, baseVars, fns)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			moduleOutputs[minv.name] = outVal
+			moduleNodeIDs[minv.name] = childIDs
+			myNodeIDs = append(myNodeIDs, childIDs...)
+			compiledMods[minv.name] = true
+			progress = true
+		}
+		if len(compiledMods) == len(modInventories) {
+			break
+		}
+		if !progress {
+			return nil, nil, fmt.Errorf("module %q failed to compile child modules: %v", modAddrPrefix, lastErr)
+		}
+	}
+
+	// Final `locals` pass now that all child `module.*` outputs are also populated.
+	evalLocalsPass(moduleOutputs, inventories)
+	if len(resolvedLocals) < len(localExprs) {
+		for k, expr := range localExprs {
+			if _, ok := resolvedLocals[k]; !ok {
+				ctx := &hcl.EvalContext{Variables: baseVars(resolvedLocals, moduleOutputs), Functions: fns}
+				injectRefProxies(ctx, inventories, []hcl.Expression{expr})
+				_, diags := expr.Value(ctx)
+				return nil, nil, fmt.Errorf("module %q local.%s: %s", modAddrPrefix, k, diags.Error())
+			}
+		}
+	}
+
+	// 4. Evaluate all `resource` and `data` instances into Graph IR nodes.
+	for _, inv := range inventories {
+		for _, inst := range inv.instances {
+			instCtx := &hcl.EvalContext{
+				Variables: baseVars(resolvedLocals, moduleOutputs),
+				Functions: fns,
+			}
+			if inv.mode == instCount {
+				instCtx.Variables["count"] = cty.ObjectVal(map[string]cty.Value{
+					"index": cty.NumberIntVal(int64(inst.indexInt)),
+				})
+			} else if inv.mode == instForEach {
+				instCtx.Variables["each"] = cty.ObjectVal(map[string]cty.Value{
+					"key":   cty.StringVal(inst.indexKey),
+					"value": inst.eachVal,
+				})
+			}
+
+			allExprs := collectBodyExpressions(inv.block.Body)
+			injectRefProxies(instCtx, inventories, allExprs)
+
+			cfgMap, deps, err := evalResourceBody(inv.block.Body, instCtx, inventories, moduleNodeIDs, true)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%s: %w", inst.fullAddr, err)
+			}
+
+			nodeRegion := c.region
+			if rVal, ok := cfgMap["region"].(string); ok && rVal != "" {
+				nodeRegion = rVal
+			}
+
+			kind := "resource"
+			if inv.kind == "data" {
+				kind = "data"
+			}
+			node := irNode{
+				ID:          inst.fullAddr,
+				Kind:        kind,
+				AccountID:   c.accountID,
+				Region:      nodeRegion,
+				ProviderKey: c.providerKey,
+				Type:        inv.resType,
+				Config:      cfgMap,
+				DependsOn:   deps,
+			}
+			c.nodes = append(c.nodes, node)
+			myNodeIDs = append(myNodeIDs, inst.fullAddr)
+		}
+	}
+
+	// 5. Evaluate module `output` blocks so parent modules can reference `module.<name>.<out>`.
+	outMap := make(map[string]cty.Value, len(pm.outputs))
+	for _, ob := range pm.outputs {
+		oname := ob.Labels[0]
+		attrs, diags := ob.Body.JustAttributes()
+		if diags.HasErrors() {
+			return nil, nil, fmt.Errorf("module %q output %q: %s", modAddrPrefix, oname, diags.Error())
+		}
+		valAttr, ok := attrs["value"]
+		if !ok {
+			continue
+		}
+		octx := &hcl.EvalContext{
+			Variables: baseVars(resolvedLocals, moduleOutputs),
+			Functions: fns,
+		}
+		injectRefProxies(octx, inventories, []hcl.Expression{valAttr.Expr})
+		ov, diags := valAttr.Expr.Value(octx)
+		if diags.HasErrors() {
+			return nil, nil, fmt.Errorf("module %q output %q: %s", modAddrPrefix, oname, diags.Error())
+		}
+		outMap[oname] = ov
+	}
+
+	return outMap, myNodeIDs, nil
+}
+
+func (c *hclCompiler) compileChildModuleInventory(
+	parentDir string,
+	parentManifestKey string,
+	minv *blockInventory,
+	resolvedLocals map[string]cty.Value,
+	moduleOutputs map[string]cty.Value,
+	inventories []*blockInventory,
+	baseVars func(map[string]cty.Value, map[string]cty.Value) map[string]cty.Value,
+	fns map[string]function.Function,
+) (cty.Value, []string, error) {
+	attrs, diags := minv.block.Body.JustAttributes()
+	if diags.HasErrors() {
+		return cty.NilVal, nil, fmt.Errorf("module %q attributes: %s", minv.name, diags.Error())
+	}
+	srcAttr, ok := attrs["source"]
+	if !ok {
+		return cty.NilVal, nil, fmt.Errorf("module %q missing required attribute 'source'", minv.name)
+	}
+	srcVal, diags := srcAttr.Expr.Value(&hcl.EvalContext{Functions: fns})
+	if diags.HasErrors() || srcVal.Type() != cty.String {
+		return cty.NilVal, nil, fmt.Errorf("module %q source must be a constant string", minv.name)
+	}
+	source := srcVal.AsString()
+
+	childManifestKey := minv.name
+	if parentManifestKey != "" {
+		childManifestKey = parentManifestKey + "." + minv.name
+	}
+	childDir, err := c.resolveModuleDir(parentDir, childManifestKey, source)
+	if err != nil {
+		return cty.NilVal, nil, fmt.Errorf("module %q: %w", minv.name, err)
+	}
+
+	allExprs := make([]hcl.Expression, 0, len(attrs))
+	for k, a := range attrs {
+		if k == "source" || k == "version" || k == "count" || k == "for_each" || k == "depends_on" || k == "providers" {
+			continue
+		}
+		allExprs = append(allExprs, a.Expr)
+	}
+
+	var allChildIDs []string
+	switch minv.mode {
+	case instSingle:
+		inst := minv.instances[0]
+		mctx := &hcl.EvalContext{Variables: baseVars(resolvedLocals, moduleOutputs), Functions: fns}
+		injectRefProxies(mctx, inventories, allExprs)
+		childVars, err := evalModuleInputs(attrs, mctx)
+		if err != nil {
+			return cty.NilVal, nil, err
+		}
+		outs, ids, err := c.compileModule(childDir, inst.fullAddr, childManifestKey, childVars)
+		if err != nil {
+			return cty.NilVal, nil, err
+		}
+		return cty.ObjectVal(outs), ids, nil
+
+	case instCount:
+		tup := make([]cty.Value, len(minv.instances))
+		for i, inst := range minv.instances {
+			mctx := &hcl.EvalContext{Variables: baseVars(resolvedLocals, moduleOutputs), Functions: fns}
+			mctx.Variables["count"] = cty.ObjectVal(map[string]cty.Value{
+				"index": cty.NumberIntVal(int64(inst.indexInt)),
+			})
+			injectRefProxies(mctx, inventories, allExprs)
+			childVars, err := evalModuleInputs(attrs, mctx)
+			if err != nil {
+				return cty.NilVal, nil, err
+			}
+			outs, ids, err := c.compileModule(childDir, inst.fullAddr, childManifestKey, childVars)
+			if err != nil {
+				return cty.NilVal, nil, err
+			}
+			tup[i] = cty.ObjectVal(outs)
+			allChildIDs = append(allChildIDs, ids...)
+		}
+		return cty.TupleVal(tup), allChildIDs, nil
+
+	case instForEach:
+		obj := make(map[string]cty.Value, len(minv.instances))
+		for _, inst := range minv.instances {
+			mctx := &hcl.EvalContext{Variables: baseVars(resolvedLocals, moduleOutputs), Functions: fns}
+			mctx.Variables["each"] = cty.ObjectVal(map[string]cty.Value{
+				"key":   cty.StringVal(inst.indexKey),
+				"value": inst.eachVal,
+			})
+			injectRefProxies(mctx, inventories, allExprs)
+			childVars, err := evalModuleInputs(attrs, mctx)
+			if err != nil {
+				return cty.NilVal, nil, err
+			}
+			outs, ids, err := c.compileModule(childDir, inst.fullAddr, childManifestKey, childVars)
+			if err != nil {
+				return cty.NilVal, nil, err
+			}
+			obj[inst.indexKey] = cty.ObjectVal(outs)
+			allChildIDs = append(allChildIDs, ids...)
+		}
+		return cty.ObjectVal(obj), allChildIDs, nil
+	}
+	return cty.EmptyObjectVal, nil, nil
+}
+
+func (c *hclCompiler) resolveModuleDir(parentDir, manifestKey, source string) (string, error) {
+	if strings.HasPrefix(source, "./") || strings.HasPrefix(source, "../") {
+		return filepath.Abs(filepath.Join(parentDir, source))
+	}
+	if filepath.IsAbs(source) {
+		return source, nil
+	}
+	if rel, ok := c.manifest[manifestKey]; ok {
+		return filepath.Abs(filepath.Join(c.rootDir, rel))
+	}
+	return "", fmt.Errorf("external module source %q not found in .terraform/modules/modules.json (run `tofu init` once to cache external modules)", source)
+}
+
+func evalModuleInputs(attrs hcl.Attributes, ctx *hcl.EvalContext) (map[string]cty.Value, error) {
+	out := make(map[string]cty.Value, len(attrs))
+	for k, a := range attrs {
+		if k == "source" || k == "version" || k == "count" || k == "for_each" || k == "depends_on" || k == "providers" {
+			continue
+		}
+		v, diags := a.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("module input %q: %s", k, diags.Error())
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+func expandBlockInventory(
+	kind, resType, name string,
+	blk *hcl.Block,
+	modAddrPrefix string,
+	ctx *hcl.EvalContext,
+) (*blockInventory, error) {
+	inv := &blockInventory{
+		kind:    kind,
+		resType: resType,
+		name:    name,
+		block:   blk,
+		mode:    instSingle,
+	}
+
+	var shortBase string
+	switch kind {
+	case "resource":
+		shortBase = resType + "." + name
+	case "data":
+		shortBase = "data." + resType + "." + name
+	case "module":
+		shortBase = "module." + name
+	}
+	fullBase := shortBase
+	if modAddrPrefix != "" {
+		fullBase = modAddrPrefix + "." + shortBase
+	}
+
+	metaSchema := &hcl.BodySchema{
+		Attributes: []hcl.AttributeSchema{
+			{Name: "count"},
+			{Name: "for_each"},
+		},
+	}
+	meta, _, _ := blk.Body.PartialContent(metaSchema)
+
+	if feAttr, ok := meta.Attributes["for_each"]; ok {
+		inv.mode = instForEach
+		val, diags := feAttr.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("%s for_each: %s", fullBase, diags.Error())
+		}
+		if val.IsNull() || !val.IsKnown() {
+			return inv, nil
+		}
+		var keys []string
+		keyVals := make(map[string]cty.Value)
+		switch {
+		case val.Type().IsMapType() || val.Type().IsObjectType():
+			it := val.ElementIterator()
+			for it.Next() {
+				k, v := it.Element()
+				ks := k.AsString()
+				keys = append(keys, ks)
+				keyVals[ks] = v
+			}
+		case val.Type().IsSetType() || val.Type().IsListType() || val.Type().IsTupleType():
+			it := val.ElementIterator()
+			for it.Next() {
+				_, v := it.Element()
+				ks := v.AsString()
+				keys = append(keys, ks)
+				keyVals[ks] = v
+			}
+		default:
+			return nil, fmt.Errorf("%s for_each requires a map, object, or set of strings, got %s", fullBase, val.Type().FriendlyName())
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			suffix := fmt.Sprintf("[%q]", k)
+			inv.instances = append(inv.instances, expandedInstance{
+				indexKey:  k,
+				eachVal:   keyVals[k],
+				fullAddr:  fullBase + suffix,
+				shortAddr: shortBase + suffix,
+			})
+		}
+		return inv, nil
+	}
+
+	if cntAttr, ok := meta.Attributes["count"]; ok {
+		inv.mode = instCount
+		val, diags := cntAttr.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("%s count: %s", fullBase, diags.Error())
+		}
+		if val.IsNull() || !val.IsKnown() {
+			return inv, nil
+		}
+		n, _ := val.AsBigFloat().Int64()
+		for i := 0; i < int(n); i++ {
+			suffix := fmt.Sprintf("[%d]", i)
+			inv.instances = append(inv.instances, expandedInstance{
+				indexInt:  i,
+				fullAddr:  fullBase + suffix,
+				shortAddr: shortBase + suffix,
+			})
+		}
+		return inv, nil
+	}
+
+	inv.instances = []expandedInstance{{
+		fullAddr:  fullBase,
+		shortAddr: shortBase,
+	}}
+	return inv, nil
+}
+
+// collectBodyExpressions gathers all HCL expressions inside a resource/data body
+// (including nested blocks and dynamic blocks) so we can pre-populate `$ref` proxies.
+func collectBodyExpressions(body hcl.Body) []hcl.Expression {
+	var exprs []hcl.Expression
+	sb, ok := body.(*hclsyntax.Body)
+	if !ok {
+		if attrs, diags := body.JustAttributes(); !diags.HasErrors() {
+			for _, a := range attrs {
+				exprs = append(exprs, a.Expr)
+			}
+		}
+		return exprs
+	}
+	for _, a := range sb.Attributes {
+		exprs = append(exprs, a.Expr)
+	}
+	for _, blk := range sb.Blocks {
+		if blk.Type == "lifecycle" || blk.Type == "provisioner" || blk.Type == "connection" {
+			continue
+		}
+		exprs = append(exprs, collectBodyExpressions(blk.Body)...)
+	}
+	return exprs
+}
+
+// refPathNode builds a nested cty object/tuple tree for attribute paths referenced on a resource/data proxy.
+type refPathNode struct {
+	children map[string]*refPathNode
+	indices  map[int]*refPathNode
+	leafPath string // non-empty if this node itself is a leaf attribute path
+}
+
+func (n *refPathNode) add(steps []hcl.Traverser, fullPath string) {
+	if len(steps) == 0 {
+		n.leafPath = fullPath
+		return
+	}
+	switch s := steps[0].(type) {
+	case hcl.TraverseAttr:
+		if n.children == nil {
+			n.children = make(map[string]*refPathNode)
+		}
+		child, ok := n.children[s.Name]
+		if !ok {
+			child = &refPathNode{}
+			n.children[s.Name] = child
+		}
+		child.add(steps[1:], fullPath)
+	case hcl.TraverseIndex:
+		if s.Key.Type() == cty.Number {
+			idx, _ := s.Key.AsBigFloat().Int64()
+			if n.indices == nil {
+				n.indices = make(map[int]*refPathNode)
+			}
+			child, ok := n.indices[int(idx)]
+			if !ok {
+				child = &refPathNode{}
+				n.indices[int(idx)] = child
+			}
+			child.add(steps[1:], fullPath)
+		} else if s.Key.Type() == cty.String {
+			if n.children == nil {
+				n.children = make(map[string]*refPathNode)
+			}
+			child, ok := n.children[s.Key.AsString()]
+			if !ok {
+				child = &refPathNode{}
+				n.children[s.Key.AsString()] = child
+			}
+			child.add(steps[1:], fullPath)
+		}
+	}
+}
+
+func (n *refPathNode) toCty(nodeID string) cty.Value {
+	if len(n.children) == 0 && len(n.indices) == 0 {
+		return makeRefVal(nodeID, n.leafPath)
+	}
+	if len(n.indices) > 0 && len(n.children) == 0 {
+		maxIdx := 0
+		for idx := range n.indices {
+			if idx > maxIdx {
+				maxIdx = idx
+			}
+		}
+		elems := make([]cty.Value, maxIdx+1)
+		for i := range elems {
+			if child, ok := n.indices[i]; ok {
+				elems[i] = child.toCty(nodeID)
+			} else {
+				elems[i] = cty.NullVal(cty.DynamicPseudoType)
+			}
+		}
+		return cty.TupleVal(elems)
+	}
+	obj := make(map[string]cty.Value, len(n.children))
+	for k, child := range n.children {
+		obj[k] = child.toCty(nodeID)
+	}
+	return cty.ObjectVal(obj)
+}
+
+func formatAttrPath(steps []hcl.Traverser) string {
+	var b strings.Builder
+	for i, s := range steps {
+		switch t := s.(type) {
+		case hcl.TraverseAttr:
+			if i > 0 {
+				b.WriteByte('.')
+			}
+			b.WriteString(t.Name)
+		case hcl.TraverseIndex:
+			if t.Key.Type() == cty.Number {
+				iv, _ := t.Key.AsBigFloat().Int64()
+				fmt.Fprintf(&b, "[%d]", iv)
+			} else if t.Key.Type() == cty.String {
+				fmt.Fprintf(&b, "[%q]", t.Key.AsString())
+			}
+		}
+	}
+	return b.String()
+}
+
+// injectRefProxies inspects all HCL traversals and relative attribute accesses across `exprs`
+// and populates lazy `$ref` proxy objects in `ctx.Variables` for every referenced resource or data source.
+func injectRefProxies(ctx *hcl.EvalContext, invs []*blockInventory, exprs []hcl.Expression) {
+	if len(invs) == 0 || len(exprs) == 0 {
+		return
+	}
+	// Index inventories by (kind, resType, name).
+	resIndex := make(map[string]map[string]*blockInventory)
+	dataIndex := make(map[string]map[string]*blockInventory)
+	for _, inv := range invs {
+		if inv.kind == "resource" {
+			if resIndex[inv.resType] == nil {
+				resIndex[inv.resType] = make(map[string]*blockInventory)
+			}
+			resIndex[inv.resType][inv.name] = inv
+		} else if inv.kind == "data" {
+			if dataIndex[inv.resType] == nil {
+				dataIndex[inv.resType] = make(map[string]*blockInventory)
+			}
+			dataIndex[inv.resType][inv.name] = inv
+		}
+	}
+
+	// Track which attribute paths are requested for each blockInventory.
+	requested := make(map[*blockInventory]*refPathNode)
+	ensureNode := func(inv *blockInventory) *refPathNode {
+		n, ok := requested[inv]
+		if !ok {
+			n = &refPathNode{}
+			requested[inv] = n
+		}
+		return n
+	}
+
+	addTraversal := func(trav hcl.Traversal) {
+		if len(trav) < 2 {
+			return
+		}
+		root, ok := trav[0].(hcl.TraverseRoot)
+		if !ok {
+			return
+		}
+		var inv *blockInventory
+		var rest []hcl.Traverser
+		if root.Name == "data" {
+			if len(trav) < 3 {
+				return
+			}
+			tAttr, ok1 := trav[1].(hcl.TraverseAttr)
+			nAttr, ok2 := trav[2].(hcl.TraverseAttr)
+			if !ok1 || !ok2 {
+				return
+			}
+			inv = dataIndex[tAttr.Name][nAttr.Name]
+			rest = trav[3:]
+		} else {
+			nAttr, ok2 := trav[1].(hcl.TraverseAttr)
+			if !ok2 {
+				return
+			}
+			inv = resIndex[root.Name][nAttr.Name]
+			rest = trav[2:]
+		}
+		if inv == nil {
+			return
+		}
+		node := ensureNode(inv)
+		// Strip leading instance index (count/for_each) if present.
+		if inv.mode != instSingle && len(rest) > 0 {
+			if _, isIdx := rest[0].(hcl.TraverseIndex); isIdx {
+				rest = rest[1:]
+			}
+		}
+		if len(rest) > 0 {
+			node.add(rest, formatAttrPath(rest))
+		} else {
+			// Ensure at least `id` and `arn` exist if referenced as a whole object (e.g. for loop / dynamic index).
+			node.add([]hcl.Traverser{hcl.TraverseAttr{Name: "id"}}, "id")
+			node.add([]hcl.Traverser{hcl.TraverseAttr{Name: "arn"}}, "arn")
+		}
+	}
+
+	for _, expr := range exprs {
+		for _, trav := range expr.Variables() {
+			addTraversal(trav)
+		}
+		// Also walk syntax AST for dynamic index / splat / for-loop relative attribute accesses
+		// (e.g., `aws_subnet.pub[each.key].id` or `aws_subnet.pub[*].id`).
+		if synExpr, ok := expr.(hclsyntax.Expression); ok {
+			_ = hclsyntax.VisitAll(synExpr, func(node hclsyntax.Node) hcl.Diagnostics {
+				switch n := node.(type) {
+				case *hclsyntax.RelativeTraversalExpr:
+					// Find any resource/data variable inside n.Source and register n.Traversal on it.
+					for _, sv := range n.Source.Variables() {
+						if len(sv) >= 2 {
+							combined := make(hcl.Traversal, 0, len(sv)+len(n.Traversal))
+							combined = append(combined, sv...)
+							combined = append(combined, n.Traversal...)
+							addTraversal(combined)
+						}
+					}
+				case *hclsyntax.SplatExpr:
+					if rel, ok := n.Each.(*hclsyntax.RelativeTraversalExpr); ok {
+						for _, sv := range n.Source.Variables() {
+							if len(sv) >= 2 {
+								combined := make(hcl.Traversal, 0, len(sv)+len(rel.Traversal))
+								combined = append(combined, sv...)
+								combined = append(combined, rel.Traversal...)
+								addTraversal(combined)
+							}
+						}
+					}
+				}
+				return nil
+			})
+		}
+	}
+
+	if len(requested) == 0 {
+		return
+	}
+
+	// Build cty objects for referenced resource types and `data`.
+	resByType := make(map[string]map[string]cty.Value)
+	dataByType := make(map[string]map[string]cty.Value)
+
+	for inv, tree := range requested {
+		var val cty.Value
+		switch inv.mode {
+		case instSingle:
+			val = tree.toCty(inv.instances[0].fullAddr)
+		case instCount:
+			elems := make([]cty.Value, len(inv.instances))
+			for i, inst := range inv.instances {
+				elems[i] = tree.toCty(inst.fullAddr)
+			}
+			val = cty.TupleVal(elems)
+		case instForEach:
+			m := make(map[string]cty.Value, len(inv.instances))
+			for _, inst := range inv.instances {
+				m[inst.indexKey] = tree.toCty(inst.fullAddr)
+			}
+			val = cty.ObjectVal(m)
+		}
+
+		if inv.kind == "resource" {
+			if resByType[inv.resType] == nil {
+				resByType[inv.resType] = make(map[string]cty.Value)
+			}
+			resByType[inv.resType][inv.name] = val
+		} else if inv.kind == "data" {
+			if dataByType[inv.resType] == nil {
+				dataByType[inv.resType] = make(map[string]cty.Value)
+			}
+			dataByType[inv.resType][inv.name] = val
+		}
+	}
+
+	for rtype, names := range resByType {
+		ctx.Variables[rtype] = cty.ObjectVal(names)
+	}
+	if len(dataByType) > 0 {
+		dmap := make(map[string]cty.Value, len(dataByType))
+		for dtype, names := range dataByType {
+			dmap[dtype] = cty.ObjectVal(names)
+		}
+		ctx.Variables["data"] = cty.ObjectVal(dmap)
+	}
+}
+
+func evalResourceBody(
+	body hcl.Body,
+	ctx *hcl.EvalContext,
+	invs []*blockInventory,
+	moduleNodeIDs map[string][]string,
+	isTopLevel bool,
+) (map[string]any, []string, error) {
+	out := make(map[string]any)
+	var dependsOn []string
+
+	sb, ok := body.(*hclsyntax.Body)
+	if !ok {
+		attrs, diags := body.JustAttributes()
+		if diags.HasErrors() {
+			return nil, nil, fmt.Errorf("body attributes: %s", diags.Error())
+		}
+		for k, a := range attrs {
+			if isTopLevel && isResourceMetaAttr(k) {
+				if k == "depends_on" {
+					dependsOn = extractDependsOn(a.Expr, invs, moduleNodeIDs)
+				}
+				continue
+			}
+			v, diags := a.Expr.Value(ctx)
+			if diags.HasErrors() {
+				return nil, nil, fmt.Errorf("attribute %q: %s", k, diags.Error())
+			}
+			out[k] = ctyToIRValue(v)
+		}
+		return out, dependsOn, nil
+	}
+
+	// 1. Evaluate regular attributes.
+	attrNames := make([]string, 0, len(sb.Attributes))
+	for k := range sb.Attributes {
+		attrNames = append(attrNames, k)
+	}
+	sort.Strings(attrNames)
+
+	for _, k := range attrNames {
+		a := sb.Attributes[k]
+		if isTopLevel && isResourceMetaAttr(k) {
+			if k == "depends_on" {
+				dependsOn = extractDependsOn(a.Expr, invs, moduleNodeIDs)
+			}
+			continue
+		}
+		v, diags := a.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return nil, nil, fmt.Errorf("attribute %q: %s", k, diags.Error())
+		}
+		out[k] = ctyToIRValue(v)
+	}
+
+	// 2. Evaluate nested blocks and `dynamic "<name>"` blocks.
+	blockLists := make(map[string][]any)
+	for _, blk := range sb.Blocks {
+		if isTopLevel && (blk.Type == "lifecycle" || blk.Type == "provisioner" || blk.Type == "connection") {
+			continue
+		}
+		if blk.Type == "dynamic" {
+			if len(blk.Labels) != 1 {
+				return nil, nil, fmt.Errorf("dynamic block requires 1 label")
+			}
+			targetType := blk.Labels[0]
+			items, err := evalDynamicBlock(blk, targetType, ctx, invs, moduleNodeIDs)
+			if err != nil {
+				return nil, nil, err
+			}
+			blockLists[targetType] = append(blockLists[targetType], items...)
+			continue
+		}
+		childMap, _, err := evalResourceBody(blk.Body, ctx, invs, moduleNodeIDs, false)
+		if err != nil {
+			return nil, nil, fmt.Errorf("block %q: %w", blk.Type, err)
+		}
+		blockLists[blk.Type] = append(blockLists[blk.Type], childMap)
+	}
+
+	for btype, items := range blockLists {
+		out[btype] = items
+	}
+	return out, dependsOn, nil
+}
+
+func evalDynamicBlock(
+	dynBlk *hclsyntax.Block,
+	targetType string,
+	parentCtx *hcl.EvalContext,
+	invs []*blockInventory,
+	moduleNodeIDs map[string][]string,
+) ([]any, error) {
+	feAttr, ok := dynBlk.Body.Attributes["for_each"]
+	if !ok {
+		return nil, fmt.Errorf("dynamic %q missing required attribute 'for_each'", targetType)
+	}
+	feVal, diags := feAttr.Expr.Value(parentCtx)
+	if diags.HasErrors() {
+		return nil, fmt.Errorf("dynamic %q for_each: %s", targetType, diags.Error())
+	}
+	if feVal.IsNull() || !feVal.IsKnown() {
+		return nil, nil
+	}
+
+	iterName := targetType
+	if itAttr, ok := dynBlk.Body.Attributes["iterator"]; ok {
+		if iv, d := itAttr.Expr.Value(parentCtx); !d.HasErrors() && iv.Type() == cty.String {
+			iterName = iv.AsString()
+		} else if travs := itAttr.Expr.Variables(); len(travs) == 1 {
+			if r, ok := travs[0][0].(hcl.TraverseRoot); ok {
+				iterName = r.Name
+			}
+		}
+	}
+
+	var contentBlock *hclsyntax.Block
+	for _, b := range dynBlk.Body.Blocks {
+		if b.Type == "content" {
+			contentBlock = b
+			break
+		}
+	}
+	if contentBlock == nil {
+		return nil, fmt.Errorf("dynamic %q missing 'content' block", targetType)
+	}
+
+	var results []any
+	it := feVal.ElementIterator()
+	for it.Next() {
+		k, v := it.Element()
+		childVars := make(map[string]cty.Value, len(parentCtx.Variables)+1)
+		for vk, vv := range parentCtx.Variables {
+			childVars[vk] = vv
+		}
+		childVars[iterName] = cty.ObjectVal(map[string]cty.Value{
+			"key":   k,
+			"value": v,
+		})
+		childCtx := &hcl.EvalContext{
+			Variables: childVars,
+			Functions: parentCtx.Functions,
+		}
+		m, _, err := evalResourceBody(contentBlock.Body, childCtx, invs, moduleNodeIDs, false)
+		if err != nil {
+			return nil, fmt.Errorf("dynamic %q content: %w", targetType, err)
+		}
+		results = append(results, m)
+	}
+	return results, nil
+}
+
+func isResourceMetaAttr(name string) bool {
+	switch name {
+	case "count", "for_each", "depends_on", "provider":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractDependsOn(expr hcl.Expression, invs []*blockInventory, moduleNodeIDs map[string][]string) []string {
+	var deps []string
+	seen := make(map[string]bool)
+	addDep := func(id string) {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			deps = append(deps, id)
+		}
+	}
+
+	for _, trav := range expr.Variables() {
+		if len(trav) < 2 {
+			continue
+		}
+		root, ok := trav[0].(hcl.TraverseRoot)
+		if !ok {
+			continue
+		}
+		if root.Name == "module" {
+			if mAttr, ok := trav[1].(hcl.TraverseAttr); ok {
+				for _, id := range moduleNodeIDs[mAttr.Name] {
+					addDep(id)
+				}
+			}
+			continue
+		}
+		for _, inv := range invs {
+			if root.Name == "data" && inv.kind == "data" && len(trav) >= 3 {
+				tAttr, ok1 := trav[1].(hcl.TraverseAttr)
+				nAttr, ok2 := trav[2].(hcl.TraverseAttr)
+				if ok1 && ok2 && inv.resType == tAttr.Name && inv.name == nAttr.Name {
+					for _, inst := range inv.instances {
+						addDep(inst.fullAddr)
+					}
+				}
+			} else if inv.kind == "resource" {
+				if nAttr, ok := trav[1].(hcl.TraverseAttr); ok && inv.resType == root.Name && inv.name == nAttr.Name {
+					for _, inst := range inv.instances {
+						addDep(inst.fullAddr)
+					}
+				}
+			}
+		}
+	}
+	sort.Strings(deps)
+	return deps
+}
+
+// ctyToIRValue converts a cty.Value into Graph IR JSON values, decoding any embedded
+// substate `$ref` sentinel string into `{"$ref": "<node_id>", "attr": "<attr_path>"}`.
+func ctyToIRValue(val cty.Value) any {
+	if val == cty.NilVal || val.IsNull() {
+		return nil
+	}
+	if !val.IsKnown() {
+		return map[string]any{UnknownSentinelKey: true}
+	}
+	ty := val.Type()
+	switch {
+	case ty == cty.String:
+		s := val.AsString()
+		if nodeID, attrPath, ok := parseRefSentinel(s); ok {
+			return map[string]any{
+				"$ref": nodeID,
+				"attr": attrPath,
+			}
+		}
+		if parts, ok := splitEmbeddedRefs(s); ok {
+			return map[string]any{
+				"$concat": parts,
+			}
+		}
+		return s
+	case ty == cty.Bool:
+		return val.True()
+	case ty == cty.Number:
+		bf := val.AsBigFloat()
+		if bf.IsInt() {
+			if iv, acc := bf.Int64(); acc == big.Exact {
+				return iv
+			}
+		}
+		f, _ := bf.Float64()
+		return f
+	case ty.IsListType() || ty.IsSetType() || ty.IsTupleType():
+		elems := make([]any, 0, val.LengthInt())
+		it := val.ElementIterator()
+		for it.Next() {
+			_, v := it.Element()
+			elems = append(elems, ctyToIRValue(v))
+		}
+		return elems
+	case ty.IsMapType() || ty.IsObjectType():
+		m := make(map[string]any, val.LengthInt())
+		it := val.ElementIterator()
+		for it.Next() {
+			k, v := it.Element()
+			m[k.AsString()] = ctyToIRValue(v)
+		}
+		return m
+	default:
+		return CtyToJSON(val)
+	}
+}

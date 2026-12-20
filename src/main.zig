@@ -69,6 +69,8 @@ const usage_text =
     \\  --resources <r1,r2,...>        Comma-separated resource types for `schema export-pkl`
     \\  --core-import <path>           Import path to Core.pkl for `schema export-pkl` (default: ../substate/Core.pkl)
     \\  --out <path>                   Output file path for `schema export-pkl` / `export-tfstate` (default: stdout)
+    \\  --var <key=value>              HCL input variable override when targeting an HCL directory (repeatable)
+    \\  --var-file <path>              HCL .tfvars file when targeting an HCL directory (repeatable)
     \\
 ;
 
@@ -132,6 +134,8 @@ const CliConfig = struct {
     out_path: ?[]const u8 = null,
     protected_types: std.ArrayList([]const u8) = .empty,
     allowed_prefixes: std.ArrayList([]const u8) = .empty,
+    hcl_vars: std.ArrayList([]const u8) = .empty,
+    hcl_var_files: std.ArrayList([]const u8) = .empty,
     positionals: std.ArrayList([]const u8) = .empty,
 };
 
@@ -303,6 +307,12 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--out") and i + 1 < args.len) {
             i += 1;
             cfg.out_path = args[i];
+        } else if (std.mem.eql(u8, arg, "--var") and i + 1 < args.len) {
+            i += 1;
+            try cfg.hcl_vars.append(alloc, args[i]);
+        } else if (std.mem.eql(u8, arg, "--var-file") and i + 1 < args.len) {
+            i += 1;
+            try cfg.hcl_var_files.append(alloc, args[i]);
         } else {
             try cfg.positionals.append(alloc, arg);
         }
@@ -914,7 +924,6 @@ fn compileHclDirToIR(
     cfg: *const CliConfig,
     env_map: *const std.process.Environ.Map,
 ) ![]u8 {
-    const compiler = env_map.get("SUBSTATE_HCL_COMPILER") orelse "scripts/tofu-to-ir.py";
     const provider_bin = cfg.provider_bin orelse try substate.opentofu.fetchProviderBinary(
         alloc,
         io,
@@ -926,12 +935,33 @@ fn compileHclDirToIR(
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(alloc);
 
-    if (std.mem.endsWith(u8, compiler, ".py")) {
-        try argv.appendSlice(alloc, &.{ "python3", compiler });
-    } else {
-        try argv.append(alloc, compiler);
+    if (env_map.get("SUBSTATE_HCL_COMPILER")) |custom_compiler| {
+        if (custom_compiler.len > 0) {
+            if (std.mem.endsWith(u8, custom_compiler, ".py")) {
+                try argv.appendSlice(alloc, &.{ "python3", custom_compiler });
+            } else {
+                try argv.append(alloc, custom_compiler);
+            }
+            try argv.appendSlice(alloc, &.{
+                hcl_dir,
+                "--provider",
+                provider_bin,
+                "--account",
+                cfg.account_id,
+                "--region",
+                cfg.region,
+            });
+            if (env_map.get("AWS_ENDPOINT_URL")) |ep| {
+                if (ep.len > 0) try argv.append(alloc, "--s3-path-style");
+            }
+            return runCommandCaptureStdout(alloc, io, argv.items);
+        }
     }
+
+    // Default: built-in native Go HCL2 compiler inside `tfshim` (zero `tofu`/Python dependency).
     try argv.appendSlice(alloc, &.{
+        cfg.tfshim_bin,
+        "--compile-hcl",
         hcl_dir,
         "--provider",
         provider_bin,
@@ -940,6 +970,12 @@ fn compileHclDirToIR(
         "--region",
         cfg.region,
     });
+    for (cfg.hcl_vars.items) |kv| {
+        try argv.appendSlice(alloc, &.{ "--var", kv });
+    }
+    for (cfg.hcl_var_files.items) |vf| {
+        try argv.appendSlice(alloc, &.{ "--var-file", vf });
+    }
     if (env_map.get("AWS_ENDPOINT_URL")) |ep| {
         if (ep.len > 0) try argv.append(alloc, "--s3-path-style");
     }

@@ -2115,67 +2115,78 @@ test "Verification Gate 8 (R-08): Real OS SIGKILL idempotency recovery, warm dae
     }
 }
 
-test "CLI transparent HCL directory and .tf auto-compilation hides IR step" {
+test "CLI native HCL2 compilation runs plan, apply, replay, and destroy directly on .tf directory" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const tmp = try makeTempDir(alloc, io, "hidden-ir");
+    const tmp = try makeTempDir(alloc, io, "native-hcl");
     defer alloc.free(tmp);
     const hcl_dir = try std.fmt.allocPrint(alloc, "{s}/infra", .{tmp});
     defer alloc.free(hcl_dir);
-    try Io.Dir.cwd().createDirPath(io, hcl_dir);
+    const mod_dir = try std.fmt.allocPrint(alloc, "{s}/modules/net", .{hcl_dir});
+    defer alloc.free(mod_dir);
+    try Io.Dir.cwd().createDirPath(io, mod_dir);
 
-    const tf_file = try std.fmt.allocPrint(alloc, "{s}/main.tf", .{hcl_dir});
-    defer alloc.free(tf_file);
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = tf_file, .data = "# placeholder HCL\n" });
+    const mod_tf_path = try std.fmt.allocPrint(alloc, "{s}/main.tf", .{mod_dir});
+    defer alloc.free(mod_tf_path);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = mod_tf_path,
+        .data =
+        \\variable "region" { type = string }
+        \\variable "cidr"   { type = string }
+        \\
+        \\resource "aws_vpc" "this" {
+        \\  cidr_block = var.cidr
+        \\  tags       = { Name = "native-hcl-vpc" }
+        \\}
+        \\
+        \\resource "aws_subnet" "app" {
+        \\  vpc_id            = aws_vpc.this.id
+        \\  cidr_block        = cidrsubnet(var.cidr, 8, 1)
+        \\  availability_zone = "${var.region}a"
+        \\  tags              = { Name = "native-hcl-sub" }
+        \\}
+        \\
+        \\output "vpc_id" { value = aws_vpc.this.id }
+        \\
+        ,
+    });
+
+    const root_tf_path = try std.fmt.allocPrint(alloc, "{s}/main.tf", .{hcl_dir});
+    defer alloc.free(root_tf_path);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = root_tf_path,
+        .data =
+        \\variable "bucket_suffix" { default = "v1" }
+        \\
+        \\module "net" {
+        \\  source = "./modules/net"
+        \\  region = "eu-north-1"
+        \\  cidr   = "10.42.0.0/16"
+        \\}
+        \\
+        \\resource "aws_s3_bucket" "logs" {
+        \\  bucket = "native-hcl-bucket-${var.bucket_suffix}"
+        \\  region = "eu-north-1"
+        \\  tags   = { Env = "dev" }
+        \\}
+        \\
+        ,
+    });
 
     const db_path = try std.fmt.allocPrint(alloc, "{s}/state.db", .{tmp});
     defer alloc.free(db_path);
     const cloud_path = try std.fmt.allocPrint(alloc, "{s}/cloud.json", .{tmp});
     defer alloc.free(cloud_path);
-    const compiler_py = try std.fmt.allocPrint(alloc, "{s}/mock_hcl_compiler.py", .{tmp});
-    defer alloc.free(compiler_py);
+    const cloud_env = try std.fmt.allocPrint(alloc, "TESTPROVIDER_STATE_FILE={s}", .{cloud_path});
+    defer alloc.free(cloud_env);
 
-    const py_src = try std.fmt.allocPrint(alloc,
-        \\import json, os, sys
-        \\assert os.path.isdir(sys.argv[1]), f"expected dir, got {{sys.argv[1]}}"
-        \\prov = sys.argv[sys.argv.index("--provider") + 1]
-        \\acct = sys.argv[sys.argv.index("--account") + 1]
-        \\reg = sys.argv[sys.argv.index("--region") + 1]
-        \\ir = {{
-        \\  "ir_version": 1,
-        \\  "providers": {{
-        \\    f"aws:{{acct}}": {{
-        \\      "binary": prov,
-        \\      "args": ["-protocol", "6"],
-        \\      "config": {{ "region": reg, "account_id": acct, "state_file": "{s}" }}
-        \\    }}
-        \\  }},
-        \\  "nodes": [
-        \\    {{
-        \\      "id": "aws_s3_bucket.hidden_ir",
-        \\      "account_id": acct,
-        \\      "region": reg,
-        \\      "type": "aws_s3_bucket",
-        \\      "config": {{ "bucket": "hidden-ir-demo-bucket", "region": reg }}
-        \\    }}
-        \\  ]
-        \\}}
-        \\sys.stdout.write(json.dumps(ir))
-        \\
-    , .{cloud_path});
-    defer alloc.free(py_src);
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = compiler_py, .data = py_src });
-
-    const env_kv = try std.fmt.allocPrint(alloc, "SUBSTATE_HCL_COMPILER={s}", .{compiler_py});
-    defer alloc.free(env_kv);
-
-    // 1. `substate plan <hcl_dir>` compiles transparently in memory.
+    // 1. `substate plan <hcl_dir>` natively compiles HCL2 via tfshim --compile-hcl (zero tofu/Python!).
     {
         var child = try std.process.spawn(io, .{
             .argv = &.{
                 "/usr/bin/env",
-                env_kv,
+                cloud_env,
                 substateBin(),
                 "plan",
                 hcl_dir,
@@ -2189,6 +2200,8 @@ test "CLI transparent HCL directory and .tf auto-compilation hides IR step" {
                 "111122223333",
                 "--region",
                 "eu-north-1",
+                "--var",
+                "bucket_suffix=custom",
             },
             .stdin = .ignore,
             .stdout = .pipe,
@@ -2212,49 +2225,15 @@ test "CLI transparent HCL directory and .tf auto-compilation hides IR step" {
             .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
             else => return error.TestUnexpectedResult,
         }
-        try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "1 mutations") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "3 mutations") != null);
     }
 
-    // 2. `substate apply <hcl_dir>/main.tf` applies cleanly with an idempotency key.
+    // 2. `substate apply <hcl_dir>` creates VPC -> Subnet ($ref) + S3 bucket cleanly!
     {
         var child = try std.process.spawn(io, .{
             .argv = &.{
                 "/usr/bin/env",
-                env_kv,
-                substateBin(),
-                "apply",
-                tf_file,
-                "--db",
-                db_path,
-                "--tfshim",
-                tfshimBin(),
-                "--provider",
-                testproviderBin(),
-                "--account",
-                "111122223333",
-                "--region",
-                "eu-north-1",
-                "--idempotency-key",
-                "hidden-ir-apply-1",
-            },
-            .stdin = .ignore,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        });
-        const term = try child.wait(io);
-        switch (term) {
-            .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
-            else => return error.TestUnexpectedResult,
-        }
-    }
-    try std.testing.expectEqual(@as(usize, 1), try countCloudResources(alloc, io, cloud_path));
-
-    // 3. Re-running `substate apply <hcl_dir>` with the same key hits `[IDEMPOTENT REPLAY]`.
-    {
-        var child = try std.process.spawn(io, .{
-            .argv = &.{
-                "/usr/bin/env",
-                env_kv,
+                cloud_env,
                 substateBin(),
                 "apply",
                 hcl_dir,
@@ -2268,8 +2247,46 @@ test "CLI transparent HCL directory and .tf auto-compilation hides IR step" {
                 "111122223333",
                 "--region",
                 "eu-north-1",
+                "--var",
+                "bucket_suffix=custom",
                 "--idempotency-key",
-                "hidden-ir-apply-1",
+                "native-hcl-apply-1",
+            },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const term = try child.wait(io);
+        switch (term) {
+            .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), try countCloudResources(alloc, io, cloud_path));
+
+    // 3. Re-running `substate apply <hcl_dir>/main.tf` with same key hits `[IDEMPOTENT REPLAY]`.
+    {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{
+                "/usr/bin/env",
+                cloud_env,
+                substateBin(),
+                "apply",
+                root_tf_path,
+                "--db",
+                db_path,
+                "--tfshim",
+                tfshimBin(),
+                "--provider",
+                testproviderBin(),
+                "--account",
+                "111122223333",
+                "--region",
+                "eu-north-1",
+                "--var",
+                "bucket_suffix=custom",
+                "--idempotency-key",
+                "native-hcl-apply-1",
             },
             .stdin = .ignore,
             .stdout = .pipe,
@@ -2295,6 +2312,40 @@ test "CLI transparent HCL directory and .tf auto-compilation hides IR step" {
         }
         try std.testing.expect(std.mem.indexOf(u8, out_buf.items, "[IDEMPOTENT REPLAY]") != null);
     }
+
+    // 4. `substate destroy <hcl_dir>` tears down all 3 resources cleanly in reverse DAG order.
+    {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{
+                "/usr/bin/env",
+                cloud_env,
+                substateBin(),
+                "destroy",
+                hcl_dir,
+                "--db",
+                db_path,
+                "--tfshim",
+                tfshimBin(),
+                "--provider",
+                testproviderBin(),
+                "--account",
+                "111122223333",
+                "--region",
+                "eu-north-1",
+                "--var",
+                "bucket_suffix=custom",
+            },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        });
+        const term = try child.wait(io);
+        switch (term) {
+            .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), try countCloudResources(alloc, io, cloud_path));
 }
 
 

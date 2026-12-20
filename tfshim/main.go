@@ -153,6 +153,16 @@ func (s *Server) handleRequest(ctx context.Context, req RPCRequest) {
 		if err = decodeParams(req.Params, &p); err == nil {
 			res, err = s.pool.SchemaPkl(ctx, p)
 		}
+	case "hcl.compile":
+		var p CompileHCLParams
+		if err = decodeParams(req.Params, &p); err == nil {
+			var raw []byte
+			var count int
+			raw, count, err = CompileHCLDir(p)
+			if err == nil {
+				res = &CompileHCLResult{IRJSON: string(raw), NodeCount: count}
+			}
+		}
 	default:
 		s.writeResponse(RPCResponse{
 			ID:    req.ID,
@@ -256,10 +266,53 @@ func serveUnixDaemon(ctx context.Context, sockPath string, pool *ProviderPool, r
 	return nil
 }
 
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return fmt.Sprint([]string(*s)) }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
 func main() {
 	listenSock := flag.String("listen", "", "Listen on a Unix domain socket path as a warm shared provider daemon")
 	rpcTimeoutSec := flag.Int("rpc-timeout", int(defaultRpcTimeout()/time.Second), "Per-RPC timeout in seconds (0 = unlimited)")
+	compileHCL := flag.String("compile-hcl", "", "Compile an HCL2 directory directly to Graph IR v1 JSON on stdout")
+	hclProvider := flag.String("provider", "", "Provider binary path for --compile-hcl")
+	hclProviderKey := flag.String("provider-key", "", "Provider key for --compile-hcl (default: aws:<account>)")
+	hclAccount := flag.String("account", "111122223333", "AWS account ID for --compile-hcl")
+	hclRegion := flag.String("region", "eu-north-1", "Default AWS region for --compile-hcl")
+	hclS3PathStyle := flag.Bool("s3-path-style", false, "Set s3_use_path_style=true in provider config for --compile-hcl")
+	var hclVars stringSliceFlag
+	var hclVarFiles stringSliceFlag
+	flag.Var(&hclVars, "var", "Repeatable key=value variable override for --compile-hcl")
+	flag.Var(&hclVarFiles, "var-file", "Repeatable .tfvars file for --compile-hcl")
 	flag.Parse()
+
+	if *compileHCL != "" {
+		varsMap := make(map[string]string, len(hclVars))
+		for _, kv := range hclVars {
+			if idx := bytes.IndexByte([]byte(kv), '='); idx > 0 {
+				varsMap[kv[:idx]] = kv[idx+1:]
+			}
+		}
+		raw, _, err := CompileHCLDir(CompileHCLParams{
+			Dir:         *compileHCL,
+			ProviderBin: *hclProvider,
+			ProviderKey: *hclProviderKey,
+			AccountID:   *hclAccount,
+			Region:      *hclRegion,
+			S3PathStyle: *hclS3PathStyle,
+			Vars:        varsMap,
+			VarFiles:    hclVarFiles,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "tfshim hcl compile error: %v\n", err)
+			os.Exit(1)
+		}
+		_, _ = os.Stdout.Write(raw)
+		return
+	}
 
 	rpcTimeout := time.Duration(*rpcTimeoutSec) * time.Second
 

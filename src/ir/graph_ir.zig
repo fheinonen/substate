@@ -355,6 +355,35 @@ fn resolveValue(
                     return looked_up;
                 }
             }
+            if (obj.get("$concat")) |concat_v| {
+                if (concat_v == .array) {
+                    var buf: std.ArrayList(u8) = .empty;
+                    for (concat_v.array.items) |part| {
+                        const rp = try resolveValue(a, part, node_states);
+                        if (rp == .null or isUnknownValue(rp)) {
+                            return try unknownSentinel(a);
+                        }
+                        switch (rp) {
+                            .string => |s| try buf.appendSlice(a, s),
+                            .integer => |iv| {
+                                const s = try std.fmt.allocPrint(a, "{d}", .{iv});
+                                try buf.appendSlice(a, s);
+                            },
+                            .float => |fv| {
+                                const s = try std.fmt.allocPrint(a, "{d}", .{fv});
+                                try buf.appendSlice(a, s);
+                            },
+                            .bool => |bv| try buf.appendSlice(a, if (bv) "true" else "false"),
+                            .number_string => |ns| try buf.appendSlice(a, ns),
+                            else => {
+                                const s = try stringifyValue(a, rp);
+                                try buf.appendSlice(a, s);
+                            },
+                        }
+                    }
+                    return .{ .string = try buf.toOwnedSlice(a) };
+                }
+            }
             var new_obj: std.json.ObjectMap = .empty;
             var it = obj.iterator();
             while (it.next()) |entry| {
@@ -374,7 +403,7 @@ fn resolveValue(
     }
 }
 
-/// Traverses paths like `"id"`, `"roots[0].id"`, `"tags.env"`, `"subnets[1].cidr_block"`.
+/// Traverses paths like `"id"`, `"roots[0].id"`, `"tags.env"`, `"tags[\"Name\"]"`, `"subnets[1].cidr_block"`.
 pub fn lookupAttrPath(root: std.json.Value, path: []const u8) ?std.json.Value {
     var cur = root;
     var i: usize = 0;
@@ -385,6 +414,23 @@ pub fn lookupAttrPath(root: std.json.Value, path: []const u8) ?std.json.Value {
         }
         if (path[i] == '[') {
             i += 1;
+            if (i < path.len and path[i] == '"') {
+                i += 1;
+                const key_start = i;
+                while (i < path.len and path[i] != '"') : (i += 1) {}
+                if (i >= path.len) return null;
+                const key = path[key_start..i];
+                i += 1; // skip closing quote
+                if (i >= path.len or path[i] != ']') return null;
+                i += 1; // skip ']'
+                switch (cur) {
+                    .object => |obj| {
+                        cur = obj.get(key) orelse return null;
+                    },
+                    else => return null,
+                }
+                continue;
+            }
             const end = std.mem.indexOfScalarPos(u8, path, i, ']') orelse return null;
             const idx_str = path[i..end];
             const idx = std.fmt.parseInt(usize, idx_str, 10) catch return null;
@@ -540,3 +586,59 @@ test "parse Graph IR v1 and resolve $ref with $unknown propagation" {
     try std.testing.expect(!containsUnknown(alloc, resolved));
     try std.testing.expect(std.mem.indexOf(u8, resolved, "\"r-0001\"") != null);
 }
+
+test "resolve $concat interpolated refs and quoted map keys" {
+    const alloc = std.testing.allocator;
+    const ir_json =
+        \\{
+        \\  "ir_version": 1,
+        \\  "nodes": [
+        \\    {
+        \\      "id": "aws_s3_bucket.app",
+        \\      "account_id": "111122223333",
+        \\      "region": "eu-north-1",
+        \\      "type": "aws_s3_bucket",
+        \\      "config": { "bucket": "demo-app" }
+        \\    },
+        \\    {
+        \\      "id": "aws_s3_bucket_policy.app",
+        \\      "account_id": "111122223333",
+        \\      "region": "eu-north-1",
+        \\      "type": "aws_s3_bucket_policy",
+        \\      "config": {
+        \\        "policy": {
+        \\          "$concat": [
+        \\            "{\"Resource\":\"",
+        \\            { "$ref": "aws_s3_bucket.app", "attr": "arn" },
+        \\            "/*\",\"Owner\":\"",
+        \\            { "$ref": "aws_s3_bucket.app", "attr": "tags[\"Owner\"]" },
+        \\            "\"}"
+        \\          ]
+        \\        }
+        \\      }
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var ir = try parseGraphIR(alloc, ir_json);
+    defer ir.deinit();
+
+    // extractRefEdges traverses into $concat automatically.
+    try std.testing.expectEqual(@as(usize, 2), ir.edges.len);
+
+    var states: std.StringHashMapUnmanaged([]const u8) = .{};
+    defer states.deinit(alloc);
+
+    const unresolved = try resolveConfigRefs(alloc, ir.nodes[1].config_json, &states);
+    defer alloc.free(unresolved);
+    try std.testing.expect(containsUnknown(alloc, unresolved));
+
+    try states.put(alloc, "aws_s3_bucket.app", "{\"arn\":\"arn:aws:s3:::demo-app\",\"tags\":{\"Owner\":\"platform\"}}");
+    const resolved = try resolveConfigRefs(alloc, ir.nodes[1].config_json, &states);
+    defer alloc.free(resolved);
+    try std.testing.expect(!containsUnknown(alloc, resolved));
+    try std.testing.expect(std.mem.indexOf(u8, resolved, "arn:aws:s3:::demo-app/*") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resolved, "platform") != null);
+}
+

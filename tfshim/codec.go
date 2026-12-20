@@ -503,6 +503,11 @@ func JSONToCty(raw any, ty cty.Type) (cty.Value, error) {
 	case ty.IsObjectType():
 		obj, ok := raw.(map[string]any)
 		if !ok {
+			if arr, isArr := raw.([]any); isArr && len(arr) == 1 {
+				obj, ok = arr[0].(map[string]any)
+			}
+		}
+		if !ok {
 			return cty.NilVal, fmt.Errorf("expected object, got %T", raw)
 		}
 		attrTypes := ty.AttributeTypes()
