@@ -121,6 +121,7 @@ fn hashStoreSnapshot(
         updateField(&hasher, n.account_id);
         updateField(&hasher, n.region);
         updateField(&hasher, n.provider_key);
+        updateOptField(&hasher, n.provider_version);
         updateField(&hasher, n.type_name);
         updateInt(&hasher, n.schema_version);
         updateField(&hasher, n.status.toString());
@@ -342,6 +343,7 @@ pub fn verifyStoreParity(alloc: Allocator, src: gs.GraphStore, dst: gs.GraphStor
             const eq = std.mem.eql(u8, sn.account_id, dn.account_id) and
                 std.mem.eql(u8, sn.region, dn.region) and
                 std.mem.eql(u8, sn.provider_key, dn.provider_key) and
+                optEql(sn.provider_version, dn.provider_version) and
                 std.mem.eql(u8, sn.type_name, dn.type_name) and
                 sn.schema_version == dn.schema_version and
                 sn.status == dn.status and

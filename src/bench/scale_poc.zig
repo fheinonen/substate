@@ -374,7 +374,7 @@ pub fn main(init: std.process.Init) !void {
             // Simulate realistic AWS API mutation work (20ms) while holding subgraph lock
             self.store.beginApplyIntent(intent_id, run_id, nid, lease.fencing_token, .UPDATE, "{\"tags\":{\"ci\":\"ok\"}}", now) catch return;
             Io.sleep(self.io, Io.Duration.fromMilliseconds(20), .awake) catch {};
-            self.store.commitApplyIntent(intent_id, nid, lease.fencing_token, null, "{\"id\":\"ok\",\"tags\":{\"ci\":\"ok\"}}", null, null, 1, now) catch return;
+            self.store.commitApplyIntent(intent_id, nid, lease.fencing_token, null, "{\"id\":\"ok\",\"tags\":{\"ci\":\"ok\"}}", null, null, 1, null, now) catch return;
             _ = self.succeeded.fetchAdd(1, .monotonic);
         }
     };

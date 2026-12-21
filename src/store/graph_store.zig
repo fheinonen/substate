@@ -49,6 +49,7 @@ pub const NodeRecord = struct {
     account_id: []const u8,
     region: []const u8,
     provider_key: []const u8,
+    provider_version: ?[]const u8 = null,
     type_name: []const u8,
     schema_version: i64 = 0,
     desired_config_json: ?[]const u8 = null,
@@ -64,6 +65,7 @@ pub const NodeRecord = struct {
         alloc.free(self.account_id);
         alloc.free(self.region);
         alloc.free(self.provider_key);
+        if (self.provider_version) |s| alloc.free(s);
         alloc.free(self.type_name);
         if (self.desired_config_json) |s| alloc.free(s);
         if (self.live_state_json) |s| alloc.free(s);
@@ -256,6 +258,7 @@ pub const GraphStore = struct {
             private_state_blob: ?[]const u8,
             identity_json: ?[]const u8,
             schema_version: i64,
+            provider_version: ?[]const u8,
             now_sec: i64,
         ) StoreError!void,
         listExpiredInFlight: *const fn (ptr: *anyopaque, alloc: Allocator, now_sec: i64) StoreError![]InFlightRecord,
@@ -413,9 +416,10 @@ pub const GraphStore = struct {
         private_state_blob: ?[]const u8,
         identity_json: ?[]const u8,
         schema_version: i64,
+        provider_version: ?[]const u8,
         now_sec: i64,
     ) StoreError!void {
-        return self.vtable.commitApplyIntent(self.ptr, intent_id, node_id, fencing_token, applied_config_json, new_state_json, private_state_blob, identity_json, schema_version, now_sec);
+        return self.vtable.commitApplyIntent(self.ptr, intent_id, node_id, fencing_token, applied_config_json, new_state_json, private_state_blob, identity_json, schema_version, provider_version, now_sec);
     }
 
     pub fn listExpiredInFlight(self: GraphStore, alloc: Allocator, now_sec: i64) StoreError![]InFlightRecord {

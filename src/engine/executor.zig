@@ -374,21 +374,26 @@ fn sealNoopCandidates(
 
     for (noop_candidates) |item| {
         const target_live = if (item.kind == .data) item.planned_state_json.? else item.prior_state_json.?;
-        const needs_seal = if (stored_by_id.get(item.node_id)) |st|
-            st.status != .IN_FLIGHT and
+        const needs_seal = if (stored_by_id.get(item.node_id)) |st| blk: {
+            const pv_diff = if (item.provider_version) |dv|
+                if (st.provider_version) |pv| !std.mem.eql(u8, pv, dv) else true
+            else
+                false;
+            break :blk st.status != .IN_FLIGHT and
                 (st.desired_config_json == null or
                     !std.mem.eql(u8, st.desired_config_json.?, item.raw_config_json.?) or
                     st.live_state_json == null or
                     !std.mem.eql(u8, st.live_state_json.?, target_live) or
-                    st.status != .CLEAN)
-        else
-            item.kind == .data;
+                    pv_diff or
+                    st.status != .CLEAN);
+        } else item.kind == .data;
         if (needs_seal) {
             try noop_to_seal.append(alloc, .{
                 .node_id = item.node_id,
                 .account_id = item.account_id,
                 .region = item.region,
                 .provider_key = item.provider_key,
+                .provider_version = item.provider_version,
                 .type_name = item.type_name,
                 .schema_version = item.schema_version,
                 .desired_config_json = item.raw_config_json,
@@ -825,6 +830,7 @@ pub fn applyPlan(
                 del_res.private_b64,
                 del_res.new_identity_json,
                 pn.schema_version,
+                pn.provider_version,
                 nowUnixSeconds(self.io),
             );
 
@@ -876,6 +882,7 @@ pub fn applyPlan(
                     .account_id = pn.account_id,
                     .region = pn.region,
                     .provider_key = pn.provider_key,
+                    .provider_version = pn.provider_version,
                     .type_name = pn.type_name,
                     .schema_version = pn.schema_version,
                     .desired_config_json = pn.raw_config_json,
@@ -1011,7 +1018,7 @@ pub fn applyPlan(
                 }
             }
 
-            // STEP 3 (Fenced Commit): Atomically persist applied config + live state + private + identity + CLEAN + complete WAL.
+            // STEP 3 (Fenced Commit): Atomically persist applied config + live state + private + identity + provider_version + CLEAN + complete WAL.
             try self.store.commitApplyIntent(
                 intent_id,
                 pn.node_id,
@@ -1021,6 +1028,7 @@ pub fn applyPlan(
                 ares.private_b64,
                 ares.new_identity_json,
                 schema_ver,
+                pn.provider_version,
                 nowUnixSeconds(self.io),
             );
 

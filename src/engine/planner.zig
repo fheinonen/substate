@@ -89,6 +89,7 @@ pub const PlannedNode = struct {
     account_id: []const u8,
     region: []const u8,
     provider_key: []const u8,
+    provider_version: ?[]const u8 = null,
     type_name: []const u8,
     kind: ir_mod.NodeKind,
     action: PlanAction,
@@ -112,6 +113,7 @@ pub const PlannedNode = struct {
         alloc.free(self.account_id);
         alloc.free(self.region);
         alloc.free(self.provider_key);
+        if (self.provider_version) |s| alloc.free(s);
         alloc.free(self.type_name);
         if (self.prior_state_json) |s| alloc.free(s);
         if (self.raw_config_json) |s| alloc.free(s);
@@ -123,6 +125,21 @@ pub const PlannedNode = struct {
         if (self.requires_replace.len > 0) alloc.free(self.requires_replace);
     }
 };
+
+/// Resolves the effective provider version identifier for a `provider_key` from the IR:
+/// prefers explicit `version` (e.g. `"6.75.0"` or `"~> 6.75"`), falling back to the
+/// basename of `binary` (e.g. `"terraform-provider-aws_v6.75.0_x5"`).
+pub fn resolveDesiredProviderVersion(graph_ir: *const ir_mod.GraphIR, provider_key: []const u8) ?[]const u8 {
+    const pcfg = graph_ir.findProvider(provider_key) orelse return null;
+    if (pcfg.version) |v| {
+        const trimmed = std.mem.trim(u8, v, " \t\r\n");
+        if (trimmed.len > 0) return trimmed;
+    }
+    if (pcfg.binary.len > 0) {
+        return std.fs.path.basename(pcfg.binary);
+    }
+    return null;
+}
 
 fn hashOptField(h: *std.crypto.hash.sha2.Sha256, val: ?[]const u8) void {
     if (val) |bytes| {
@@ -137,13 +154,15 @@ fn hashOptField(h: *std.crypto.hash.sha2.Sha256, val: ?[]const u8) void {
 }
 
 /// Computes a deterministic SHA-256 fingerprint of a node's persisted state fields
-/// (`status`, `live_state_json`, `desired_config_json`, `private_state_blob`, `identity_json`).
+/// (`status`, `provider_version`, `live_state_json`, `desired_config_json`,
+/// `private_state_blob`, `identity_json`).
 /// Deliberately excludes `fencing_token` (bumped by `acquireSubgraphLease`) and `last_observed_at`
 /// (bumped on clean refresh). A `null` record hashes identically to a freshly-synced empty skeleton row.
 pub fn computeNodeStateHash(rec: ?*const gs.NodeRecord) [32]u8 {
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     const status_str = if (rec) |r| r.status.toString() else gs.NodeStatus.CLEAN.toString();
     hashOptField(&h, status_str);
+    hashOptField(&h, if (rec) |r| r.provider_version else null);
     hashOptField(&h, if (rec) |r| r.live_state_json else null);
     hashOptField(&h, if (rec) |r| r.desired_config_json else null);
     hashOptField(&h, if (rec) |r| r.private_state_blob else null);
@@ -687,6 +706,15 @@ pub fn planGraph(
             else
                 false;
 
+            const desired_prov_ver = resolveDesiredProviderVersion(graph_ir, spec.provider_key);
+            const provider_version_unchanged = if (desired_prov_ver) |dv|
+                if (stored) |st|
+                    if (st.provider_version) |pv| std.mem.eql(u8, pv, dv) else false
+                else
+                    false
+            else
+                true;
+
             const is_stale = opts.max_age_sec > 0 and stored != null and
                 (stored.?.last_observed_at <= 0 or (plan_now_sec - stored.?.last_observed_at) > opts.max_age_sec);
 
@@ -695,8 +723,8 @@ pub fn planGraph(
             //   always re-evaluate on `plan` under `.impure` (default) so external script changes
             //   always surface their exact downstream plan impact.
             // - Observable cloud data sources (`aws_*`, `google_*`, `azurerm_*`) use the 0 ms cache
-            //   unless config changed, `--max-age` expired, `DRIFTED`, upstream dirty, `--refresh`,
-            //   `--shadow`, or `--data-refresh=all`.
+            //   unless config changed, provider version changed, `--max-age` expired, `DRIFTED`,
+            //   upstream dirty, `--refresh`, `--shadow`, or `--data-refresh=all`.
             // - Defers `data.read` until `apply` when resolved config contains `$unknown`.
             // - Marks `dirty_upstream` whenever output changes (or is deferred) so downstream resources re-plan.
             if (spec.kind == .data) {
@@ -707,7 +735,7 @@ pub fn planGraph(
                 };
                 const needs_read = effective_force_refresh or opts.shadow_mode or policy_refresh or
                     stored == null or stored.?.live_state_json == null or stored.?.status != .CLEAN or
-                    !config_unchanged or is_stale or has_dirty_dep;
+                    !config_unchanged or !provider_version_unchanged or is_stale or has_dirty_dep;
 
                 var data_state: ?[]const u8 = null;
                 var resolved_data_cfg: ?[]const u8 = null;
@@ -767,6 +795,7 @@ pub fn planGraph(
                     .account_id = try alloc.dupe(u8, spec.account_id),
                     .region = try alloc.dupe(u8, spec.region),
                     .provider_key = try alloc.dupe(u8, spec.provider_key),
+                    .provider_version = if (desired_prov_ver) |dv| try alloc.dupe(u8, dv) else null,
                     .type_name = try alloc.dupe(u8, spec.type_name),
                     .kind = .data,
                     .action = .DATA_READ,
@@ -781,6 +810,7 @@ pub fn planGraph(
             }
 
             const is_clean_local = !effective_force_refresh and !opts.shadow_mode and !has_dirty_dep and !is_stale and
+                provider_version_unchanged and
                 stored != null and stored.?.status == .CLEAN and stored.?.live_state_json != null and config_unchanged;
 
             if (is_clean_local) {
@@ -791,6 +821,7 @@ pub fn planGraph(
                     .account_id = try alloc.dupe(u8, spec.account_id),
                     .region = try alloc.dupe(u8, spec.region),
                     .provider_key = try alloc.dupe(u8, spec.provider_key),
+                    .provider_version = if (desired_prov_ver) |dv| try alloc.dupe(u8, dv) else null,
                     .type_name = try alloc.dupe(u8, spec.type_name),
                     .kind = .resource,
                     .action = .NOOP,
@@ -824,9 +855,9 @@ pub fn planGraph(
 
             var drifted = (stored != null and stored.?.status == .DRIFTED);
 
-            // Refresh live state when requested (shadow mode, no active observer, drifted, stale, or refresh_dirty).
+            // Refresh live state when requested (shadow mode, no active observer, drifted, stale, provider upgraded, or refresh_dirty).
             const should_refresh = prior_state != null and providers != null and
-                (opts.shadow_mode or effective_force_refresh or is_stale or (opts.refresh_dirty and (drifted or !config_unchanged or stored.?.status == .RECONCILE_NEEDED)));
+                (opts.shadow_mode or effective_force_refresh or is_stale or !provider_version_unchanged or (opts.refresh_dirty and (drifted or !config_unchanged or stored.?.status == .RECONCILE_NEEDED)));
 
             if (should_refresh) {
                 const pm = providers.?;
@@ -967,6 +998,7 @@ pub fn planGraph(
                 .account_id = try alloc.dupe(u8, spec.account_id),
                 .region = try alloc.dupe(u8, spec.region),
                 .provider_key = try alloc.dupe(u8, spec.provider_key),
+                .provider_version = if (desired_prov_ver) |dv| try alloc.dupe(u8, dv) else null,
                 .type_name = try alloc.dupe(u8, spec.type_name),
                 .kind = .resource,
                 .action = action,

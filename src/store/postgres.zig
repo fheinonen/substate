@@ -10,6 +10,7 @@ const schema_sql: [:0]const u8 =
     \\    account_id TEXT NOT NULL,
     \\    region TEXT NOT NULL,
     \\    provider_key TEXT NOT NULL,
+    \\    provider_version TEXT,
     \\    type_name TEXT NOT NULL,
     \\    schema_version BIGINT NOT NULL DEFAULT 0,
     \\    desired_config_json TEXT,
@@ -82,6 +83,7 @@ const schema_sql: [:0]const u8 =
     \\    expires_at BIGINT NOT NULL
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_reconcile_pauses_exp ON reconcile_pauses(expires_at);
+    \\ALTER TABLE nodes ADD COLUMN IF NOT EXISTS provider_version TEXT;
 ;
 
 const ParsedUrl = struct {
@@ -602,7 +604,7 @@ pub const PostgresStore = struct {
     }
 
     fn rowToNode(alloc: Allocator, res: *const PgResult, row: usize, offset: usize) gs.StoreError!gs.NodeRecord {
-        if (res.numCols() < offset + 13) return error.DatabaseError;
+        if (res.numCols() < offset + 14) return error.DatabaseError;
         const node_id = try alloc.dupe(u8, res.getOpt(row, offset + 0) orelse "");
         errdefer alloc.free(node_id);
         const account_id = try alloc.dupe(u8, res.getOpt(row, offset + 1) orelse "");
@@ -625,12 +627,15 @@ pub const PostgresStore = struct {
         const status = gs.NodeStatus.fromString(res.getOpt(row, offset + 10) orelse "CLEAN");
         const fence = std.fmt.parseInt(i64, res.getOpt(row, offset + 11) orelse "0", 10) catch 0;
         const last_obs = std.fmt.parseInt(i64, res.getOpt(row, offset + 12) orelse "0", 10) catch 0;
+        const prov_ver = if (res.getOpt(row, offset + 13)) |s| try alloc.dupe(u8, s) else null;
+        errdefer if (prov_ver) |s| alloc.free(s);
 
         return .{
             .node_id = node_id,
             .account_id = account_id,
             .region = region,
             .provider_key = provider_key,
+            .provider_version = prov_ver,
             .type_name = type_name,
             .schema_version = schema_ver,
             .desired_config_json = desired_cfg,
@@ -647,8 +652,8 @@ pub const PostgresStore = struct {
         \\INSERT INTO nodes (
         \\  node_id, account_id, region, provider_key, type_name, schema_version,
         \\  desired_config_json, live_state_json, private_state_blob, identity_json,
-        \\  status, fencing_token, last_observed_at
-        \\) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+        \\  status, fencing_token, last_observed_at, provider_version
+        \\) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
         \\ON CONFLICT(node_id) DO UPDATE SET
         \\  account_id = EXCLUDED.account_id,
         \\  region = EXCLUDED.region,
@@ -661,7 +666,8 @@ pub const PostgresStore = struct {
         \\  identity_json = COALESCE(EXCLUDED.identity_json, nodes.identity_json),
         \\  status = CASE WHEN nodes.status = 'IN_FLIGHT' THEN nodes.status ELSE EXCLUDED.status END,
         \\  fencing_token = GREATEST(nodes.fencing_token, EXCLUDED.fencing_token),
-        \\  last_observed_at = CASE WHEN EXCLUDED.last_observed_at > 0 THEN EXCLUDED.last_observed_at ELSE nodes.last_observed_at END
+        \\  last_observed_at = CASE WHEN EXCLUDED.last_observed_at > 0 THEN EXCLUDED.last_observed_at ELSE nodes.last_observed_at END,
+        \\  provider_version = COALESCE(EXCLUDED.provider_version, nodes.provider_version)
     ;
 
     fn execUpsertNodeOn(pc: *PooledConn, node: gs.NodeRecord, allow_retry: bool) gs.StoreError!void {
@@ -682,6 +688,7 @@ pub const PostgresStore = struct {
             node.status.toString(),
             fmtInt(&b2, node.fencing_token),
             fmtInt(&b3, node.last_observed_at),
+            node.provider_version,
         };
         var res = (if (allow_retry)
             pc.queryParamsRetry(upsert_node_sql, &params)
@@ -724,7 +731,7 @@ pub const PostgresStore = struct {
         const sql: [:0]const u8 =
             \\SELECT node_id, account_id, region, provider_key, type_name, schema_version,
             \\       desired_config_json, live_state_json, private_state_blob, identity_json,
-            \\       status, fencing_token, last_observed_at
+            \\       status, fencing_token, last_observed_at, provider_version
             \\FROM nodes WHERE node_id = $1
         ;
         const params = [_]?[]const u8{node_id};
@@ -746,7 +753,7 @@ pub const PostgresStore = struct {
         const sql: [:0]const u8 =
             \\SELECT node_id, account_id, region, provider_key, type_name, schema_version,
             \\       desired_config_json, live_state_json, private_state_blob, identity_json,
-            \\       status, fencing_token, last_observed_at
+            \\       status, fencing_token, last_observed_at, provider_version
             \\FROM nodes WHERE node_id = ANY($1::text[]) ORDER BY node_id
         ;
         const params = [_]?[]const u8{arr};
@@ -771,7 +778,7 @@ pub const PostgresStore = struct {
         const sql: [:0]const u8 =
             \\SELECT node_id, account_id, region, provider_key, type_name, schema_version,
             \\       desired_config_json, live_state_json, private_state_blob, identity_json,
-            \\       status, fencing_token, last_observed_at
+            \\       status, fencing_token, last_observed_at, provider_version
             \\FROM nodes ORDER BY node_id
         ;
         var res = pc.execSimpleRetry(sql) catch return error.DatabaseError;
@@ -795,7 +802,7 @@ pub const PostgresStore = struct {
         const sql: [:0]const u8 =
             \\SELECT node_id, account_id, region, provider_key, type_name, schema_version,
             \\       desired_config_json, live_state_json, private_state_blob, identity_json,
-            \\       status, fencing_token, last_observed_at
+            \\       status, fencing_token, last_observed_at, provider_version
             \\FROM nodes WHERE account_id = $1 ORDER BY node_id
         ;
         const params = [_]?[]const u8{account_id};
@@ -1226,6 +1233,7 @@ pub const PostgresStore = struct {
         private_state_blob: ?[]const u8,
         identity_json: ?[]const u8,
         schema_version: i64,
+        provider_version: ?[]const u8,
         now_sec: i64,
     ) gs.StoreError!void {
         const self: *PostgresStore = @ptrCast(@alignCast(ptr));
@@ -1252,6 +1260,7 @@ pub const PostgresStore = struct {
                 private_state_blob,
                 identity_json,
                 sv_s,
+                provider_version,
                 now_s,
                 node_id,
                 tok_s,
@@ -1259,8 +1268,10 @@ pub const PostgresStore = struct {
             var rupd = pc.queryParams(
                 \\UPDATE nodes
                 \\SET desired_config_json = $1, live_state_json = $2, private_state_blob = $3,
-                \\    identity_json = $4, schema_version = $5::bigint, status = 'CLEAN', last_observed_at = $6::bigint
-                \\WHERE node_id = $7 AND fencing_token = $8::bigint
+                \\    identity_json = $4, schema_version = $5::bigint,
+                \\    provider_version = COALESCE($6, provider_version),
+                \\    status = 'CLEAN', last_observed_at = $7::bigint
+                \\WHERE node_id = $8 AND fencing_token = $9::bigint
             , &p) catch return error.DatabaseError;
             defer rupd.deinit();
             if (!rupd.isOk()) return error.DatabaseError;
@@ -1295,7 +1306,7 @@ pub const PostgresStore = struct {
         const sql: [:0]const u8 =
             \\SELECT n.node_id, n.account_id, n.region, n.provider_key, n.type_name, n.schema_version,
             \\       n.desired_config_json, n.live_state_json, n.private_state_blob, n.identity_json,
-            \\       n.status, n.fencing_token, n.last_observed_at,
+            \\       n.status, n.fencing_token, n.last_observed_at, n.provider_version,
             \\       w.intent_id, w.run_id, w.operation, w.planned_state_json, COALESCE(w.started_at, 0)
             \\FROM nodes n
             \\LEFT JOIN leases l ON l.node_id = n.node_id
@@ -1318,17 +1329,17 @@ pub const PostgresStore = struct {
             out.deinit(alloc);
         }
         for (0..res.numRows()) |r| {
-            if (res.numCols() < 18) continue;
+            if (res.numCols() < 19) continue;
             var node = try rowToNode(alloc, &res, r, 0);
             errdefer node.deinit(alloc);
-            const intent_id = if (res.getOpt(r, 13)) |s| try alloc.dupe(u8, s) else null;
+            const intent_id = if (res.getOpt(r, 14)) |s| try alloc.dupe(u8, s) else null;
             errdefer if (intent_id) |s| alloc.free(s);
-            const run_id = if (res.getOpt(r, 14)) |s| try alloc.dupe(u8, s) else null;
+            const run_id = if (res.getOpt(r, 15)) |s| try alloc.dupe(u8, s) else null;
             errdefer if (run_id) |s| alloc.free(s);
-            const op = gs.WalOperation.fromString(res.getOpt(r, 15) orelse "CREATE");
-            const planned = if (res.getOpt(r, 16)) |s| try alloc.dupe(u8, s) else null;
+            const op = gs.WalOperation.fromString(res.getOpt(r, 16) orelse "CREATE");
+            const planned = if (res.getOpt(r, 17)) |s| try alloc.dupe(u8, s) else null;
             errdefer if (planned) |s| alloc.free(s);
-            const started = std.fmt.parseInt(i64, res.getOpt(r, 17) orelse "0", 10) catch 0;
+            const started = std.fmt.parseInt(i64, res.getOpt(r, 18) orelse "0", 10) catch 0;
 
             try out.append(alloc, .{
                 .node = node,
@@ -2179,11 +2190,11 @@ test "PostgresStore live integration (gated on SUBSTATE_TEST_PG_URL)" {
     try std.testing.expect(lease_b2.fencing_token > lease_a.fencing_token);
 
     try store_b.beginApplyIntent("pg-intent-b2", "pg-run-b2", "team-a/vpc", lease_b2.fencing_token, .UPDATE, "{\"v\":2}", 1036);
-    try store_b.commitApplyIntent("pg-intent-b2", "team-a/vpc", lease_b2.fencing_token, "{\"v\":2}", "{\"id\":\"vpc-fresh\"}", "e30=", null, 1, 1037);
+    try store_b.commitApplyIntent("pg-intent-b2", "team-a/vpc", lease_b2.fencing_token, "{\"v\":2}", "{\"id\":\"vpc-fresh\"}", "e30=", null, 1, null, 1037);
 
     try std.testing.expectError(
         error.FencingTokenMismatch,
-        store_a.commitApplyIntent("pg-intent-a", "team-a/vpc", lease_a.fencing_token, "{}", "{\"id\":\"vpc-stale\"}", null, null, 1, 1038),
+        store_a.commitApplyIntent("pg-intent-a", "team-a/vpc", lease_a.fencing_token, "{}", "{\"id\":\"vpc-stale\"}", null, null, 1, null, 1038),
     );
 
     var final_vpc = (try store_b.getNode(alloc, "team-a/vpc")).?;

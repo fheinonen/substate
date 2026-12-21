@@ -24,6 +24,7 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\    account_id TEXT NOT NULL,
     \\    region TEXT NOT NULL,
     \\    provider_key TEXT NOT NULL,
+    \\    provider_version TEXT,
     \\    type_name TEXT NOT NULL,
     \\    schema_version INTEGER NOT NULL DEFAULT 0,
     \\    desired_config_json TEXT,
@@ -125,6 +126,8 @@ pub const SqliteStore = struct {
         errdefer _ = c.sqlite3_close(db);
 
         try execSimple(db, SCHEMA_SQL);
+        // Idempotent migration for pre-existing SQLite databases created before provider_version tracking.
+        execSimple(db, "ALTER TABLE nodes ADD COLUMN provider_version TEXT;") catch {};
 
         const self = try alloc.create(SqliteStore);
         self.* = .{
@@ -267,12 +270,15 @@ pub const SqliteStore = struct {
         defer alloc.free(status_str);
         const fencing_token = c.sqlite3_column_int64(stmt, offset + 11);
         const last_observed_at = c.sqlite3_column_int64(stmt, offset + 12);
+        const provider_version = try colOptText(alloc, stmt, offset + 13);
+        errdefer if (provider_version) |s| alloc.free(s);
 
         return .{
             .node_id = node_id,
             .account_id = account_id,
             .region = region,
             .provider_key = provider_key,
+            .provider_version = provider_version,
             .type_name = type_name,
             .schema_version = schema_version,
             .desired_config_json = desired_config_json,
@@ -294,8 +300,8 @@ pub const SqliteStore = struct {
             \\INSERT INTO nodes (
             \\  node_id, account_id, region, provider_key, type_name, schema_version,
             \\  desired_config_json, live_state_json, private_state_blob, identity_json,
-            \\  status, fencing_token, last_observed_at
-            \\) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+            \\  status, fencing_token, last_observed_at, provider_version
+            \\) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
             \\ON CONFLICT(node_id) DO UPDATE SET
             \\  account_id = excluded.account_id,
             \\  region = excluded.region,
@@ -308,7 +314,8 @@ pub const SqliteStore = struct {
             \\  identity_json = COALESCE(excluded.identity_json, nodes.identity_json),
             \\  status = CASE WHEN nodes.status = 'IN_FLIGHT' THEN nodes.status ELSE excluded.status END,
             \\  fencing_token = MAX(nodes.fencing_token, excluded.fencing_token),
-            \\  last_observed_at = CASE WHEN excluded.last_observed_at > 0 THEN excluded.last_observed_at ELSE nodes.last_observed_at END;
+            \\  last_observed_at = CASE WHEN excluded.last_observed_at > 0 THEN excluded.last_observed_at ELSE nodes.last_observed_at END,
+            \\  provider_version = COALESCE(excluded.provider_version, nodes.provider_version);
         ;
         const stmt = try prepare(self.db, sql);
         defer _ = c.sqlite3_finalize(stmt);
@@ -326,6 +333,7 @@ pub const SqliteStore = struct {
         try bindText(stmt, 11, node.status.toString());
         _ = c.sqlite3_bind_int64(stmt, 12, node.fencing_token);
         _ = c.sqlite3_bind_int64(stmt, 13, node.last_observed_at);
+        try bindText(stmt, 14, node.provider_version);
 
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
     }
@@ -340,8 +348,8 @@ pub const SqliteStore = struct {
             \\INSERT INTO nodes (
             \\  node_id, account_id, region, provider_key, type_name, schema_version,
             \\  desired_config_json, live_state_json, private_state_blob, identity_json,
-            \\  status, fencing_token, last_observed_at
-            \\) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
+            \\  status, fencing_token, last_observed_at, provider_version
+            \\) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
             \\ON CONFLICT(node_id) DO UPDATE SET
             \\  account_id = excluded.account_id,
             \\  region = excluded.region,
@@ -354,7 +362,8 @@ pub const SqliteStore = struct {
             \\  identity_json = COALESCE(excluded.identity_json, nodes.identity_json),
             \\  status = CASE WHEN nodes.status = 'IN_FLIGHT' THEN nodes.status ELSE excluded.status END,
             \\  fencing_token = MAX(nodes.fencing_token, excluded.fencing_token),
-            \\  last_observed_at = CASE WHEN excluded.last_observed_at > 0 THEN excluded.last_observed_at ELSE nodes.last_observed_at END;
+            \\  last_observed_at = CASE WHEN excluded.last_observed_at > 0 THEN excluded.last_observed_at ELSE nodes.last_observed_at END,
+            \\  provider_version = COALESCE(excluded.provider_version, nodes.provider_version);
         ;
 
         try execSimple(self.db, "BEGIN IMMEDIATE;");
@@ -378,6 +387,7 @@ pub const SqliteStore = struct {
             try bindText(stmt, 11, node.status.toString());
             _ = c.sqlite3_bind_int64(stmt, 12, node.fencing_token);
             _ = c.sqlite3_bind_int64(stmt, 13, node.last_observed_at);
+            try bindText(stmt, 14, node.provider_version);
             if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
         }
 
@@ -392,7 +402,7 @@ pub const SqliteStore = struct {
         const sql =
             \\SELECT node_id, account_id, region, provider_key, type_name, schema_version,
             \\       desired_config_json, live_state_json, private_state_blob, identity_json,
-            \\       status, fencing_token, last_observed_at
+            \\       status, fencing_token, last_observed_at, provider_version
             \\FROM nodes WHERE node_id = ?1;
         ;
         const stmt = try prepare(self.db, sql);
@@ -413,7 +423,7 @@ pub const SqliteStore = struct {
         const sql =
             \\SELECT node_id, account_id, region, provider_key, type_name, schema_version,
             \\       desired_config_json, live_state_json, private_state_blob, identity_json,
-            \\       status, fencing_token, last_observed_at
+            \\       status, fencing_token, last_observed_at, provider_version
             \\FROM nodes ORDER BY node_id;
         ;
         const stmt = try prepare(self.db, sql);
@@ -442,7 +452,7 @@ pub const SqliteStore = struct {
         const sql =
             \\SELECT node_id, account_id, region, provider_key, type_name, schema_version,
             \\       desired_config_json, live_state_json, private_state_blob, identity_json,
-            \\       status, fencing_token, last_observed_at
+            \\       status, fencing_token, last_observed_at, provider_version
             \\FROM nodes WHERE account_id = ?1 ORDER BY node_id;
         ;
         const stmt = try prepare(self.db, sql);
@@ -815,6 +825,7 @@ pub const SqliteStore = struct {
         private_state_blob: ?[]const u8,
         identity_json: ?[]const u8,
         schema_version: i64,
+        provider_version: ?[]const u8,
         now_sec: i64,
     ) StoreError!void {
         const self = fromPtr(ptr);
@@ -829,8 +840,9 @@ pub const SqliteStore = struct {
                 self.db,
                 "UPDATE nodes SET desired_config_json = ?1, live_state_json = ?2, private_state_blob = ?3, identity_json = ?4, " ++
                     "schema_version = CASE WHEN ?5 > 0 THEN ?5 ELSE schema_version END, " ++
-                    "status = 'CLEAN', last_observed_at = ?6 " ++
-                    "WHERE node_id = ?7 AND fencing_token = ?8;",
+                    "provider_version = COALESCE(?6, provider_version), " ++
+                    "status = 'CLEAN', last_observed_at = ?7 " ++
+                    "WHERE node_id = ?8 AND fencing_token = ?9;",
             );
             defer _ = c.sqlite3_finalize(upd);
             try bindText(upd, 1, applied_config_json);
@@ -838,9 +850,10 @@ pub const SqliteStore = struct {
             try bindBlob(upd, 3, private_state_blob);
             try bindText(upd, 4, identity_json);
             _ = c.sqlite3_bind_int64(upd, 5, schema_version);
-            _ = c.sqlite3_bind_int64(upd, 6, now_sec);
-            try bindText(upd, 7, node_id);
-            _ = c.sqlite3_bind_int64(upd, 8, fencing_token);
+            try bindText(upd, 6, provider_version);
+            _ = c.sqlite3_bind_int64(upd, 7, now_sec);
+            try bindText(upd, 8, node_id);
+            _ = c.sqlite3_bind_int64(upd, 9, fencing_token);
 
             if (c.sqlite3_step(upd) != c.SQLITE_DONE) return error.DatabaseError;
             if (c.sqlite3_changes(self.db) == 0) return error.FencingTokenMismatch;
@@ -865,7 +878,7 @@ pub const SqliteStore = struct {
         const sql =
             \\SELECT n.node_id, n.account_id, n.region, n.provider_key, n.type_name, n.schema_version,
             \\       n.desired_config_json, n.live_state_json, n.private_state_blob, n.identity_json,
-            \\       n.status, n.fencing_token, n.last_observed_at,
+            \\       n.status, n.fencing_token, n.last_observed_at, n.provider_version,
             \\       w.intent_id, w.run_id, w.operation, w.planned_state_json, COALESCE(w.started_at, 0)
             \\FROM nodes n
             \\LEFT JOIN leases l ON l.node_id = n.node_id
@@ -895,15 +908,15 @@ pub const SqliteStore = struct {
 
             var node = try readNodeRow(alloc, stmt, 0);
             errdefer node.deinit(alloc);
-            const intent_id = try colOptText(alloc, stmt, 13);
+            const intent_id = try colOptText(alloc, stmt, 14);
             errdefer if (intent_id) |s| alloc.free(s);
-            const run_id = try colOptText(alloc, stmt, 14);
+            const run_id = try colOptText(alloc, stmt, 15);
             errdefer if (run_id) |s| alloc.free(s);
-            const op_str = try colOptText(alloc, stmt, 15);
+            const op_str = try colOptText(alloc, stmt, 16);
             defer if (op_str) |s| alloc.free(s);
-            const planned_state_json = try colOptText(alloc, stmt, 16);
+            const planned_state_json = try colOptText(alloc, stmt, 17);
             errdefer if (planned_state_json) |s| alloc.free(s);
-            const started_at = c.sqlite3_column_int64(stmt, 17);
+            const started_at = c.sqlite3_column_int64(stmt, 18);
 
             try out.append(alloc, .{
                 .node = node,
@@ -1383,7 +1396,7 @@ pub const SqliteStore = struct {
                 self.alloc,
                 "SELECT node_id, account_id, region, provider_key, type_name, schema_version, " ++
                     "desired_config_json, live_state_json, private_state_blob, identity_json, " ++
-                    "status, fencing_token, last_observed_at FROM nodes WHERE node_id IN (",
+                    "status, fencing_token, last_observed_at, provider_version FROM nodes WHERE node_id IN (",
             );
             for (0..chunk.len) |idx| {
                 if (idx > 0) try sql_buf.append(self.alloc, ',');
@@ -1635,6 +1648,6 @@ test "sqlite GraphStore recursive CTE subgraph locking and fencing tokens" {
     // Zombie Runner 1 attempting to commit with stale token 1 MUST be rejected!
     try std.testing.expectError(
         error.FencingTokenMismatch,
-        store.commitApplyIntent("intent-stale", "A", lease1.fencing_token, "{}", "{\"id\":\"stale\"}", null, null, 1, 1032),
+        store.commitApplyIntent("intent-stale", "A", lease1.fencing_token, "{}", "{\"id\":\"stale\"}", null, null, 1, null, 1032),
     );
 }

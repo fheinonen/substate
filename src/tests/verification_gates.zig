@@ -374,12 +374,12 @@ test "Verification Gate 2: Zombie Writer rejected by monotonic fencing token" {
 
     // Runner B writes and commits authoritative new state cleanly!
     try store.beginApplyIntent("intent-B", "runner-B", "s3/shared", lease_b.fencing_token, .UPDATE, "{\"bucket\":\"shared\",\"tags\":{\"winner\":\"B\"}}", 1032);
-    try store.commitApplyIntent("intent-B", "s3/shared", lease_b.fencing_token, "{\"bucket\":\"shared\",\"tags\":{\"winner\":\"B\"}}", "{\"id\":\"shared\",\"bucket\":\"shared\",\"tags\":{\"winner\":\"B\"}}", null, null, 1, 1033);
+    try store.commitApplyIntent("intent-B", "s3/shared", lease_b.fencing_token, "{\"bucket\":\"shared\",\"tags\":{\"winner\":\"B\"}}", "{\"id\":\"shared\",\"bucket\":\"shared\",\"tags\":{\"winner\":\"B\"}}", null, null, 1, null, 1033);
 
     // Runner A wakes up as a ZOMBIE WRITER and tries to commit with stale fencing_token = 1!
     try std.testing.expectError(
         error.FencingTokenMismatch,
-        store.commitApplyIntent("intent-A", "s3/shared", lease_a.fencing_token, "{\"bucket\":\"shared\"}", "{\"id\":\"shared\",\"bucket\":\"shared\",\"tags\":{\"winner\":\"ZOMBIE_A\"}}", null, null, 1, 1034),
+        store.commitApplyIntent("intent-A", "s3/shared", lease_a.fencing_token, "{\"bucket\":\"shared\"}", "{\"id\":\"shared\",\"bucket\":\"shared\",\"tags\":{\"winner\":\"ZOMBIE_A\"}}", null, null, 1, null, 1034),
     );
 
     // Confirm Runner B's state was completely preserved!
@@ -2992,6 +2992,105 @@ test "Mode 1 observer auto-reconcile self-heals drift while enforcing leases, br
     try std.testing.expectEqual(@as(usize, 1), rec_crt.created);
     try std.testing.expectEqual(@as(usize, 2), try countCloudResources(alloc, io, cloud_path));
 }
+
+test "Per-node provider_version tracking invalidates fast-path on provider upgrade and re-seals on apply" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = Io.Clock.real.now(io).nanoseconds;
+    const db_path = try std.fmt.allocPrint(alloc, "/tmp/substate-provver-{d}.db", .{tag});
+    defer alloc.free(db_path);
+    defer Io.Dir.cwd().deleteFile(io, db_path) catch {};
+
+    const cloud_path = try std.fmt.allocPrint(alloc, "/tmp/substate-provver-cloud-{d}.json", .{tag});
+    defer alloc.free(cloud_path);
+    defer Io.Dir.cwd().deleteFile(io, cloud_path) catch {};
+
+    const sqlite = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const shim = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer shim.deinit();
+
+    const ir_v1_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "version": "6.75.0",
+        \\      "args": ["-protocol", "5"],
+        \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333", "state_file": "{s}" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{ "id": "b1", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "pv-bkt-1" }} }},
+        \\    {{ "id": "b2", "account_id": "111122223333", "region": "eu-north-1", "type": "aws_s3_bucket", "config": {{ "bucket": "pv-bkt-2" }} }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_path });
+    defer alloc.free(ir_v1_json);
+
+    var ir_v1 = try ir_mod.parseGraphIR(alloc, ir_v1_json);
+    defer ir_v1.deinit();
+    var pm1 = planner.ProviderManager.init(alloc, io, shim, &ir_v1, null);
+    defer pm1.deinit();
+
+    // 1. Initial apply with provider 6.75.0 stamps `provider_version = "6.75.0"` on every node.
+    var p1 = try planner.planGraph(alloc, io, store, &pm1, &ir_v1, .{});
+    defer p1.deinit();
+    const s1 = try executor.applyPlan(alloc, io, store, &pm1, &ir_v1, &p1, .{ .run_id = "pv-apply-1" });
+    try std.testing.expectEqual(@as(usize, 2), s1.created);
+
+    {
+        var n1 = (try store.getNode(alloc, "b1")).?;
+        defer n1.deinit(alloc);
+        try std.testing.expectEqualStrings("6.75.0", n1.provider_version.?);
+    }
+
+    // 2. Active observer + same provider version 6.75.0 -> hits 0 ms local fast-path (0 refreshed)!
+    const now = executor.nowUnixSeconds(io);
+    try store.recordObserverHeartbeat("pv-obs", "poll", true, now, now, 300);
+    {
+        var p_fast = try planner.planGraph(alloc, io, store, &pm1, &ir_v1, .{});
+        defer p_fast.deinit();
+        try std.testing.expect(p_fast.fast_path_enabled);
+        try std.testing.expectEqual(@as(usize, 0), p_fast.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 0), p_fast.mutationCount());
+    }
+
+    // 3. Upgrade provider version 6.75.0 -> 6.80.0 (zero HCL resource edits!) ->
+    //    MUST automatically invalidate fast-path and re-plan all 2 nodes with the new provider!
+    const ir_v2_json = try std.mem.replaceOwned(u8, alloc, ir_v1_json, "\"6.75.0\"", "\"6.80.0\"");
+    defer alloc.free(ir_v2_json);
+    var ir_v2 = try ir_mod.parseGraphIR(alloc, ir_v2_json);
+    defer ir_v2.deinit();
+    var pm2 = planner.ProviderManager.init(alloc, io, shim, &ir_v2, null);
+    defer pm2.deinit();
+
+    var p_upg = try planner.planGraph(alloc, io, store, &pm2, &ir_v2, .{});
+    defer p_upg.deinit();
+    try std.testing.expectEqual(@as(usize, 2), p_upg.refreshed_count);
+    try std.testing.expectEqual(@as(usize, 0), p_upg.mutationCount());
+
+    // 4. Running apply seals `provider_version = "6.80.0"` on verified NOOP nodes ->
+    //    subsequent plan returns cleanly to 0 ms fast-path (0 refreshed)!
+    const s_seal = try executor.applyPlan(alloc, io, store, &pm2, &ir_v2, &p_upg, .{ .run_id = "pv-seal-2" });
+    try std.testing.expectEqual(@as(usize, 2), s_seal.noop);
+    {
+        var n1 = (try store.getNode(alloc, "b1")).?;
+        defer n1.deinit(alloc);
+        try std.testing.expectEqualStrings("6.80.0", n1.provider_version.?);
+    }
+    {
+        var p_after = try planner.planGraph(alloc, io, store, &pm2, &ir_v2, .{});
+        defer p_after.deinit();
+        try std.testing.expectEqual(@as(usize, 0), p_after.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 0), p_after.mutationCount());
+    }
+}
+
 
 
 

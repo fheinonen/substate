@@ -579,12 +579,13 @@ fn runCli(init: std.process.Init) !void {
         const nodes = try store.listNodes(alloc);
         try out.print("GraphStore ({s}): {d} nodes\n", .{ cfg.db, nodes.len });
         for (nodes) |n| {
-            try out.print("  {s}  [{s}]  acct={s}  region={s}  type={s}  fence={d}  live={}\n", .{
+            try out.print("  {s}  [{s}]  acct={s}  region={s}  type={s}  prov_ver={s}  fence={d}  live={}\n", .{
                 n.node_id,
                 n.status.toString(),
                 n.account_id,
                 n.region,
                 n.type_name,
+                n.provider_version orelse "-",
                 n.fencing_token,
                 n.live_state_json != null,
             });

@@ -441,6 +441,7 @@ pub fn reconcileDriftedNodes(
                     ares.private_b64 orelse pres.planned_private_b64 orelse prior_priv,
                     ares.new_identity_json orelse pres.planned_identity_json orelse prior_id,
                     pres.schema_version,
+                    fresh.provider_version,
                     done_now,
                 ) catch {};
                 store.releaseLease(run_id) catch {};
@@ -460,6 +461,7 @@ pub fn reconcileDriftedNodes(
             ares.private_b64 orelse pres.planned_private_b64 orelse prior_priv,
             ares.new_identity_json orelse pres.planned_identity_json orelse prior_id,
             pres.schema_version,
+            fresh.provider_version,
             done_now,
         ) catch {
             summary.errors += 1;

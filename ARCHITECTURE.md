@@ -126,7 +126,7 @@ Both SQLite (`src/store/sqlite.zig`) and PostgreSQL (`src/store/postgres.zig`) s
 
 | Table | Primary Key | Purpose |
 |---|---|---|
-| `nodes` | `node_id` | Stores `account_id`, `region`, `provider_key`, `type_name`, `schema_version`, `desired_config_json`, `live_state_json`, `private_state_blob`, `identity_json`, `status` (`CLEAN`, `IN_FLIGHT`, `DRIFTED`, `RECONCILE_NEEDED`), `fencing_token`, and `last_observed_at`. |
+| `nodes` | `node_id` | Stores `account_id`, `region`, `provider_key`, `provider_version`, `type_name`, `schema_version`, `desired_config_json`, `live_state_json`, `private_state_blob`, `identity_json`, `status` (`CLEAN`, `IN_FLIGHT`, `DRIFTED`, `RECONCILE_NEEDED`), `fencing_token`, and `last_observed_at`. |
 | `edges` | `(from_node_id, to_node_id, edge_kind, ref_path)` | Directed dependency edges (`EXPLICIT` or `REF_ATTR`). Enables recursive CTE subgraph discovery in a single SQL query. |
 | `wal_intents` | `intent_id` | Crash-recovery Write-Ahead Log written *before* every `resource.apply` (`CREATE`, `UPDATE`, `DELETE`) with `planned_state_json`, `started_at`, and `completed_at`. |
 | `leases` | `node_id` | Active per-node locks (`run_id`, `fencing_token`, `expires_at`). |
@@ -160,8 +160,8 @@ When a runner applies a plan with dirty nodes $D$:
 2. Loads tracked node records and syncs new/metadata-changed IR nodes and edges in one batched transaction (skipped in `--shadow` read-only mode).
 3. Topologically sorts the IR graph (`src/engine/dag.zig`).
 4. For each node in topological order:
-   - **Fast-path hit**: If fast-path is active, `status == CLEAN`, `live_state_json != null`, `desired_config_json` matches the new config, no upstream node is dirty, and `(now - last_observed_at) <= --max-age`, the node is marked `NOOP` locally with **zero provider RPCs**.
-   - **Dirty / Drifted / Stale / Unobserved path**: Resolves `$ref`/`$concat` values from upstream evaluated states, calls `resource.read` (if drifted/stale/forced/no-observer), then calls `resource.plan` via `tfshim` to compute `CREATE` / `UPDATE` / `REPLACE` / `NOOP` and propagate `$unknown` downstream.
+   - **Fast-path hit**: If fast-path is active, `status == CLEAN`, `live_state_json != null`, `desired_config_json` matches the new config, `provider_version` matches the desired provider version, no upstream node is dirty, and `(now - last_observed_at) <= --max-age`, the node is marked `NOOP` locally with **zero provider RPCs**.
+   - **Dirty / Drifted / Stale / Upgraded / Unobserved path**: Resolves `$ref`/`$concat` values from upstream evaluated states, calls `resource.read` (if drifted/stale/provider-upgraded/forced/no-observer), then calls `resource.plan` via `tfshim` to compute `CREATE` / `UPDATE` / `REPLACE` / `NOOP` and propagate `$unknown` downstream. On `apply`, nodes whose provider version changed are re-sealed with the new `provider_version` (including verified `NOOP` upgrades) so subsequent plans return to the fast path.
 5. Any tracked managed resource absent from the IR is scheduled as `DELETE` (persisted read-only `data` nodes are skipped).
 6. Evaluates `BlastRadiusPolicy` (`--max-accounts`, `--max-mutations`, `--max-deletes`, `--max-replaces`, `--max-delete-ratio`, `--protect`, `--allow-prefix`) and optionally emits a deterministic SHA-256 plan receipt (`--plan-out`) covering both mutating resources and `data` source outputs.
 
