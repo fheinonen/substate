@@ -182,8 +182,8 @@ cat <<EOF > "$IR_PATH"
       "config": {
         "name": "${MGMT_RULE}",
         "state": "ENABLED",
-        "description": "Receive cross-account mutating CloudTrail S3 events from workload account",
-        "event_pattern": "{\"account\":[\"${WORKLOAD_ACCT}\"],\"detail-type\":[\"AWS API Call via CloudTrail\"],\"detail\":{\"eventSource\":[\"s3.amazonaws.com\"]}}",
+        "description": "Receive cross-account mutating CloudTrail S3 events (readOnly=false) from workload account",
+        "event_pattern": "{\"account\":[\"${WORKLOAD_ACCT}\"],\"detail-type\":[\"AWS API Call via CloudTrail\"],\"detail\":{\"readOnly\":[false],\"eventSource\":[\"s3.amazonaws.com\"]}}",
         "tags": { "managed_by": "substate", "test": "cross-account" }
       }
     },
@@ -288,8 +288,8 @@ cat <<EOF > "$IR_PATH"
       "config": {
         "name": "${WL_RULE}",
         "state": "ENABLED",
-        "description": "Filter mutating S3 CloudTrail calls BEFORE cross-account delivery (ENABLED drops read-only natively)",
-        "event_pattern": "{\"detail-type\":[\"AWS API Call via CloudTrail\"],\"detail\":{\"eventSource\":[\"s3.amazonaws.com\"]}}",
+        "description": "Filter mutating S3 CloudTrail calls (readOnly=false) BEFORE cross-account delivery",
+        "event_pattern": "{\"detail-type\":[\"AWS API Call via CloudTrail\"],\"detail\":{\"readOnly\":[false],\"eventSource\":[\"s3.amazonaws.com\"]}}",
         "tags": { "managed_by": "substate", "account_role": "workload" }
       }
     },

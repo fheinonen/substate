@@ -302,6 +302,15 @@ pub fn ingestCloudTrailEventWithOptions(
 
     if (isIgnoredPrincipal(root, opts.ignore_principals)) return 0;
 
+    // Defense-in-depth: ignore read-only CloudTrail calls even if an EventBridge rule omitted `"readOnly":[false]`.
+    if (root.get("detail")) |det| {
+        if (det == .object) {
+            if (det.object.get("readOnly")) |ro| {
+                if (ro == .bool and ro.bool) return 0;
+            }
+        }
+    }
+
     const event_time = extractEventTimestamp(root);
 
     const event_account: ?[]const u8 = if (root.get("account")) |av|
@@ -309,7 +318,8 @@ pub fn ingestCloudTrailEventWithOptions(
     else
         null;
 
-    // Collect all candidate resource identifiers mentioned in `detail` (bucketName, vpcId, subnetId, arn, id, etc.).
+    // Collect all candidate resource identifiers mentioned in `detail` (bucketName, vpcId, subnetId,
+    // resources[].ARN, queueUrl, dBClusterIdentifier, etc.) excluding actor `userIdentity`.
     var needles: std.ArrayList([]const u8) = .empty;
     if (root.get("detail")) |det| {
         try collectIdentifierStrings(a, det, &needles);
@@ -342,12 +352,17 @@ pub fn ingestCloudTrailEventWithOptions(
         if (node.status == .IN_FLIGHT) continue;
         const live = node.live_state_json orelse continue;
 
-        // Causality filter: if this event occurred at or before the node's last verified-clean
-        // commit/observation timestamp (e.g. a delayed CloudTrail echo from `substate apply`),
-        // do not re-mark the node DRIFTED.
+        // Causality filter: suppress delayed CloudTrail echoes from `substate apply`.
+        // When `ignore_principals` is configured, deployer calls are already filtered by IAM ARN,
+        // so only strictly older events (`et < last_observed_at`) are suppressed — catching
+        // same-second out-of-band human edits. Without `ignore_principals`, fall back to `<=`.
         if (event_time) |et| {
-            if (node.status == .CLEAN and node.last_observed_at > 0 and et <= node.last_observed_at) {
-                continue;
+            if (node.status == .CLEAN and node.last_observed_at > 0) {
+                const is_stale_echo = if (opts.ignore_principals.len > 0)
+                    et < node.last_observed_at
+                else
+                    et <= node.last_observed_at;
+                if (is_stale_echo) continue;
             }
         }
 
@@ -366,30 +381,84 @@ pub fn ingestCloudTrailEventWithOptions(
     return marked;
 }
 
+fn containsAsciiIgnoreCase(haystack: []const u8, needle_lower: []const u8) bool {
+    if (needle_lower.len == 0 or haystack.len < needle_lower.len) return false;
+    var i: usize = 0;
+    while (i + needle_lower.len <= haystack.len) : (i += 1) {
+        var match = true;
+        for (needle_lower, 0..) |nc, j| {
+            if (std.ascii.toLower(haystack[i + j]) != nc) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+fn isIdentifierKey(k: []const u8) bool {
+    const patterns = [_][]const u8{
+        "id",
+        "arn",
+        "bucket",
+        "name",
+        "url",
+        "key",
+        "identifier",
+        "domain",
+        "alias",
+        "cluster",
+        "queue",
+        "topic",
+        "table",
+        "function",
+        "stream",
+        "distribution",
+        "zone",
+        "secret",
+        "policy",
+        "group",
+        "role",
+        "volume",
+        "snapshot",
+        "vpc",
+        "subnet",
+        "instance",
+        "target",
+    };
+    for (patterns) |pat| {
+        if (containsAsciiIgnoreCase(k, pat)) return true;
+    }
+    return false;
+}
+
 fn collectIdentifierStrings(a: Allocator, val: std.json.Value, out: *std.ArrayList([]const u8)) Allocator.Error!void {
     switch (val) {
         .object => |obj| {
             var it = obj.iterator();
             while (it.next()) |e| {
                 const k = e.key_ptr.*;
-                if (std.mem.eql(u8, k, "eventName") or
+                // Skip CloudTrail envelope metadata and actor `userIdentity` (so an IAM role
+                // mutating an S3 bucket does not falsely mark the IAM role node DRIFTED).
+                if (std.mem.eql(u8, k, "userIdentity") or
+                    std.mem.eql(u8, k, "eventName") or
                     std.mem.eql(u8, k, "eventSource") or
                     std.mem.eql(u8, k, "eventID") or
+                    std.mem.eql(u8, k, "eventTime") or
+                    std.mem.eql(u8, k, "eventVersion") or
+                    std.mem.eql(u8, k, "eventCategory") or
                     std.mem.eql(u8, k, "requestID") or
                     std.mem.eql(u8, k, "eventType") or
                     std.mem.eql(u8, k, "userAgent") or
+                    std.mem.eql(u8, k, "sourceIPAddress") or
+                    std.mem.eql(u8, k, "awsRegion") or
+                    std.mem.eql(u8, k, "tlsDetails") or
                     std.mem.eql(u8, k, "recipientAccountId") or
                     std.mem.eql(u8, k, "accountId")) continue;
 
                 if (e.value_ptr.* == .string and e.value_ptr.string.len >= 4) {
-                    if (std.mem.indexOf(u8, k, "Id") != null or
-                        std.mem.indexOf(u8, k, "id") != null or
-                        std.mem.indexOf(u8, k, "Arn") != null or
-                        std.mem.indexOf(u8, k, "arn") != null or
-                        std.mem.indexOf(u8, k, "bucket") != null or
-                        std.mem.indexOf(u8, k, "Bucket") != null or
-                        std.mem.indexOf(u8, k, "Name") != null)
-                    {
+                    if (isIdentifierKey(k)) {
                         try out.append(a, e.value_ptr.string);
                     }
                 } else {
@@ -675,11 +744,13 @@ pub const SqsPollSummary = struct {
     messages_received: usize = 0,
     nodes_marked_drifted: usize = 0,
     messages_deleted: usize = 0,
+    ingest_errors: usize = 0,
 };
 
 pub const SqsParseOutcome = struct {
     messages_received: usize,
     nodes_marked_drifted: usize,
+    ingest_errors: usize = 0,
     receipt_handles: [][]const u8,
 
     pub fn deinit(self: *SqsParseOutcome, alloc: Allocator) void {
@@ -700,8 +771,10 @@ pub fn processSqsReceivePayload(
 }
 
 /// Parses an AWS SQS `receive-message` JSON response with CloudTrail self-echo filtering
-/// (`eventTime <= last_observed_at` and `opts.ignore_principals`). Receipt handles are
-/// always returned so ignored self-echo messages are cleanly deleted from SQS.
+/// (`eventTime` causality and `opts.ignore_principals`). Receipt handles are returned ONLY
+/// for messages ingested cleanly (including legitimately filtered self-echoes / readOnly
+/// calls); messages that fail parsing or store writes are left undeleted in SQS so the
+/// queue's visibility timeout can retry them or redrive them to a DLQ.
 pub fn processSqsReceivePayloadWithOptions(
     alloc: Allocator,
     io: Io,
@@ -714,6 +787,7 @@ pub fn processSqsReceivePayloadWithOptions(
         return .{
             .messages_received = 0,
             .nodes_marked_drifted = 0,
+            .ingest_errors = 0,
             .receipt_handles = try alloc.alloc([]const u8, 0),
         };
     }
@@ -734,6 +808,7 @@ pub fn processSqsReceivePayloadWithOptions(
         return .{
             .messages_received = 0,
             .nodes_marked_drifted = 0,
+            .ingest_errors = 0,
             .receipt_handles = try alloc.alloc([]const u8, 0),
         };
     };
@@ -741,6 +816,7 @@ pub fn processSqsReceivePayloadWithOptions(
         return .{
             .messages_received = 0,
             .nodes_marked_drifted = 0,
+            .ingest_errors = 0,
             .receipt_handles = try alloc.alloc([]const u8, 0),
         };
     }
@@ -753,16 +829,30 @@ pub fn processSqsReceivePayloadWithOptions(
 
     var received: usize = 0;
     var marked: usize = 0;
+    var ingest_errors: usize = 0;
 
     for (msgs_val.array.items) |msg_val| {
         if (msg_val != .object) continue;
         received += 1;
 
-        if (msg_val.object.get("Body")) |body_val| {
-            if (body_val == .string and body_val.string.len > 0) {
-                marked += ingestCloudTrailEventWithOptions(alloc, io, store, body_val.string, opts) catch 0;
-            }
+        const body_str: ?[]const u8 = if (msg_val.object.get("Body")) |body_val|
+            if (body_val == .string and body_val.string.len > 0) body_val.string else null
+        else
+            null;
+
+        if (body_str == null) {
+            ingest_errors += 1;
+            std.log.warn("SQS message missing valid Body; leaving in queue for retry/DLQ", .{});
+            continue;
         }
+
+        const msg_marked = ingestCloudTrailEventWithOptions(alloc, io, store, body_str.?, opts) catch |err| {
+            ingest_errors += 1;
+            std.log.warn("SQS message ingest failed ({s}); leaving in queue for retry/DLQ", .{@errorName(err)});
+            continue;
+        };
+        marked += msg_marked;
+
         if (msg_val.object.get("ReceiptHandle")) |rh_val| {
             if (rh_val == .string and rh_val.string.len > 0) {
                 try handles.append(alloc, try alloc.dupe(u8, rh_val.string));
@@ -773,13 +863,14 @@ pub fn processSqsReceivePayloadWithOptions(
     return .{
         .messages_received = received,
         .nodes_marked_drifted = marked,
+        .ingest_errors = ingest_errors,
         .receipt_handles = try handles.toOwnedSlice(alloc),
     };
 }
 
 /// Long-polls Amazon SQS (`receive-message`, batch up to 10, `WaitTimeSeconds=20`),
-/// marks matching GraphStore nodes `DRIFTED`, and deletes processed messages via
-/// `delete-message-batch` in a single request.
+/// marks matching GraphStore nodes `DRIFTED`, and deletes cleanly processed messages via
+/// `delete-message-batch` in a single request (leaving errored messages for retry/DLQ).
 pub fn pollSqsQueueOnce(
     alloc: Allocator,
     io: Io,
@@ -862,6 +953,7 @@ pub fn pollSqsQueueOnce(
         .messages_received = outcome.messages_received,
         .nodes_marked_drifted = outcome.nodes_marked_drifted,
         .messages_deleted = deleted,
+        .ingest_errors = outcome.ingest_errors,
     };
 }
 
@@ -1181,5 +1273,168 @@ test "ignore_principals suppresses deployer role events while catching human edi
         var n = (try store.getNode(alloc, "s3/ci-bucket")).?;
         defer n.deinit(alloc);
         try std.testing.expectEqual(gs.NodeStatus.DRIFTED, n.status);
+    }
+}
+
+test "SQS batch leaves failed messages undeleted for retry/DLQ while deleting succeeded siblings" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    try store.upsertNode(.{
+        .node_id = "s3/good-bucket",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_s3_bucket",
+        .live_state_json = "{\"id\":\"good-bucket-1\",\"bucket\":\"good-bucket-1\"}",
+        .status = .CLEAN,
+    });
+
+    const sqs_payload =
+        \\{
+        \\  "Messages": [
+        \\    {
+        \\      "MessageId": "m-corrupt",
+        \\      "ReceiptHandle": "rh-corrupt-keep",
+        \\      "Body": "{not valid json"
+        \\    },
+        \\    {
+        \\      "MessageId": "m-empty",
+        \\      "ReceiptHandle": "rh-empty-keep",
+        \\      "Body": ""
+        \\    },
+        \\    {
+        \\      "MessageId": "m-good",
+        \\      "ReceiptHandle": "rh-good-delete",
+        \\      "Body": "{\"source\":\"aws.s3\",\"account\":\"111122223333\",\"detail\":{\"eventName\":\"PutBucketTagging\",\"readOnly\":false,\"requestParameters\":{\"bucketName\":\"good-bucket-1\"}}}"
+        \\    }
+        \\  ]
+        \\}
+    ;
+
+    var res = try processSqsReceivePayload(alloc, io, store, sqs_payload);
+    defer res.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 3), res.messages_received);
+    try std.testing.expectEqual(@as(usize, 1), res.nodes_marked_drifted);
+    try std.testing.expectEqual(@as(usize, 2), res.ingest_errors);
+    try std.testing.expectEqual(@as(usize, 1), res.receipt_handles.len);
+    try std.testing.expectEqualStrings("rh-good-delete", res.receipt_handles[0]);
+}
+
+test "CloudTrail ingest filters readOnly, excludes userIdentity, matches resources[].ARN & queueUrl, and catches same-second human edits" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const ts = parseRfc3339Unix("2026-12-20T18:00:10Z").?;
+    try store.upsertNode(.{
+        .node_id = "iam/operator-role",
+        .account_id = "111122223333",
+        .region = "us-east-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_iam_role",
+        .live_state_json = "{\"arn\":\"arn:aws:iam::111122223333:role/human-admin\",\"name\":\"human-admin\"}",
+        .status = .CLEAN,
+        .last_observed_at = ts,
+    });
+    try store.upsertNode(.{
+        .node_id = "sqs/orders",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_sqs_queue",
+        .live_state_json = "{\"url\":\"https://sqs.eu-north-1.amazonaws.com/111122223333/orders\",\"arn\":\"arn:aws:sqs:eu-north-1:111122223333:orders\"}",
+        .status = .CLEAN,
+        .last_observed_at = ts,
+    });
+    try store.upsertNode(.{
+        .node_id = "kms/data-key",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_kms_key",
+        .live_state_json = "{\"arn\":\"arn:aws:kms:eu-north-1:111122223333:key/1234abcd-5678\"}",
+        .status = .CLEAN,
+        .last_observed_at = ts,
+    });
+
+    const ignore = [_][]const u8{"arn:aws:iam::111122223333:role/substate-ci-deployer"};
+
+    // 1. readOnly=true event is ignored defensively.
+    const ro_ev =
+        \\{
+        \\  "source": "aws.sqs",
+        \\  "account": "111122223333",
+        \\  "detail": {
+        \\    "eventTime": "2026-12-20T18:01:00Z",
+        \\    "eventName": "GetQueueAttributes",
+        \\    "readOnly": true,
+        \\    "requestParameters": { "queueUrl": "https://sqs.eu-north-1.amazonaws.com/111122223333/orders" }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 0), try ingestCloudTrailEventWithOptions(alloc, io, store, ro_ev, .{
+        .ignore_principals = &ignore,
+    }));
+
+    // 2. Same-second human mutation on SQS queueUrl: marks sqs/orders DRIFTED, and does NOT
+    //    falsely mark iam/operator-role DRIFTED even though its ARN is in userIdentity!
+    const sqs_ev =
+        \\{
+        \\  "source": "aws.sqs",
+        \\  "account": "111122223333",
+        \\  "detail": {
+        \\    "eventTime": "2026-12-20T18:00:10Z",
+        \\    "eventName": "SetQueueAttributes",
+        \\    "readOnly": false,
+        \\    "userIdentity": { "arn": "arn:aws:iam::111122223333:role/human-admin" },
+        \\    "requestParameters": { "queueUrl": "https://sqs.eu-north-1.amazonaws.com/111122223333/orders" }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 1), try ingestCloudTrailEventWithOptions(alloc, io, store, sqs_ev, .{
+        .ignore_principals = &ignore,
+    }));
+    {
+        var role = (try store.getNode(alloc, "iam/operator-role")).?;
+        defer role.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.CLEAN, role.status);
+        var q = (try store.getNode(alloc, "sqs/orders")).?;
+        defer q.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, q.status);
+    }
+
+    // 3. Uppercase `detail.resources[].ARN` matches KMS key node.
+    const kms_ev =
+        \\{
+        \\  "source": "aws.kms",
+        \\  "account": "111122223333",
+        \\  "detail": {
+        \\    "eventTime": "2026-12-20T18:02:00Z",
+        \\    "eventName": "DisableKey",
+        \\    "readOnly": false,
+        \\    "resources": [
+        \\      { "ARN": "arn:aws:kms:eu-north-1:111122223333:key/1234abcd-5678", "accountId": "111122223333" }
+        \\    ]
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 1), try ingestCloudTrailEventWithOptions(alloc, io, store, kms_ev, .{
+        .ignore_principals = &ignore,
+    }));
+    {
+        var k = (try store.getNode(alloc, "kms/data-key")).?;
+        defer k.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, k.status);
     }
 }

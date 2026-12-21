@@ -132,8 +132,8 @@ cat <<EOF > "$IR_PATH"
       "config": {
         "name": "${RULE_NAME}",
         "state": "ENABLED",
-        "description": "Option B live CloudTrail auto-delivery test (ENABLED drops read-only CloudTrail events natively)",
-        "event_pattern": "{\"detail-type\":[\"AWS API Call via CloudTrail\"],\"detail\":{\"eventSource\":[\"s3.amazonaws.com\"]}}",
+        "description": "Option B live CloudTrail auto-delivery test (readOnly=false mutating S3 calls)",
+        "event_pattern": "{\"detail-type\":[\"AWS API Call via CloudTrail\"],\"detail\":{\"readOnly\":[false],\"eventSource\":[\"s3.amazonaws.com\"]}}",
         "tags": { "managed_by": "substate", "test": "cloudtrail-auto-delivery" }
       }
     },

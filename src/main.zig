@@ -761,12 +761,21 @@ fn runCli(init: std.process.Init) !void {
                     Io.sleep(io, Io.Duration.fromSeconds(backoff_sec), .awake) catch break;
                     continue;
                 };
-                try out.print("SQS poll: received={d} marked_drifted={d} deleted={d}\n", .{
+                try out.print("SQS poll: received={d} marked_drifted={d} deleted={d} errors={d}\n", .{
                     sqs_res.messages_received,
                     sqs_res.nodes_marked_drifted,
                     sqs_res.messages_deleted,
+                    sqs_res.ingest_errors,
                 });
                 try out.flush();
+                if (sqs_res.ingest_errors > 0) {
+                    const err_now = substate.executor.nowUnixSeconds(io);
+                    health_state.recordFailure(err_now, "SqsMessageIngestError");
+                    if (cfg.health_file) |hpath| {
+                        health_state.writeHealthFile(alloc, io, hpath, err_now) catch {};
+                    }
+                    store.recordObserverHeartbeat(obs_id, "error", true, 0, 0, 0) catch {};
+                }
             }
 
             const now_sec = substate.executor.nowUnixSeconds(io);
