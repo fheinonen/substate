@@ -1,8 +1,8 @@
-name: OpenTofu Conformance
+name: IaC Conformance (OpenTofu & Terraform)
 
 on:
   schedule:
-    # Weekly upstream drift check against the latest OpenTofu release (Mondays 06:00 UTC).
+    # Weekly upstream drift check against latest OpenTofu and Terraform releases (Mondays 06:00 UTC).
     - cron: '0 6 * * 1'
   workflow_dispatch:
   pull_request:
@@ -10,12 +10,18 @@ on:
       - 'tfshim/hcl_*.go'
       - 'tfshim/go.mod'
       - 'tfshim/go.sum'
+      - 'scripts/iac-conformance.sh'
       - 'scripts/tofu-conformance.sh'
       - '.github/workflows/conformance.yml'
 
 jobs:
   differential-conformance:
+    name: Conformance (${{ matrix.engine }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [tofu, terraform]
     env:
       ZIG_VERSION: '0.17.1'
       ZIG_SHA256: '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a'
@@ -23,10 +29,18 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Set up latest OpenTofu
+        if: matrix.engine == 'tofu'
         uses: opentofu/setup-opentofu@v1
         with:
           tofu_version: latest
           tofu_wrapper: false
+
+      - name: Set up latest Terraform
+        if: matrix.engine == 'terraform'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: latest
+          terraform_wrapper: false
 
       - name: Set up Go 1.26
         uses: actions/setup-go@v7
@@ -60,5 +74,5 @@ jobs:
       - name: Build substate and tfshim
         run: zig build
 
-      - name: Run OpenTofu differential conformance suite (with live Registry providers)
-        run: ./scripts/tofu-conformance.sh --with-providers
+      - name: Run ${{ matrix.engine }} differential conformance suite (with live Registry providers)
+        run: ./scripts/iac-conformance.sh --engine ${{ matrix.engine }} --with-providers
