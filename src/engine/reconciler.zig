@@ -5,6 +5,7 @@ const gs = @import("../store/graph_store.zig");
 const ir_mod = @import("../ir/graph_ir.zig");
 const planner = @import("planner.zig");
 const executor = @import("executor.zig");
+const hcl_runtime = @import("hcl_runtime.zig");
 
 /// Policy and safety guardrails for Mode 1 continuous drift self-healing (`substate observe --reconcile`).
 /// Defaults are intentionally conservative: in-place `UPDATE` only (`allow_create = false`,
@@ -287,7 +288,7 @@ pub fn reconcileDriftedNodes(
         if (fresh.status != .DRIFTED or fresh.desired_config_json == null) continue;
 
         const desired_raw = fresh.desired_config_json.?;
-        const base_resolved = ir_mod.resolveConfigRefs(alloc, desired_raw, &live_states) catch {
+        const base_resolved = hcl_runtime.resolveConfigFull(alloc, desired_raw, &live_states, providers) catch {
             summary.errors += 1;
             continue;
         };
@@ -430,23 +431,21 @@ pub fn reconcileDriftedNodes(
 
         const done_now = executor.nowUnixSeconds(io);
         if (ares.has_error_diag) {
-            // Preserve any partial live state returned by the provider as RECONCILE_NEEDED.
+            // Atomically preserve any partial live state returned by the provider as RECONCILE_NEEDED
+            // under the active lease (never transitioning through CLEAN). Matches executor.zig.
             if (ares.new_state_json) |partial_live| {
-                store.commitApplyIntent(
-                    intent_id,
+                store.reconcileNodeState(
                     fresh.node_id,
-                    lease.fencing_token,
-                    fresh.desired_config_json,
+                    intent_id,
+                    run_id,
                     partial_live,
                     ares.private_b64 orelse pres.planned_private_b64 orelse prior_priv,
                     ares.new_identity_json orelse pres.planned_identity_json orelse prior_id,
-                    pres.schema_version,
-                    fresh.provider_version,
+                    .RECONCILE_NEEDED,
                     done_now,
-                ) catch {};
-                store.releaseLease(run_id) catch {};
-                lease_released = true;
-                store.markNodeStatus(fresh.node_id, .RECONCILE_NEEDED, done_now) catch {};
+                ) catch |rec_err| {
+                    std.log.err("failed to persist partial reconcile state for {s}: {s}", .{ fresh.node_id, @errorName(rec_err) });
+                };
             }
             summary.errors += 1;
             continue;

@@ -878,6 +878,8 @@ pub fn applyPlan(
 
         /// Phase 3 worker (for `lifecycle.create_before_destroy` REPLACE nodes): destroys the OLD
         /// cloud instance AFTER the replacement instance has already been created and committed.
+        /// Records a WAL intent before calling `resource.apply(DELETE)` and completes it on success
+        /// so a crash mid-cleanup leaves an auditable incomplete DELETE intent rather than a silent orphan.
         fn destroyPostReplaceNode(task: scheduler.AdaptiveScheduler.Task) !void {
             const self: *@This() = @ptrCast(@alignCast(task.ctx));
             errdefer _ = self.failed_ops.fetchAdd(1, .monotonic);
@@ -886,6 +888,21 @@ pub fn applyPlan(
             if (pn.prior_state_json == null) return;
 
             _ = try self.providers.ensureOpen(pn.provider_key);
+
+            const seq = self.intent_seq.fetchAdd(1, .monotonic);
+            const intent_id = try std.fmt.allocPrint(self.alloc, "{s}-cbd-del-{d}", .{ self.opts.run_id, seq });
+            defer self.alloc.free(intent_id);
+            const started_at = nowUnixSeconds(self.io);
+            try self.store.upsertWalIntentsBatch(&.{.{
+                .intent_id = intent_id,
+                .run_id = self.opts.run_id,
+                .node_id = pn.node_id,
+                .operation = .DELETE,
+                .planned_state_json = pn.prior_state_json,
+                .started_at = started_at,
+                .completed_at = null,
+            }});
+
             var ares = try self.resourceApplyWithRetry(.{
                 .provider_key = pn.provider_key,
                 .type_name = pn.type_name,
@@ -897,6 +914,16 @@ pub fn applyPlan(
             });
             defer ares.deinit();
             if (ares.has_error_diag) return error.ProviderDiagnosticError;
+
+            try self.store.upsertWalIntentsBatch(&.{.{
+                .intent_id = intent_id,
+                .run_id = self.opts.run_id,
+                .node_id = pn.node_id,
+                .operation = .DELETE,
+                .planned_state_json = pn.prior_state_json,
+                .started_at = started_at,
+                .completed_at = nowUnixSeconds(self.io),
+            }});
         }
 
         /// Phase 2 worker: executes CREATE, UPDATE, FORGET, and the fresh recreate-half of REPLACE nodes

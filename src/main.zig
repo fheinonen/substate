@@ -740,7 +740,9 @@ fn runCli(init: std.process.Init) !void {
                     if (cfg.health_file) |hpath| {
                         health_state.writeHealthFile(alloc, io, hpath, err_now) catch {};
                     }
-                    store.recordObserverHeartbeat(obs_id, "error", true, 0, 0, 0) catch {};
+                    store.recordObserverHeartbeat(obs_id, "error", true, 0, 0, 0) catch |hb_err| {
+                        std.log.err("failed to invalidate observer heartbeat ({s}) after SQS error: {s}", .{ obs_id, @errorName(hb_err) });
+                    };
                     if (cfg.metrics_out) |mpath| {
                         const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - sweep_start_ns, 1_000_000));
                         substate.metrics.writeMetrics(alloc, io, mpath, .{
@@ -784,7 +786,9 @@ fn runCli(init: std.process.Init) !void {
                 if (cfg.health_file) |hpath| {
                     health_state.writeHealthFile(alloc, io, hpath, err_now) catch {};
                 }
-                store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch {};
+                store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch |hb_err| {
+                    std.log.err("failed to invalidate observer heartbeat ({s}) after sweep error: {s}", .{ obs_id, @errorName(hb_err) });
+                };
                 if (cfg.metrics_out) |mpath| {
                     const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - sweep_start_ns, 1_000_000));
                     substate.metrics.writeMetrics(alloc, io, mpath, .{
@@ -868,7 +872,9 @@ fn runCli(init: std.process.Init) !void {
                     if (cfg.health_file) |hpath| {
                         health_state.writeHealthFile(alloc, io, hpath, rec_err_now) catch {};
                     }
-                    store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch {};
+                    store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch |hb_err| {
+                        std.log.err("failed to invalidate observer heartbeat ({s}) after reconcile error: {s}", .{ obs_id, @errorName(hb_err) });
+                    };
                     try out.print("Observe reconcile error: {s} (health=unhealthy)\n", .{@errorName(err)});
                     reconcile_had_errors = true;
                     break :blk substate.reconciler.ReconcileSummary{ .errors = 1 };
@@ -882,7 +888,9 @@ fn runCli(init: std.process.Init) !void {
                     }
                     if (rec.errors > 0) {
                         reconcile_had_errors = true;
-                        store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch {};
+                        store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch |hb_err| {
+                            std.log.err("failed to invalidate observer heartbeat ({s}) after partial reconcile errors: {s}", .{ obs_id, @errorName(hb_err) });
+                        };
                     }
                     try out.print(
                         "Observe reconcile: remediated={d} (updated={d} created={d}) clean={d} blocked={d} quarantined={d} paused={d} locked={d} errors={d}\n",
@@ -918,7 +926,9 @@ fn runCli(init: std.process.Init) !void {
             if (cfg.health_file) |hpath| {
                 health_state.writeHealthFile(alloc, io, hpath, drain_now) catch {};
             }
-            store.recordObserverHeartbeat(obs_id, "draining", cfg.sqs_queue_url != null, 0, 0, 0) catch {};
+            store.recordObserverHeartbeat(obs_id, "draining", cfg.sqs_queue_url != null, 0, 0, 0) catch |hb_err| {
+                std.log.err("failed to mark observer heartbeat draining ({s}): {s}", .{ obs_id, @errorName(hb_err) });
+            };
         }
         return;
     }
