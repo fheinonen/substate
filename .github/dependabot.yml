@@ -1,0 +1,22 @@
+version: 2
+updates:
+  # Track upstream HCL2 parser (hashicorp/hcl/v2), plugin gRPC protocol
+  # (hashicorp/terraform-plugin-go), and cty stdlib (zclconf/go-cty).
+  - package-ecosystem: "gomod"
+    directory: "/tfshim"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      hcl-and-plugin-protocol:
+        patterns:
+          - "github.com/hashicorp/*"
+          - "github.com/zclconf/*"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5

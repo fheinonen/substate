@@ -297,6 +297,7 @@ func (s *stringSliceFlag) Set(v string) error {
 func main() {
 	listenSock := flag.String("listen", "", "Listen on a Unix domain socket path as a warm shared provider daemon")
 	rpcTimeoutSec := flag.Int("rpc-timeout", int(defaultRpcTimeout()/time.Second), "Per-RPC timeout in seconds (0 = unlimited)")
+	listHCLFuncs := flag.Bool("list-hcl-funcs", false, "Print sorted JSON list of built-in HCL2 stdlib functions and exit")
 	compileHCL := flag.String("compile-hcl", "", "Compile an HCL2 directory directly to Graph IR v1 JSON on stdout")
 	hclProvider := flag.String("provider", "", "Provider binary path for --compile-hcl")
 	hclProviderKey := flag.String("provider-key", "", "Provider key for --compile-hcl (default: aws:<account>)")
@@ -311,6 +312,12 @@ func main() {
 	flag.Var(&hclVarFiles, "var-file", "Repeatable .tfvars file for --compile-hcl")
 	flag.Var(&hclProviderMaps, "provider-map", "Repeatable <local_name>=<binary_path> override for --compile-hcl")
 	flag.Parse()
+
+	if *listHCLFuncs {
+		enc, _ := json.Marshal(ListHCLFunctions())
+		_, _ = os.Stdout.Write(append(enc, '\n'))
+		return
+	}
 
 	if *compileHCL != "" {
 		varsMap := make(map[string]string, len(hclVars))

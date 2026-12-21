@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/big"
 	"net"
@@ -78,7 +79,7 @@ func hclStdFunctions(baseDir string) map[string]function.Function {
 
 		// Collection
 		"chunklist":       stdlib.ChunklistFunc,
-		"coalesce":        stdlib.CoalesceFunc,
+		"coalesce":        coalesceFunc(),
 		"coalescelist":    stdlib.CoalesceListFunc,
 		"compact":         stdlib.CompactFunc,
 		"concat":          stdlib.ConcatFunc,
@@ -122,11 +123,12 @@ func hclStdFunctions(baseDir string) map[string]function.Function {
 		"plantimestamp": timestampFunc(planTime),
 
 		// Error handling & sensitivity
-		"try":         tryfunc.TryFunc,
-		"can":         tryfunc.CanFunc,
-		"sensitive":   sensitiveFunc(),
-		"nonsensitive": nonsensitiveFunc(),
-		"issensitive": isSensitiveFunc(),
+		"try":             tryfunc.TryFunc,
+		"can":             tryfunc.CanFunc,
+		"sensitive":       sensitiveFunc(),
+		"nonsensitive":    nonsensitiveFunc(),
+		"issensitive":     isSensitiveFunc(),
+		"ephemeralasnull": ephemeralAsNullFunc(),
 
 		// Type conversions
 		"tostring": typeConvertFunc(cty.String),
@@ -137,23 +139,27 @@ func hclStdFunctions(baseDir string) map[string]function.Function {
 		"tomap":    collectionConvertFunc("map"),
 
 		// Hashing, UUID & Base64
-		"base64encode": base64EncodeFunc(),
-		"base64decode": base64DecodeFunc(),
-		"base64gzip":   base64GzipFunc(),
-		"base64sha256": hashFunc("base64sha256"),
-		"base64sha512": hashFunc("base64sha512"),
-		"md5":          hashFunc("md5"),
-		"sha1":         hashFunc("sha1"),
-		"sha256":       hashFunc("sha256"),
-		"sha512":       hashFunc("sha512"),
-		"uuid":         uuidFunc(),
-		"uuidv5":       uuidV5Func(),
+		"base64encode":     base64EncodeFunc(),
+		"base64decode":     base64DecodeFunc(),
+		"base64gzip":       base64GzipFunc(),
+		"base64gunzip":     base64GunzipFunc(),
+		"textencodebase64": textEncodeBase64Func(),
+		"textdecodebase64": textDecodeBase64Func(),
+		"base64sha256":     hashFunc("base64sha256"),
+		"base64sha512":     hashFunc("base64sha512"),
+		"md5":              hashFunc("md5"),
+		"sha1":             hashFunc("sha1"),
+		"sha256":           hashFunc("sha256"),
+		"sha512":           hashFunc("sha512"),
+		"uuid":             uuidFunc(),
+		"uuidv5":           uuidV5Func(),
 
 		// Networking
-		"cidrsubnet":  cidrSubnetFunc(),
-		"cidrsubnets": cidrSubnetsFunc(),
-		"cidrhost":    cidrHostFunc(),
-		"cidrnetmask": cidrNetmaskFunc(),
+		"cidrsubnet":   cidrSubnetFunc(),
+		"cidrsubnets":  cidrSubnetsFunc(),
+		"cidrhost":     cidrHostFunc(),
+		"cidrnetmask":  cidrNetmaskFunc(),
+		"cidrcontains": cidrContainsFunc(),
 
 		// Filesystem (scoped relative to module directory)
 		"file":             fileReadFunc(baseDir),
@@ -169,11 +175,31 @@ func hclStdFunctions(baseDir string) map[string]function.Function {
 		"abspath":          pathFunc(baseDir, "abspath"),
 		"dirname":          pathFunc(baseDir, "dirname"),
 		"basename":         pathFunc(baseDir, "basename"),
+		"pathexpand":       pathExpandFunc(),
 	}
 	// Template functions capture `fns` so templates can call all stdlib functions.
 	fns["templatefile"] = templateFileFunc(baseDir, fns)
 	fns["templatestring"] = templateStringFunc(fns)
+	// Register OpenTofu 1.8+ `core::<name>` namespace aliases for every built-in function.
+	baseNames := make([]string, 0, len(fns))
+	for name := range fns {
+		baseNames = append(baseNames, name)
+	}
+	for _, name := range baseNames {
+		fns["core::"+name] = fns[name]
+	}
 	return fns
+}
+
+// ListHCLFunctions returns the sorted names of all registered HCL stdlib functions.
+func ListHCLFunctions() []string {
+	fns := hclStdFunctions(".")
+	names := make([]string, 0, len(fns))
+	for k := range fns {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
 }
 
 func resolveModulePath(baseDir, p string) string {
@@ -1159,3 +1185,213 @@ func pathFunc(baseDir, op string) function.Function {
 		},
 	})
 }
+
+func base64GunzipFunc() function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "str", Type: cty.String}},
+		Type:   function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			raw, err := base64.StdEncoding.DecodeString(args[0].AsString())
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("base64gunzip decode: %w", err)
+			}
+			gr, err := gzip.NewReader(bytes.NewReader(raw))
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("base64gunzip reader: %w", err)
+			}
+			defer gr.Close()
+			out, err := io.ReadAll(gr)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("base64gunzip read: %w", err)
+			}
+			return cty.StringVal(string(out)), nil
+		},
+	})
+}
+
+func textEncodeBase64Func() function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{
+			{Name: "string", Type: cty.String},
+			{Name: "encoding", Type: cty.String},
+		},
+		Type: function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			enc := strings.ToUpper(strings.TrimSpace(args[1].AsString()))
+			s := args[0].AsString()
+			switch enc {
+			case "UTF-8", "UTF8":
+				return cty.StringVal(base64.StdEncoding.EncodeToString([]byte(s))), nil
+			case "UTF-16LE":
+				var buf bytes.Buffer
+				for _, r := range s {
+					u := uint16(r)
+					buf.WriteByte(byte(u))
+					buf.WriteByte(byte(u >> 8))
+				}
+				return cty.StringVal(base64.StdEncoding.EncodeToString(buf.Bytes())), nil
+			default:
+				return cty.NilVal, fmt.Errorf("textencodebase64: unsupported encoding %q", args[1].AsString())
+			}
+		},
+	})
+}
+
+func textDecodeBase64Func() function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{
+			{Name: "string", Type: cty.String},
+			{Name: "encoding", Type: cty.String},
+		},
+		Type: function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			raw, err := base64.StdEncoding.DecodeString(args[0].AsString())
+			if err != nil {
+				return cty.NilVal, err
+			}
+			enc := strings.ToUpper(strings.TrimSpace(args[1].AsString()))
+			switch enc {
+			case "UTF-8", "UTF8":
+				return cty.StringVal(string(raw)), nil
+			case "UTF-16LE":
+				if len(raw)%2 != 0 {
+					return cty.NilVal, fmt.Errorf("textdecodebase64: odd byte length for UTF-16LE")
+				}
+				runes := make([]rune, 0, len(raw)/2)
+				for i := 0; i < len(raw); i += 2 {
+					runes = append(runes, rune(uint16(raw[i])|uint16(raw[i+1])<<8))
+				}
+				return cty.StringVal(string(runes)), nil
+			default:
+				return cty.NilVal, fmt.Errorf("textdecodebase64: unsupported encoding %q", args[1].AsString())
+			}
+		},
+	})
+}
+
+func cidrContainsFunc() function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{
+			{Name: "containing_prefix", Type: cty.String},
+			{Name: "contained_ip_or_prefix", Type: cty.String},
+		},
+		Type: function.StaticReturnType(cty.Bool),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			_, outer, err := net.ParseCIDR(args[0].AsString())
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("cidrcontains invalid outer prefix: %w", err)
+			}
+			target := args[1].AsString()
+			if strings.Contains(target, "/") {
+				ip, inner, err := net.ParseCIDR(target)
+				if err != nil {
+					return cty.NilVal, fmt.Errorf("cidrcontains invalid inner prefix: %w", err)
+				}
+				outerOnes, outerBits := outer.Mask.Size()
+				innerOnes, innerBits := inner.Mask.Size()
+				if outerBits != innerBits {
+					return cty.False, nil
+				}
+				return cty.BoolVal(innerOnes >= outerOnes && outer.Contains(ip)), nil
+			}
+			ip := net.ParseIP(target)
+			if ip == nil {
+				return cty.NilVal, fmt.Errorf("cidrcontains invalid IP %q", target)
+			}
+			return cty.BoolVal(outer.Contains(ip)), nil
+		},
+	})
+}
+
+func pathExpandFunc() function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "path", Type: cty.String}},
+		Type:   function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			p := args[0].AsString()
+			if p == "~" || strings.HasPrefix(p, "~/") {
+				home, err := os.UserHomeDir()
+				if err != nil {
+					return cty.NilVal, err
+				}
+				if p == "~" {
+					return cty.StringVal(home), nil
+				}
+				return cty.StringVal(filepath.Join(home, p[2:])), nil
+			}
+			return cty.StringVal(p), nil
+		},
+	})
+}
+
+func ephemeralAsNullFunc() function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{{Name: "val", Type: cty.DynamicPseudoType, AllowNull: true, AllowMarked: true}},
+		Type: func(args []cty.Value) (cty.Type, error) {
+			return args[0].Type(), nil
+		},
+		Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+			v := args[0]
+			if v.HasMark("ephemeral") {
+				return cty.NullVal(retType), nil
+			}
+			return v, nil
+		},
+	})
+}
+
+func coalesceFunc() function.Function {
+	return function.New(&function.Spec{
+		VarParam: &function.Parameter{
+			Name:             "vals",
+			Type:             cty.DynamicPseudoType,
+			AllowNull:        true,
+			AllowDynamicType: true,
+		},
+		Type: func(args []cty.Value) (cty.Type, error) {
+			if len(args) == 0 {
+				return cty.NilType, fmt.Errorf("coalesce requires at least one argument")
+			}
+			types := make([]cty.Type, 0, len(args))
+			for _, a := range args {
+				if a.IsNull() {
+					continue
+				}
+				if a.IsKnown() && a.Type() == cty.String && a.AsString() == "" {
+					continue
+				}
+				types = append(types, a.Type())
+			}
+			if len(types) == 0 {
+				return cty.DynamicPseudoType, nil
+			}
+			t, _ := convert.UnifyUnsafe(types)
+			if t == cty.NilType {
+				return cty.DynamicPseudoType, nil
+			}
+			return t, nil
+		},
+		Impl: func(args []cty.Value, retType cty.Type) (cty.Value, error) {
+			for _, a := range args {
+				if !a.IsKnown() {
+					return cty.UnknownVal(retType), nil
+				}
+				if a.IsNull() {
+					continue
+				}
+				if a.Type() == cty.String && a.AsString() == "" {
+					continue
+				}
+				if retType != cty.DynamicPseudoType {
+					if conv, err := convert.Convert(a, retType); err == nil {
+						return conv, nil
+					}
+				}
+				return a, nil
+			}
+			return cty.NilVal, fmt.Errorf("coalesce: no non-null, non-empty-string arguments")
+		},
+	})
+}
+
+

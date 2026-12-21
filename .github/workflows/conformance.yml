@@ -1,0 +1,64 @@
+name: OpenTofu Conformance
+
+on:
+  schedule:
+    # Weekly upstream drift check against the latest OpenTofu release (Mondays 06:00 UTC).
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'tfshim/hcl_*.go'
+      - 'tfshim/go.mod'
+      - 'tfshim/go.sum'
+      - 'scripts/tofu-conformance.sh'
+      - '.github/workflows/conformance.yml'
+
+jobs:
+  differential-conformance:
+    runs-on: ubuntu-latest
+    env:
+      ZIG_VERSION: '0.17.1'
+      ZIG_SHA256: '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up latest OpenTofu
+        uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: latest
+          tofu_wrapper: false
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: tfshim/go.sum
+
+      - name: Cache Zig 0.17.1
+        id: zig-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/zig-0.17.1
+          key: zig-x86_64-linux-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+
+      - name: Set up Zig 0.17.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_DIR="${HOME}/.local/zig-${ZIG_VERSION}"
+          if [[ ! -x "${ZIG_DIR}/zig" ]]; then
+            TARBALL="/tmp/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o "${TARBALL}"
+            echo "${ZIG_SHA256}  ${TARBALL}" | sha256sum -c -
+            mkdir -p "${ZIG_DIR}"
+            tar -xJf "${TARBALL}" -C "${ZIG_DIR}" --strip-components=1
+            rm -f "${TARBALL}"
+          fi
+          echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
+          "${ZIG_DIR}/zig" version
+
+      - name: Build substate and tfshim
+        run: zig build
+
+      - name: Run OpenTofu differential conformance suite (with live Registry providers)
+        run: ./scripts/tofu-conformance.sh --with-providers

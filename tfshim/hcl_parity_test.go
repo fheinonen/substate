@@ -562,3 +562,45 @@ resource "aws_s3_bucket" "derived" {
 		})
 	}
 }
+
+func TestHCLStrictUnknownBlocksAndLifecycleDiagnostics(t *testing.T) {
+	// 1. Unrecognized top-level block must fail loudly with fallback guidance.
+	dir1 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir1, "main.tf"), []byte(`
+action "aws_lambda_invoke" "notify" {
+  config {
+    function_name = "demo"
+  }
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := CompileHCLDir(CompileHCLParams{Dir: dir1})
+	if err == nil {
+		t.Fatal("expected error for unsupported top-level block 'action', got nil")
+	}
+	if !strings.Contains(err.Error(), "Unsupported block type") || !strings.Contains(err.Error(), "SUBSTATE_HCL_COMPILER") {
+		t.Fatalf("expected actionable Unsupported block type + SUBSTATE_HCL_COMPILER hint, got: %v", err)
+	}
+
+	// 2. Unrecognized lifecycle attribute must fail loudly instead of being silently ignored.
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, "main.tf"), []byte(`
+resource "aws_s3_bucket" "b" {
+  bucket = "demo-strict-lifecycle"
+  lifecycle {
+    future_flag = true
+  }
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = CompileHCLDir(CompileHCLParams{Dir: dir2})
+	if err == nil {
+		t.Fatal("expected error for unsupported lifecycle argument 'future_flag', got nil")
+	}
+	if !strings.Contains(err.Error(), "Unsupported argument") || !strings.Contains(err.Error(), "SUBSTATE_HCL_COMPILER") {
+		t.Fatalf("expected actionable Unsupported argument + SUBSTATE_HCL_COMPILER hint, got: %v", err)
+	}
+}
+

@@ -542,8 +542,13 @@ func (c *hclCompiler) parseModuleDir(dir string) (*parsedModule, error) {
 		if diags.HasErrors() {
 			return fmt.Errorf("parse %s: %s", path, diags.Error())
 		}
-		content, _, diags := f.Body.PartialContent(topLevelSchema)
+		content, diags := f.Body.Content(topLevelSchema)
 		if diags.HasErrors() {
+			for _, d := range diags {
+				if d.Severity == hcl.DiagError && (d.Summary == "Unsupported block type" || d.Summary == "Unsupported argument") {
+					return fmt.Errorf("decode %s: %s (unsupported by native tfshim HCL2 compiler; set SUBSTATE_HCL_COMPILER=scripts/tofu-to-ir.py as a fallback for newly added OpenTofu syntax)", path, diags.Error())
+				}
+			}
 			return fmt.Errorf("decode %s: %s", path, diags.Error())
 		}
 		for _, blk := range content.Blocks {
@@ -1830,6 +1835,33 @@ func injectRefProxies(ctx *hcl.EvalContext, invs []*blockInventory, exprs []hcl.
 								combined = append(combined, sv...)
 								combined = append(combined, rel.Traversal...)
 								addTraversal(combined)
+							}
+						}
+					}
+				case *hclsyntax.ForExpr:
+					if n.ValVar != "" {
+						collVars := n.CollExpr.Variables()
+						valExprs := []hclsyntax.Expression{n.ValExpr}
+						if n.KeyExpr != nil {
+							valExprs = append(valExprs, n.KeyExpr)
+						}
+						if n.CondExpr != nil {
+							valExprs = append(valExprs, n.CondExpr)
+						}
+						for _, ve := range valExprs {
+							for _, tv := range ve.Variables() {
+								if len(tv) >= 2 {
+									if root, ok := tv[0].(hcl.TraverseRoot); ok && root.Name == n.ValVar {
+										for _, cv := range collVars {
+											if len(cv) >= 2 {
+												combined := make(hcl.Traversal, 0, len(cv)+len(tv)-1)
+												combined = append(combined, cv...)
+												combined = append(combined, tv[1:]...)
+												addTraversal(combined)
+											}
+										}
+									}
+								}
 							}
 						}
 					}

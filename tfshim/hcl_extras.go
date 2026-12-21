@@ -476,8 +476,13 @@ func (c *hclCompiler) parseResourceLifecycle(
 
 	lc := &irLifecycle{}
 	for _, lblk := range content.Blocks {
-		lcContent, _, diags := lblk.Body.PartialContent(lifecycleSchema)
+		lcContent, diags := lblk.Body.Content(lifecycleSchema)
 		if diags.HasErrors() {
+			for _, d := range diags {
+				if d.Severity == hcl.DiagError && (d.Summary == "Unsupported block type" || d.Summary == "Unsupported argument") {
+					return nil, fmt.Errorf("lifecycle: %s (unsupported by native tfshim HCL2 compiler; set SUBSTATE_HCL_COMPILER=scripts/tofu-to-ir.py as a fallback)", diags.Error())
+				}
+			}
 			return nil, fmt.Errorf("lifecycle: %s", diags.Error())
 		}
 		if a, ok := lcContent.Attributes["prevent_destroy"]; ok {
