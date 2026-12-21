@@ -126,8 +126,10 @@ pub const SqliteStore = struct {
         errdefer _ = c.sqlite3_close(db);
 
         try execSimple(db, SCHEMA_SQL);
-        // Idempotent migration for pre-existing SQLite databases created before provider_version tracking.
-        execSimple(db, "ALTER TABLE nodes ADD COLUMN provider_version TEXT;") catch {};
+        // Checked migration for pre-existing SQLite databases created before provider_version tracking.
+        if (!(try hasColumn(db, "nodes", "provider_version"))) {
+            try execSimple(db, "ALTER TABLE nodes ADD COLUMN provider_version TEXT;");
+        }
 
         const self = try alloc.create(SqliteStore);
         self.* = .{
@@ -212,6 +214,19 @@ pub const SqliteStore = struct {
         return stmt.?;
     }
 
+    fn hasColumn(db: *c.sqlite3, comptime table_name: []const u8, col_name: []const u8) StoreError!bool {
+        const stmt = try prepare(db, "PRAGMA table_info(" ++ table_name ++ ");");
+        defer _ = c.sqlite3_finalize(stmt);
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) return false;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+            const raw_ptr = c.sqlite3_column_text(stmt, 1) orelse continue;
+            const len: usize = @intCast(c.sqlite3_column_bytes(stmt, 1));
+            if (std.mem.eql(u8, raw_ptr[0..len], col_name)) return true;
+        }
+    }
+
     fn bindText(stmt: *c.sqlite3_stmt, idx: c_int, val: ?[]const u8) StoreError!void {
         const rc = if (val) |s|
             c.sqlite3_bind_text(stmt, idx, s.ptr, @intCast(s.len), SQLITE_TRANSIENT)
@@ -287,7 +302,7 @@ pub const SqliteStore = struct {
             .live_state_json = live_state_json,
             .private_state_blob = private_state_blob,
             .identity_json = identity_json,
-            .status = NodeStatus.fromString(status_str),
+            .status = try NodeStatus.fromString(status_str),
             .fencing_token = fencing_token,
             .last_observed_at = last_observed_at,
         };
@@ -924,7 +939,7 @@ pub const SqliteStore = struct {
                 .node = node,
                 .intent_id = intent_id,
                 .run_id = run_id,
-                .operation = if (op_str) |s| WalOperation.fromString(s) else .CREATE,
+                .operation = if (op_str) |s| try WalOperation.fromString(s) else .CREATE,
                 .planned_state_json = planned_state_json,
                 .started_at = started_at,
             });
@@ -1558,7 +1573,7 @@ pub const SqliteStore = struct {
                 .intent_id = intent_id,
                 .run_id = run_id,
                 .node_id = node_id,
-                .operation = WalOperation.fromString(op_s),
+                .operation = try WalOperation.fromString(op_s),
                 .planned_state_json = planned,
                 .started_at = started_at,
                 .completed_at = completed_at,

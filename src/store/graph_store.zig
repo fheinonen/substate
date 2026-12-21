@@ -16,11 +16,12 @@ pub const NodeStatus = enum {
         };
     }
 
-    pub fn fromString(s: []const u8) NodeStatus {
+    pub fn fromString(s: []const u8) StoreError!NodeStatus {
+        if (std.mem.eql(u8, s, "CLEAN")) return .CLEAN;
         if (std.mem.eql(u8, s, "IN_FLIGHT")) return .IN_FLIGHT;
         if (std.mem.eql(u8, s, "DRIFTED")) return .DRIFTED;
         if (std.mem.eql(u8, s, "RECONCILE_NEEDED")) return .RECONCILE_NEEDED;
-        return .CLEAN;
+        return error.DatabaseError;
     }
 };
 
@@ -37,10 +38,11 @@ pub const WalOperation = enum {
         };
     }
 
-    pub fn fromString(s: []const u8) WalOperation {
+    pub fn fromString(s: []const u8) StoreError!WalOperation {
+        if (std.mem.eql(u8, s, "CREATE")) return .CREATE;
         if (std.mem.eql(u8, s, "UPDATE")) return .UPDATE;
         if (std.mem.eql(u8, s, "DELETE")) return .DELETE;
-        return .CREATE;
+        return error.DatabaseError;
     }
 };
 

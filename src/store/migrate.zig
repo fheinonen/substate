@@ -8,6 +8,7 @@ pub const MigrateReport = struct {
     edges_copied: usize = 0,
     wal_intents_copied: usize = 0,
     idempotency_keys_copied: usize = 0,
+    reconcile_pauses_copied: usize = 0,
     parity: ParityReport = .{},
 };
 
@@ -20,6 +21,8 @@ pub const ParityReport = struct {
     dst_wal_intents: usize = 0,
     src_idempotency_keys: usize = 0,
     dst_idempotency_keys: usize = 0,
+    src_reconcile_pauses: usize = 0,
+    dst_reconcile_pauses: usize = 0,
     missing_in_dst: usize = 0,
     extra_in_dst: usize = 0,
     mismatched_nodes: usize = 0,
@@ -71,6 +74,7 @@ fn hashStoreSnapshot(
     edges: []const gs.EdgeRecord,
     wal_intents: []const gs.WalIntentRecord,
     idem_keys: []const gs.IdempotencyRecord,
+    pauses: []const gs.ReconcilePauseRecord,
 ) ![64]u8 {
     const n_ptrs = try alloc.alloc(*const gs.NodeRecord, nodes.len);
     defer alloc.free(n_ptrs);
@@ -114,8 +118,17 @@ fn hashStoreSnapshot(
         }
     }.lt);
 
+    const p_ptrs = try alloc.alloc(*const gs.ReconcilePauseRecord, pauses.len);
+    defer alloc.free(p_ptrs);
+    for (pauses, 0..) |*p, idx| p_ptrs[idx] = p;
+    std.mem.sort(*const gs.ReconcilePauseRecord, p_ptrs, {}, struct {
+        fn lt(_: void, a: *const gs.ReconcilePauseRecord, b: *const gs.ReconcilePauseRecord) bool {
+            return std.mem.order(u8, a.prefix, b.prefix) == .lt;
+        }
+    }.lt);
+
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("substate-store-v3\n");
+    hasher.update("substate-store-v4\n");
     for (n_ptrs) |n| {
         updateField(&hasher, n.node_id);
         updateField(&hasher, n.account_id);
@@ -159,6 +172,13 @@ fn hashStoreSnapshot(
         updateInt(&hasher, k.created_at);
         updateInt(&hasher, k.expires_at);
     }
+    hasher.update("---RECONCILE_PAUSES---\n");
+    for (p_ptrs) |p| {
+        updateField(&hasher, p.prefix);
+        updateField(&hasher, p.reason);
+        updateInt(&hasher, p.created_at);
+        updateInt(&hasher, p.expires_at);
+    }
     var raw: [32]u8 = undefined;
     hasher.final(&raw);
     return std.fmt.bytesToHex(raw, .lower);
@@ -168,10 +188,10 @@ fn nowUnixSeconds(io: Io) i64 {
     return @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, 1_000_000_000));
 }
 
-/// Copies all nodes, edges, WAL intents, and idempotency keys from `src` to an empty `dst` in
-/// atomic batches (e.g., SQLite -> Postgres), refusing to migrate while active leases, IN_FLIGHT
-/// mutations, or live IN_PROGRESS idempotency locks exist in `src`, and verifies complete SHA-256
-/// parity across all state, private bytes, identity, WAL history, and idempotency replay records.
+/// Copies all nodes, edges, WAL intents, idempotency keys, and reconcile pauses from `src` to an
+/// empty `dst` in atomic batches (e.g., SQLite -> Postgres), refusing to migrate while active
+/// leases, IN_FLIGHT mutations, or live IN_PROGRESS idempotency locks exist in `src`, and verifies
+/// complete SHA-256 parity across all copied records.
 pub fn migrateStore(alloc: Allocator, io: Io, src: gs.GraphStore, dst: gs.GraphStore) !MigrateReport {
     var rep = MigrateReport{};
 
@@ -198,7 +218,12 @@ pub fn migrateStore(alloc: Allocator, io: Io, src: gs.GraphStore, dst: gs.GraphS
         for (dst_idem) |*k| k.deinit(alloc);
         alloc.free(dst_idem);
     }
-    if (dst_nodes.len > 0 or dst_edges.len > 0 or dst_wals.len > 0 or dst_idem.len > 0) {
+    const dst_pauses = try dst.listActiveReconcilePauses(alloc, 0);
+    defer {
+        for (dst_pauses) |*p| p.deinit(alloc);
+        alloc.free(dst_pauses);
+    }
+    if (dst_nodes.len > 0 or dst_edges.len > 0 or dst_wals.len > 0 or dst_idem.len > 0 or dst_pauses.len > 0) {
         return error.DestinationNotEmpty;
     }
 
@@ -267,14 +292,26 @@ pub fn migrateStore(alloc: Allocator, io: Io, src: gs.GraphStore, dst: gs.GraphS
     }
     rep.idempotency_keys_copied = idem_keys.len;
 
+    // Copy all reconcile_pauses (preserving created_at and expires_at bit-for-bit) so break-glass
+    // pauses survive SQLite -> Postgres migration.
+    const pauses = try src.listActiveReconcilePauses(alloc, 0);
+    defer {
+        for (pauses) |*p| p.deinit(alloc);
+        alloc.free(pauses);
+    }
+    for (pauses) |p| {
+        try dst.setReconcilePause(p.prefix, p.reason, p.created_at, p.expires_at - p.created_at);
+    }
+    rep.reconcile_pauses_copied = pauses.len;
+
     rep.parity = try verifyStoreParity(alloc, src, dst);
     if (!rep.parity.in_sync) return error.StoreParityMismatch;
     return rep;
 }
 
 /// Compares all nodes (including private_state_blob, identity_json, schema_version, provider_key,
-/// and fencing_token), edges, WAL intents, and idempotency keys between `src` and `dst` via
-/// deterministic SHA-256 digests.
+/// and fencing_token), edges, WAL intents, idempotency keys, and reconcile pauses between `src`
+/// and `dst` via deterministic SHA-256 digests.
 pub fn verifyStoreParity(alloc: Allocator, src: gs.GraphStore, dst: gs.GraphStore) !ParityReport {
     const src_nodes = try src.listNodes(alloc);
     defer {
@@ -316,6 +353,16 @@ pub fn verifyStoreParity(alloc: Allocator, src: gs.GraphStore, dst: gs.GraphStor
         for (dst_idem) |*k| k.deinit(alloc);
         alloc.free(dst_idem);
     }
+    const src_pauses = try src.listActiveReconcilePauses(alloc, 0);
+    defer {
+        for (src_pauses) |*p| p.deinit(alloc);
+        alloc.free(src_pauses);
+    }
+    const dst_pauses = try dst.listActiveReconcilePauses(alloc, 0);
+    defer {
+        for (dst_pauses) |*p| p.deinit(alloc);
+        alloc.free(dst_pauses);
+    }
 
     var dst_map: std.StringHashMapUnmanaged(*const gs.NodeRecord) = .{};
     defer dst_map.deinit(alloc);
@@ -334,8 +381,10 @@ pub fn verifyStoreParity(alloc: Allocator, src: gs.GraphStore, dst: gs.GraphStor
         .dst_wal_intents = dst_wals.len,
         .src_idempotency_keys = src_idem.len,
         .dst_idempotency_keys = dst_idem.len,
-        .src_sha256 = try hashStoreSnapshot(alloc, src_nodes, src_edges, src_wals, src_idem),
-        .dst_sha256 = try hashStoreSnapshot(alloc, dst_nodes, dst_edges, dst_wals, dst_idem),
+        .src_reconcile_pauses = src_pauses.len,
+        .dst_reconcile_pauses = dst_pauses.len,
+        .src_sha256 = try hashStoreSnapshot(alloc, src_nodes, src_edges, src_wals, src_idem, src_pauses),
+        .dst_sha256 = try hashStoreSnapshot(alloc, dst_nodes, dst_edges, dst_wals, dst_idem, dst_pauses),
     };
 
     for (src_nodes) |sn| {
@@ -366,6 +415,7 @@ pub fn verifyStoreParity(alloc: Allocator, src: gs.GraphStore, dst: gs.GraphStor
         rep.mismatched_nodes == 0 and
         rep.src_wal_intents == rep.dst_wal_intents and
         rep.src_idempotency_keys == rep.dst_idempotency_keys and
+        rep.src_reconcile_pauses == rep.dst_reconcile_pauses and
         std.mem.eql(u8, &rep.src_sha256, &rep.dst_sha256);
     return rep;
 }

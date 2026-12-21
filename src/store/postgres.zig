@@ -364,6 +364,18 @@ pub const PostgresStore = struct {
             r.deinit();
             if (self.conn.isConnBroken()) self.healthy = false;
         }
+
+        fn execChecked(self: *PooledConn, sql: [:0]const u8) gs.StoreError!void {
+            var r = self.execSimple(sql) catch return error.DatabaseError;
+            defer r.deinit();
+            if (!r.isOk()) return error.DatabaseError;
+        }
+
+        fn queryChecked(self: *PooledConn, sql: [:0]const u8, params: []const ?[]const u8) gs.StoreError!void {
+            var r = self.queryParams(sql, params) catch return error.DatabaseError;
+            defer r.deinit();
+            if (!r.isOk()) return error.DatabaseError;
+        }
     };
 
     pub fn init(alloc: Allocator, io: Io, url: []const u8) !*PostgresStore {
@@ -382,13 +394,36 @@ pub const PostgresStore = struct {
         errdefer self.closeAllIdle();
 
         // Eagerly establish the first connection so auth/TLS/network errors fail fast,
-        // and bootstrap schema + composite indexes.
+        // and bootstrap schema + composite indexes safely under concurrent multi-runner startup.
         var pc = try self.acquirePooled();
         defer pc.release();
 
-        var res = try pc.execSimple(schema_sql);
-        defer res.deinit();
-        if (!res.isOk()) return error.DatabaseError;
+        // Fast lock-free check: skip DDL entirely when all tables and migrated columns already exist.
+        var need_bootstrap = true;
+        {
+            var chk = try pc.execSimple(
+                "SELECT 1 FROM information_schema.columns " ++
+                    "WHERE table_schema = current_schema() AND table_name = 'nodes' AND column_name = 'provider_version' " ++
+                    "AND to_regclass('reconcile_pauses') IS NOT NULL " ++
+                    "AND to_regclass('observer_heartbeats') IS NOT NULL",
+            );
+            defer chk.deinit();
+            if (chk.isOk() and chk.numRows() > 0) {
+                need_bootstrap = false;
+            }
+        }
+
+        if (need_bootstrap) {
+            try pc.execChecked("BEGIN");
+            errdefer pc.rollbackQuiet();
+            // Serialize concurrent cold schema initialization across parallel runners so
+            // CREATE TABLE IF NOT EXISTS / ALTER TABLE never deadlock or collide on pg_type.
+            try pc.execChecked("SELECT pg_advisory_xact_lock(738291401)");
+            var res = try pc.execSimple(schema_sql);
+            defer res.deinit();
+            if (!res.isOk()) return error.DatabaseError;
+            try pc.execChecked("COMMIT");
+        }
 
         return self;
     }
@@ -626,7 +661,7 @@ pub const PostgresStore = struct {
         errdefer if (priv_blob) |s| alloc.free(s);
         const ident_json = if (res.getOpt(row, offset + 9)) |s| try alloc.dupe(u8, s) else null;
         errdefer if (ident_json) |s| alloc.free(s);
-        const status = gs.NodeStatus.fromString(res.getOpt(row, offset + 10) orelse "CLEAN");
+        const status = try gs.NodeStatus.fromString(res.getOpt(row, offset + 10) orelse "CLEAN");
         const fence = std.fmt.parseInt(i64, res.getOpt(row, offset + 11) orelse "0", 10) catch 0;
         const last_obs = std.fmt.parseInt(i64, res.getOpt(row, offset + 12) orelse "0", 10) catch 0;
         const prov_ver = if (res.getOpt(row, offset + 13)) |s| try alloc.dupe(u8, s) else null;
@@ -1338,7 +1373,7 @@ pub const PostgresStore = struct {
             errdefer if (intent_id) |s| alloc.free(s);
             const run_id = if (res.getOpt(r, 15)) |s| try alloc.dupe(u8, s) else null;
             errdefer if (run_id) |s| alloc.free(s);
-            const op = gs.WalOperation.fromString(res.getOpt(r, 16) orelse "CREATE");
+            const op = try gs.WalOperation.fromString(res.getOpt(r, 16) orelse "CREATE");
             const planned = if (res.getOpt(r, 17)) |s| try alloc.dupe(u8, s) else null;
             errdefer if (planned) |s| alloc.free(s);
             const started = std.fmt.parseInt(i64, res.getOpt(r, 18) orelse "0", 10) catch 0;
@@ -1907,22 +1942,15 @@ pub const PostgresStore = struct {
             defer b.deinit();
             if (!b.isOk()) return error.DatabaseError;
         }
-        errdefer {
-            if (pc.execSimple("ROLLBACK")) |rb_val| {
-                var rb = rb_val;
-                rb.deinit();
-            } else |_| {}
-        }
+        errdefer pc.rollbackQuiet();
 
         const p_from = [_]?[]const u8{from_id};
         {
             var chk = pc.queryParams("SELECT 1 FROM nodes WHERE node_id = $1", &p_from) catch return error.DatabaseError;
             defer chk.deinit();
-            if (!chk.isOk() or chk.numRows() == 0) {
-                if (pc.execSimple("ROLLBACK")) |rb_val| {
-                    var rb = rb_val;
-                    rb.deinit();
-                } else |_| {}
+            if (!chk.isOk()) return error.DatabaseError;
+            if (chk.numRows() == 0) {
+                pc.rollbackQuiet();
                 return false;
             }
         }
@@ -1930,38 +1958,37 @@ pub const PostgresStore = struct {
         {
             var chk_to = pc.queryParams("SELECT live_state_json FROM nodes WHERE node_id = $1", &p_to) catch return error.DatabaseError;
             defer chk_to.deinit();
-            if (chk_to.isOk() and chk_to.numRows() > 0) {
+            if (!chk_to.isOk()) return error.DatabaseError;
+            if (chk_to.numRows() > 0) {
                 if (chk_to.getOpt(0, 0) != null) {
-                    if (pc.execSimple("ROLLBACK")) |rb_val| {
-                        var rb = rb_val;
-                        rb.deinit();
-                    } else |_| {}
+                    pc.rollbackQuiet();
                     return false;
                 }
-                var del_s = pc.queryParams("DELETE FROM nodes WHERE node_id = $1", &p_to) catch return error.DatabaseError;
-                del_s.deinit();
+                try pc.queryChecked("DELETE FROM nodes WHERE node_id = $1", &p_to);
             }
         }
 
         const p_both = [_]?[]const u8{ from_id, to_id };
-        {
-            var r1 = pc.queryParams("UPDATE nodes SET node_id = $2 WHERE node_id = $1", &p_both) catch return error.DatabaseError;
-            defer r1.deinit();
-            if (!r1.isOk()) return error.DatabaseError;
-        }
-        {
-            var r2 = pc.queryParams("DELETE FROM edges WHERE from_node_id = $1 OR to_node_id = $1", &p_from) catch return error.DatabaseError;
-            r2.deinit();
-        }
-        {
-            var r3 = pc.queryParams("UPDATE leases SET node_id = $2 WHERE node_id = $1", &p_both) catch return error.DatabaseError;
-            r3.deinit();
-        }
-        {
-            var c = pc.execSimple("COMMIT") catch return error.DatabaseError;
-            defer c.deinit();
-            if (!c.isOk()) return error.DatabaseError;
-        }
+        try pc.queryChecked("UPDATE nodes SET node_id = $2 WHERE node_id = $1", &p_both);
+        // Preserve dependency edges across node rename (matching SqliteStore UPDATE OR IGNORE semantics).
+        try pc.queryChecked(
+            "INSERT INTO edges(from_node_id, to_node_id, edge_kind, ref_path) " ++
+                "SELECT CASE WHEN from_node_id = $1 THEN $2 ELSE from_node_id END, " ++
+                "       CASE WHEN to_node_id = $1 THEN $2 ELSE to_node_id END, " ++
+                "       edge_kind, ref_path " ++
+                "FROM edges WHERE from_node_id = $1 OR to_node_id = $1 " ++
+                "ON CONFLICT DO NOTHING",
+            &p_both,
+        );
+        try pc.queryChecked("DELETE FROM edges WHERE from_node_id = $1 OR to_node_id = $1", &p_from);
+        try pc.queryChecked(
+            "INSERT INTO leases(node_id, run_id, fencing_token, expires_at) " ++
+                "SELECT $2, run_id, fencing_token, expires_at FROM leases WHERE node_id = $1 " ++
+                "ON CONFLICT (node_id) DO NOTHING",
+            &p_both,
+        );
+        try pc.queryChecked("DELETE FROM leases WHERE node_id = $1", &p_from);
+        try pc.execChecked("COMMIT");
         return true;
     }
 
@@ -2030,7 +2057,7 @@ pub const PostgresStore = struct {
             errdefer alloc.free(run_id);
             const node_id = try alloc.dupe(u8, res.getOpt(r, 2) orelse "");
             errdefer alloc.free(node_id);
-            const op = gs.WalOperation.fromString(res.getOpt(r, 3) orelse "CREATE");
+            const op = try gs.WalOperation.fromString(res.getOpt(r, 3) orelse "CREATE");
             const planned = if (res.getOpt(r, 4)) |s| try alloc.dupe(u8, s) else null;
             errdefer if (planned) |s| alloc.free(s);
             const started = std.fmt.parseInt(i64, res.getOpt(r, 5) orelse "0", 10) catch 0;
@@ -2226,7 +2253,7 @@ test "PostgresStore live integration (gated on SUBSTATE_TEST_PG_URL)" {
     defer store_b.deinit();
 
     // Clean any leftover test rows from prior runs.
-    try pg_a.execAdminSimple("TRUNCATE nodes, edges, wal_intents, leases, idempotency_keys");
+    try pg_a.execAdminSimple("TRUNCATE nodes, edges, wal_intents, leases, idempotency_keys, observer_heartbeats, reconcile_pauses");
 
     const seed_nodes = [_]gs.NodeRecord{
         .{ .node_id = "team-a/vpc", .account_id = "111122223333", .region = "eu-north-1", .provider_key = "aws:1", .type_name = "aws_vpc" },
@@ -2354,4 +2381,10 @@ test "PostgresStore live integration (gated on SUBSTATE_TEST_PG_URL)" {
         defer rc2.deinit();
         try std.testing.expect(rc2.isOk());
     }
+
+    // 8. Backend-agnostic GraphStore contract suite (identical assertions run on SqliteStore):
+    //    verifies moveNode edge preservation, reconcile_pauses, observer heartbeats, and migrateStore parity!
+    try pg_a.execAdminSimple("TRUNCATE nodes, edges, wal_intents, leases, idempotency_keys, observer_heartbeats, reconcile_pauses");
+    const store_contract = @import("../tests/store_contract.zig");
+    try store_contract.runGraphStoreContractSuite(alloc, io, store_a, store_b);
 }
