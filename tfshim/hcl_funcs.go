@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/md5"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"io/fs"
@@ -26,11 +30,13 @@ import (
 	"github.com/hashicorp/go-uuid"
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/ext/tryfunc"
+	"github.com/hashicorp/hcl/v2/ext/typeexpr"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/convert"
 	"github.com/zclconf/go-cty/cty/function"
 	"github.com/zclconf/go-cty/cty/function/stdlib"
+	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
 )
 
@@ -131,6 +137,7 @@ func hclStdFunctions(baseDir string) map[string]function.Function {
 		"ephemeralasnull": ephemeralAsNullFunc(),
 
 		// Type conversions
+		"convert":  typeexpr.ConvertFunc,
 		"tostring": typeConvertFunc(cty.String),
 		"tonumber": typeConvertFunc(cty.Number),
 		"tobool":   typeConvertFunc(cty.Bool),
@@ -138,7 +145,7 @@ func hclStdFunctions(baseDir string) map[string]function.Function {
 		"toset":    collectionConvertFunc("set"),
 		"tomap":    collectionConvertFunc("map"),
 
-		// Hashing, UUID & Base64
+		// Hashing, Crypto, UUID & Base64
 		"base64encode":     base64EncodeFunc(),
 		"base64decode":     base64DecodeFunc(),
 		"base64gzip":       base64GzipFunc(),
@@ -147,7 +154,9 @@ func hclStdFunctions(baseDir string) map[string]function.Function {
 		"textdecodebase64": textDecodeBase64Func(),
 		"base64sha256":     hashFunc("base64sha256"),
 		"base64sha512":     hashFunc("base64sha512"),
+		"bcrypt":           bcryptFunc(),
 		"md5":              hashFunc("md5"),
+		"rsadecrypt":       rsaDecryptFunc(),
 		"sha1":             hashFunc("sha1"),
 		"sha256":           hashFunc("sha256"),
 		"sha512":           hashFunc("sha512"),
@@ -1394,4 +1403,67 @@ func coalesceFunc() function.Function {
 	})
 }
 
+func bcryptFunc() function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{
+			{Name: "str", Type: cty.String},
+		},
+		VarParam: &function.Parameter{
+			Name: "cost",
+			Type: cty.Number,
+		},
+		Type: function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			cost := bcrypt.DefaultCost
+			if len(args) > 2 {
+				return cty.NilVal, fmt.Errorf("bcrypt: expected at most 2 arguments, got %d", len(args))
+			}
+			if len(args) == 2 {
+				c, _ := args[1].AsBigFloat().Int64()
+				cost = int(c)
+			}
+			hash, err := bcrypt.GenerateFromPassword([]byte(args[0].AsString()), cost)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("bcrypt: %w", err)
+			}
+			return cty.StringVal(string(hash)), nil
+		},
+	})
+}
 
+func rsaDecryptFunc() function.Function {
+	return function.New(&function.Spec{
+		Params: []function.Parameter{
+			{Name: "ciphertext", Type: cty.String},
+			{Name: "privatekey", Type: cty.String},
+		},
+		Type: function.StaticReturnType(cty.String),
+		Impl: func(args []cty.Value, _ cty.Type) (cty.Value, error) {
+			cipherBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(args[0].AsString()))
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("rsadecrypt: invalid base64 ciphertext: %w", err)
+			}
+			block, _ := pem.Decode([]byte(args[1].AsString()))
+			if block == nil {
+				return cty.NilVal, fmt.Errorf("rsadecrypt: failed to decode PEM private key")
+			}
+			var privKey *rsa.PrivateKey
+			if k, err1 := x509.ParsePKCS1PrivateKey(block.Bytes); err1 == nil {
+				privKey = k
+			} else if kAny, err2 := x509.ParsePKCS8PrivateKey(block.Bytes); err2 == nil {
+				k, ok := kAny.(*rsa.PrivateKey)
+				if !ok {
+					return cty.NilVal, fmt.Errorf("rsadecrypt: PKCS#8 key is not an RSA private key")
+				}
+				privKey = k
+			} else {
+				return cty.NilVal, fmt.Errorf("rsadecrypt: parse RSA private key: %w", err1)
+			}
+			plain, err := rsa.DecryptPKCS1v15(rand.Reader, privKey, cipherBytes)
+			if err != nil {
+				return cty.NilVal, fmt.Errorf("rsadecrypt: decrypt failed: %w", err)
+			}
+			return cty.StringVal(string(plain)), nil
+		},
+	})
+}

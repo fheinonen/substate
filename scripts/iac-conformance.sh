@@ -105,6 +105,12 @@ EOF
   printf 'alpha-content' > "${STDLIB_DIR}/assets/a.txt"
   printf 'beta-content'  > "${STDLIB_DIR}/assets/sub/b.txt"
 
+  # Generate a throwaway RSA keypair + PKCS#1 v1.5 ciphertext for rsadecrypt parity.
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${STDLIB_DIR}/assets/test.pem" 2>/dev/null
+  printf 'secret-rsa-payload' \
+    | openssl pkeyutl -encrypt -inkey "${STDLIB_DIR}/assets/test.pem" -pkeyopt rsa_padding_mode:pkcs1 \
+    | base64 -w 0 > "${STDLIB_DIR}/assets/cipher.b64"
+
   # OpenTofu-specific stdlib extensions not present in HashiCorp Terraform.
   local TOFU_EXTRAS=""
   if [[ "${ENG}" == "tofu" ]]; then
@@ -167,7 +173,8 @@ locals {
     format_s    = format("%s-%02d", "node", 7)
     urlencode_s = urlencode("a b/c?d=1")
 
-    # Math & collections
+    # Math, collections & type conversion
+    convert_l    = convert(["1", "2", "3"], list(number))
     sum_n        = sum([10, 20, 30])
     min_max      = [min(9, 2, 7), max(9, 2, 7)]
     flatten_l    = flatten([["a", "b"], ["c"]])
@@ -198,9 +205,11 @@ locals {
     cidr_host   = cidrhost("10.0.1.0/24", 12)
     cidr_mask   = cidrnetmask("10.0.1.0/24")
 
-    # Encoding & hashes
+    # Encoding, crypto & hashes
     b64_rt      = base64decode(base64encode("substate"))
     txt_b64_rt  = textdecodebase64(textencodebase64("hello-utf8", "UTF-8"), "UTF-8")
+    bcrypt_ok   = startswith(bcrypt("substate", 4), "\$2a\$04\$")
+    rsa_plain   = rsadecrypt(file("\${path.module}/assets/cipher.b64"), file("\${path.module}/assets/test.pem"))
     md5_s       = md5("substate")
     sha1_s      = sha1("substate")
     sha256_s    = sha256("substate")
@@ -419,7 +428,7 @@ print(f"  PASS: {len(sub_res)} multi-module resources, lifecycle, moved, removed
 PY
 
   # ------------------------------------------------------------------
-  # Check 3: Live Engine Function Catalog Audit
+  # Check 3: Live Engine Function Catalog Audit (100% strict)
   # ------------------------------------------------------------------
   echo ""
   echo "[3/4] Auditing ${ENG} built-in function catalog vs tfshim..."
@@ -440,26 +449,16 @@ eng_funcs = sorted(
 )
 tfshim_funcs = set(json.loads(sys.argv[3]))
 
-# Intentionally deferred niche crypto/type-expr helpers.
-KNOWN_DEFERRED = {
-    "bcrypt", "core::bcrypt",
-    "rsadecrypt", "core::rsadecrypt",
-    "convert", "core::convert",
-}
-
 missing = [f for f in eng_funcs if f not in tfshim_funcs]
-unexpected_missing = [f for f in missing if f not in KNOWN_DEFERRED]
 covered = len(eng_funcs) - len(missing)
 pct = (covered / len(eng_funcs)) * 100.0 if eng_funcs else 100.0
 
 print(f"  Coverage: {covered}/{len(eng_funcs)} ({pct:.1f}%) {eng} built-in functions (incl. core::* aliases)")
 if missing:
-    print(f"  Deferred allowlist ({len(missing)}): {', '.join(missing)}")
-if unexpected_missing:
-    print(f"FAIL ({eng}): New/untracked {eng} stdlib functions detected: {', '.join(unexpected_missing)}", file=sys.stderr)
-    print("  -> Add them to tfshim/hcl_funcs.go (or KNOWN_DEFERRED if intentionally out-of-scope).", file=sys.stderr)
+    print(f"FAIL ({eng}): Missing {eng} stdlib functions: {', '.join(missing)}", file=sys.stderr)
+    print("  -> Add them to tfshim/hcl_funcs.go to restore 100.0% parity.", file=sys.stderr)
     sys.exit(1)
-print(f"  PASS: Zero untracked {eng} built-in functions!")
+print(f"  PASS: 100.0% {eng} built-in function catalog parity!")
 PY
 
   # ------------------------------------------------------------------
