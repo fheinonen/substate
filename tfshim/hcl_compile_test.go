@@ -540,5 +540,3 @@ resource "cloudflare_record" "cdn" {
 		t.Fatalf("expected cross-provider ref to module.west_bucket.aws_s3_bucket.replica.id, got %#v", ref0)
 	}
 }
-
-

@@ -924,4 +924,3 @@ test "resolve $concat interpolated refs and quoted map keys" {
     try std.testing.expect(std.mem.indexOf(u8, resolved, "arn:aws:s3:::demo-app/*") != null);
     try std.testing.expect(std.mem.indexOf(u8, resolved, "platform") != null);
 }
-

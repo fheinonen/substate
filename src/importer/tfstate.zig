@@ -757,4 +757,3 @@ test "multi-provider importTfStates and exportTfState preserve provider keys and
     try std.testing.expect(std.mem.indexOf(u8, exported.json, "registry.opentofu.org/cloudflare/cloudflare") != null);
     try std.testing.expect(std.mem.indexOf(u8, exported.json, "registry.opentofu.org/hashicorp/random") != null);
 }
-

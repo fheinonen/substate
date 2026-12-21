@@ -1183,4 +1183,3 @@ test "ignore_principals suppresses deployer role events while catching human edi
         try std.testing.expectEqual(gs.NodeStatus.DRIFTED, n.status);
     }
 }
-

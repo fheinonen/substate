@@ -209,7 +209,7 @@ pub fn writeMetrics(alloc: Allocator, io: Io, path: []const u8, m: RunMetrics) !
     while (written < line.len) {
         const rc = std.c.write(fd, line.ptr + written, line.len - written);
         if (rc < 0) {
-            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.MetricsWriteFailed;
         }
         if (rc == 0) return error.MetricsWriteFailed;

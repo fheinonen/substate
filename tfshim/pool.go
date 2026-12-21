@@ -64,9 +64,9 @@ type Diagnostic struct {
 }
 
 type UnifiedFunction struct {
-	ParamTypes    []ctyTypeAlias
-	VariadicType  *ctyTypeAlias
-	ReturnType    ctyTypeAlias
+	ParamTypes   []ctyTypeAlias
+	VariadicType *ctyTypeAlias
+	ReturnType   ctyTypeAlias
 }
 
 type ProviderInstance struct {

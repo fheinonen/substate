@@ -55,24 +55,13 @@ jobs:
           path: ~/.local/zig-0.17.1
           key: zig-x86_64-linux-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
 
-      - name: Set up Zig 0.17.1
-        shell: bash
-        run: |
-          set -euo pipefail
-          ZIG_DIR="${HOME}/.local/zig-${ZIG_VERSION}"
-          if [[ ! -x "${ZIG_DIR}/zig" ]]; then
-            TARBALL="/tmp/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o "${TARBALL}"
-            echo "${ZIG_SHA256}  ${TARBALL}" | sha256sum -c -
-            mkdir -p "${ZIG_DIR}"
-            tar -xJf "${TARBALL}" -C "${ZIG_DIR}" --strip-components=1
-            rm -f "${TARBALL}"
-          fi
-          echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
-          "${ZIG_DIR}/zig" version
+      - name: Bootstrap Zig 0.17.1
+        run: ./scripts/verify.sh bootstrap
 
       - name: Build substate and tfshim
-        run: zig build
+        run: |
+          export PATH="${HOME}/.local/zig-${ZIG_VERSION}:${PATH}"
+          zig build
 
       - name: Run ${{ matrix.engine }} differential conformance suite (with live Registry providers)
         run: ./scripts/iac-conformance.sh --engine ${{ matrix.engine }} --with-providers

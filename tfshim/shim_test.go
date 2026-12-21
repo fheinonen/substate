@@ -547,4 +547,3 @@ func TestProviderPoolMaxOpenWithConcurrentDistinctOpens(t *testing.T) {
 		t.Fatalf("expected pool to respect maxOpen=2 across concurrent distinct opens, got %d", openCount)
 	}
 }
-

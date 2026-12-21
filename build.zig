@@ -148,7 +148,7 @@ pub fn build(b: *std.Build) void {
         run_lib_tests.has_side_effects = true;
     }
 
-    const go_tests = b.addSystemCommand(&.{ "go", "test", "-v", "./..." });
+    const go_tests = b.addSystemCommand(&.{ "go", "test", "-race", "-v", "./..." });
     go_tests.setCwd(b.path("tfshim"));
     go_tests.step.dependOn(&install_testprovider.step);
 

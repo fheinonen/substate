@@ -441,7 +441,7 @@ T1="$(now_ms)"
 TOFU_NOOP_PLAN_MS=$((T1 - T0))
 
 T0="$(now_ms)"
-SUB_NOOP_OUT="$("$SUBSTATE_BIN" plan "$IR_V1" --db "$DB_PATH")"
+SUB_NOOP_OUT="$("$SUBSTATE_BIN" plan "$IR_V1" --db "$DB_PATH" --no-refresh)"
 T1="$(now_ms)"
 SUB_NOOP_PLAN_MS=$((T1 - T0))
 echo "$SUB_NOOP_OUT"
@@ -464,14 +464,14 @@ IR_V2="${WORK_DIR}/v2.ir.json"
   --out "$IR_V2"
 
 T0="$(now_ms)"
-SUB_1EDIT_PLAN_OUT="$("$SUBSTATE_BIN" plan "$IR_V2" --db "$DB_PATH")"
+SUB_1EDIT_PLAN_OUT="$("$SUBSTATE_BIN" plan "$IR_V2" --db "$DB_PATH" --no-refresh)"
 T1="$(now_ms)"
 SUB_1EDIT_PLAN_MS=$((T1 - T0))
 echo "$SUB_1EDIT_PLAN_OUT"
 echo "$SUB_1EDIT_PLAN_OUT" | grep -q "504 nodes, 1 mutations, 0 drifted, 1 refreshed"
 
 T0="$(now_ms)"
-SUB_1EDIT_APPLY_OUT="$("$SUBSTATE_BIN" apply "$IR_V2" --db "$DB_PATH" --auto-approve)"
+SUB_1EDIT_APPLY_OUT="$("$SUBSTATE_BIN" apply "$IR_V2" --db "$DB_PATH" --no-refresh --auto-approve)"
 T1="$(now_ms)"
 SUB_1EDIT_APPLY_MS=$((T1 - T0))
 echo "$SUB_1EDIT_APPLY_OUT"
@@ -503,14 +503,14 @@ IR_V3="${WORK_DIR}/v3.ir.json"
   --provider "$PROVIDER_BIN" --account 000000000000 --region us-east-1 --s3-path-style --out "$IR_V3"
 
 T0="$(now_ms)"
-SUB_4EDIT_PLAN_OUT="$("$SUBSTATE_BIN" plan "$IR_V3" --db "$DB_PATH")"
+SUB_4EDIT_PLAN_OUT="$("$SUBSTATE_BIN" plan "$IR_V3" --db "$DB_PATH" --no-refresh)"
 T1="$(now_ms)"
 SUB_4EDIT_PLAN_MS=$((T1 - T0))
 echo "$SUB_4EDIT_PLAN_OUT"
 echo "$SUB_4EDIT_PLAN_OUT" | grep -q "504 nodes, 4 mutations, 0 drifted, 4 refreshed"
 
 T0="$(now_ms)"
-SUB_4EDIT_APPLY_OUT="$("$SUBSTATE_BIN" apply "$IR_V3" --db "$DB_PATH" --auto-approve)"
+SUB_4EDIT_APPLY_OUT="$("$SUBSTATE_BIN" apply "$IR_V3" --db "$DB_PATH" --no-refresh --auto-approve)"
 T1="$(now_ms)"
 SUB_4EDIT_APPLY_MS=$((T1 - T0))
 echo "$SUB_4EDIT_APPLY_OUT"

@@ -306,7 +306,7 @@ T1="$(now_ms)"
 TOFU_NOOP_PLAN_MS=$((T1 - T0))
 
 T0="$(now_ms)"
-SUB_NOOP_OUT="$("$SUBSTATE_BIN" plan "$IR_V1" --db "$DB_PATH")"
+SUB_NOOP_OUT="$("$SUBSTATE_BIN" plan "$IR_V1" --db "$DB_PATH" --no-refresh)"
 T1="$(now_ms)"
 SUB_NOOP_PLAN_MS=$((T1 - T0))
 echo "$SUB_NOOP_OUT"
@@ -330,7 +330,7 @@ IR_V2="${WORK_DIR}/v2.ir.json"
   --out "$IR_V2"
 
 T0="$(now_ms)"
-SUB_EDIT_PLAN_OUT="$("$SUBSTATE_BIN" plan "$IR_V2" --db "$DB_PATH")"
+SUB_EDIT_PLAN_OUT="$("$SUBSTATE_BIN" plan "$IR_V2" --db "$DB_PATH" --no-refresh)"
 T1="$(now_ms)"
 SUB_EDIT_PLAN_MS=$((T1 - T0))
 echo "$SUB_EDIT_PLAN_OUT"
@@ -338,7 +338,7 @@ echo "$SUB_EDIT_PLAN_OUT" | grep -q "1 mutations, 0 drifted, 1 refreshed"
 
 # Apply the 1-resource edit via substate
 T0="$(now_ms)"
-SUB_EDIT_APPLY_OUT="$("$SUBSTATE_BIN" apply "$IR_V2" --db "$DB_PATH" --auto-approve)"
+SUB_EDIT_APPLY_OUT="$("$SUBSTATE_BIN" apply "$IR_V2" --db "$DB_PATH" --no-refresh --auto-approve)"
 T1="$(now_ms)"
 SUB_EDIT_APPLY_MS=$((T1 - T0))
 echo "$SUB_EDIT_APPLY_OUT"

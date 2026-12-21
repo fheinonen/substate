@@ -270,7 +270,7 @@ echo "=== 3. Benchmarking COLD tfshim vs WARM tfshim Unix-socket daemon on 15,12
 
 # A. Cold 1-edit plan (spawns fresh tfshim + fresh terraform-provider-aws v6.75.0)
 T0=$(now_ms)
-COLD_PLAN_OUT="$("$SUBSTATE_BIN" plan --db "$DB_PATH" "$IR_15K_EDIT1")"
+COLD_PLAN_OUT="$("$SUBSTATE_BIN" plan --db "$DB_PATH" --no-refresh "$IR_15K_EDIT1")"
 T1=$(now_ms)
 COLD_PLAN_MS=$((T1 - T0))
 echo "[COLD tfshim] 1-edit plan (15,120 nodes): ${COLD_PLAN_MS} ms"
@@ -278,7 +278,7 @@ echo "  $COLD_PLAN_OUT"
 
 # B. Warm 1-edit plan (connects to warm tfshim Unix socket — ZERO provider cold start!)
 T0=$(now_ms)
-WARM_PLAN_OUT="$("$SUBSTATE_BIN" plan --db "$DB_PATH" --tfshim-socket "$SOCK_PATH" --plan-out "${WORK_DIR}/edit1.plan.json" "$IR_15K_EDIT1")"
+WARM_PLAN_OUT="$("$SUBSTATE_BIN" plan --db "$DB_PATH" --no-refresh --tfshim-socket "$SOCK_PATH" --plan-out "${WORK_DIR}/edit1.plan.json" "$IR_15K_EDIT1")"
 T1=$(now_ms)
 WARM_PLAN_MS=$((T1 - T0))
 echo "[WARM daemon] 1-edit plan (15,120 nodes + SHA-256 receipt): ${WARM_PLAN_MS} ms"
@@ -286,7 +286,7 @@ echo "  $WARM_PLAN_OUT"
 
 # C. Warm 1-edit apply with verified SHA-256 plan receipt!
 T0=$(now_ms)
-WARM_APPLY_OUT="$("$SUBSTATE_BIN" apply --db "$DB_PATH" --tfshim-socket "$SOCK_PATH" --plan-in "${WORK_DIR}/edit1.plan.json" --allow-prefix "eu-north-1/prod/team01/" --max-mutations 1 --max-deletes 0 "$IR_15K_EDIT1")"
+WARM_APPLY_OUT="$("$SUBSTATE_BIN" apply --db "$DB_PATH" --no-refresh --tfshim-socket "$SOCK_PATH" --plan-in "${WORK_DIR}/edit1.plan.json" --allow-prefix "eu-north-1/prod/team01/" --max-mutations 1 --max-deletes 0 "$IR_15K_EDIT1")"
 T1=$(now_ms)
 WARM_APPLY_MS=$((T1 - T0))
 echo "[WARM daemon] 1-edit verified apply (15,120 nodes): ${WARM_APPLY_MS} ms"
@@ -294,7 +294,7 @@ echo "  $WARM_APPLY_OUT"
 
 # D. Second warm 1-edit plan + apply to show steady-state repeatable latency!
 T0=$(now_ms)
-WARM_PLAN2_OUT="$("$SUBSTATE_BIN" plan --db "$DB_PATH" --tfshim-socket "$SOCK_PATH" "$IR_15K_EDIT2")"
+WARM_PLAN2_OUT="$("$SUBSTATE_BIN" plan --db "$DB_PATH" --no-refresh --tfshim-socket "$SOCK_PATH" "$IR_15K_EDIT2")"
 T1=$(now_ms)
 WARM_PLAN2_MS=$((T1 - T0))
 echo "[WARM daemon] 2nd 1-edit plan (15,120 nodes, steady-state): ${WARM_PLAN2_MS} ms"

@@ -46,6 +46,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+PG_IMAGE="${SUBSTATE_PG_IMAGE:-mirror.gcr.io/library/postgres:16-alpine}"
 echo "=== 1. Starting ephemeral PostgreSQL 16 (TLS + SCRAM-SHA-256) on 127.0.0.1:${PG_PORT} ==="
 docker run -d --rm \
   --name "$CONTAINER_NAME" \
@@ -57,7 +58,7 @@ docker run -d --rm \
   -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
   -e POSTGRES_INITDB_ARGS="--auth-host=scram-sha-256" \
   --entrypoint sh \
-  postgres:16-alpine \
+  "$PG_IMAGE" \
   -c 'mkdir -p /tmp/pg_ssl && cp /tls/server.crt /tls/server.key /tmp/pg_ssl/ && chown postgres:postgres /tmp/pg_ssl/server.crt /tmp/pg_ssl/server.key && chmod 600 /tmp/pg_ssl/server.key && exec docker-entrypoint.sh postgres -c ssl=on -c ssl_cert_file=/tmp/pg_ssl/server.crt -c ssl_key_file=/tmp/pg_ssl/server.key' >/dev/null
 
 for _ in $(seq 1 40); do
@@ -82,7 +83,7 @@ done
 [[ -S "$SOCK_PATH" ]]
 
 # Clear tables after Zig integration test before CLI workflow.
-docker exec "$CONTAINER_NAME" psql -U substate -d substate -c "TRUNCATE nodes, edges, wal_intents, leases, idempotency_keys;" >/dev/null
+docker exec "$CONTAINER_NAME" psql -U substate -d substate -c "TRUNCATE nodes, edges, wal_intents, leases, idempotency_keys, observer_heartbeats, reconcile_pauses;" >/dev/null
 
 SUBSTATE="${REPO_ROOT}/zig-out/bin/substate"
 TESTPROV="${REPO_ROOT}/zig-out/bin/testprovider"
@@ -152,8 +153,12 @@ echo "OK: tampered --plan-in receipt rejected before mutation."
 "$SUBSTATE" apply --db "$PG_URL" --tfshim-socket "$SOCK_PATH" --plan-in "$RECEIPT" "${WORK_DIR}/ir-v1.json"
 "$SUBSTATE" status --db "$PG_URL"
 
-# Zero-diff plan
-PLAN_ZERO="$("$SUBSTATE" plan --db "$PG_URL" --tfshim-socket "$SOCK_PATH" "${WORK_DIR}/ir-v1.json")"
+# Zero-diff plan (default live-refresh without observer refreshes all 4; --no-refresh hits 0-refreshed fast-path)
+PLAN_LIVE="$("$SUBSTATE" plan --db "$PG_URL" --tfshim-socket "$SOCK_PATH" "${WORK_DIR}/ir-v1.json")"
+echo "$PLAN_LIVE"
+grep -q "0 mutations, 0 drifted, 4 refreshed" <<<"$PLAN_LIVE"
+
+PLAN_ZERO="$("$SUBSTATE" plan --db "$PG_URL" --tfshim-socket "$SOCK_PATH" --no-refresh "${WORK_DIR}/ir-v1.json")"
 echo "$PLAN_ZERO"
 grep -q "0 mutations, 0 drifted, 0 refreshed" <<<"$PLAN_ZERO"
 
@@ -165,10 +170,15 @@ sed 's/"team": "b"/"team": "b-v2"/' "${WORK_DIR}/ir-v1.json" > "${WORK_DIR}/ir-t
 PID_A=$!
 "$SUBSTATE" apply --db "$PG_URL" --tfshim-socket "$SOCK_PATH" --allow-prefix "team-b/" --run-id "pg-parallel-b" "${WORK_DIR}/ir-team-b.json" > "${WORK_DIR}/out-b.log" 2>&1 &
 PID_B=$!
-wait "$PID_A"
-wait "$PID_B"
+RC_A=0
+RC_B=0
+wait "$PID_A" || RC_A=$?
+wait "$PID_B" || RC_B=$?
+echo "--- out-a.log (rc=${RC_A}) ---"
 cat "${WORK_DIR}/out-a.log"
+echo "--- out-b.log (rc=${RC_B}) ---"
 cat "${WORK_DIR}/out-b.log"
+[[ "$RC_A" -eq 0 && "$RC_B" -eq 0 ]]
 grep -q "updated=1" "${WORK_DIR}/out-a.log"
 grep -q "updated=1" "${WORK_DIR}/out-b.log"
 

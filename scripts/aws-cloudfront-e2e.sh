@@ -173,7 +173,7 @@ DIST_DOMAIN="$(jq -r '.DomainName' <<< "$DIST_JSON")"
 [[ "$(jq -r '.Status' <<< "$DIST_JSON")" == "Deployed" ]]
 
 EDGE_BODY=""
-for attempt in 1 2 3 4 5; do
+for _ in 1 2 3 4 5; do
   EDGE_BODY="$(curl -fsSL "https://${DIST_DOMAIN}/index.html" 2>/dev/null || true)"
   if [[ "$EDGE_BODY" == "hello-from-substate-cloudfront-${SUFFIX}" ]]; then
     break

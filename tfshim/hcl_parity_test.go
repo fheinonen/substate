@@ -603,4 +603,3 @@ resource "aws_s3_bucket" "b" {
 		t.Fatalf("expected actionable Unsupported argument + SUBSTATE_HCL_COMPILER hint, got: %v", err)
 	}
 }
-

@@ -7,6 +7,7 @@ on:
 
 jobs:
   build-and-test:
+    name: Lint, Build & Unit/Integration Tests
     runs-on: ubuntu-latest
     env:
       ZIG_VERSION: '0.17.1'
@@ -27,21 +28,39 @@ jobs:
           path: ~/.local/zig-0.17.1
           key: zig-x86_64-linux-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
 
-      - name: Set up Zig 0.17.1
-        shell: bash
-        run: |
-          set -euo pipefail
-          ZIG_DIR="${HOME}/.local/zig-${ZIG_VERSION}"
-          if [[ ! -x "${ZIG_DIR}/zig" ]]; then
-            TARBALL="/tmp/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
-            curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" -o "${TARBALL}"
-            echo "${ZIG_SHA256}  ${TARBALL}" | sha256sum -c -
-            mkdir -p "${ZIG_DIR}"
-            tar -xJf "${TARBALL}" -C "${ZIG_DIR}" --strip-components=1
-            rm -f "${TARBALL}"
-          fi
-          echo "${ZIG_DIR}" >> "${GITHUB_PATH}"
-          "${ZIG_DIR}/zig" version
+      - name: Bootstrap Zig 0.17.1
+        run: ./scripts/verify.sh bootstrap
 
-      - name: Build and run full test suite (x86_64-linux)
-        run: zig build test --summary all
+      - name: Run static checks, formatting, shellcheck, and AWS guardrails
+        run: ./scripts/verify.sh lint
+
+      - name: Build and run full test suite with Go -race (x86_64-linux)
+        run: ./scripts/verify.sh fast
+
+  postgres-store-parity:
+    name: PostgreSQL 16 GraphStore Parity & Resilience E2E
+    runs-on: ubuntu-latest
+    env:
+      ZIG_VERSION: '0.17.1'
+      ZIG_SHA256: '3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go 1.26
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: tfshim/go.sum
+
+      - name: Cache Zig 0.17.1
+        id: zig-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/zig-0.17.1
+          key: zig-x86_64-linux-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+
+      - name: Bootstrap Zig 0.17.1
+        run: ./scripts/verify.sh bootstrap
+
+      - name: Run PostgreSQL 16 TLS/SCRAM contract tests & Resilience E2E
+        run: ./scripts/verify.sh store-parity

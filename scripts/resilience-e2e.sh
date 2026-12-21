@@ -43,6 +43,7 @@ zig build
 SUBSTATE="${REPO_ROOT}/zig-out/bin/substate"
 TESTPROV="${REPO_ROOT}/zig-out/bin/testprovider"
 
+PG_IMAGE="${SUBSTATE_PG_IMAGE:-mirror.gcr.io/library/postgres:16-alpine}"
 docker run -d --rm \
   --name "$CONTAINER_NAME" \
   -p "127.0.0.1:${PG_PORT}:5432" \
@@ -51,7 +52,7 @@ docker run -d --rm \
   -e POSTGRES_DB=substate \
   -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
   -e POSTGRES_INITDB_ARGS="--auth-host=scram-sha-256" \
-  postgres:16-alpine >/dev/null
+  "$PG_IMAGE" >/dev/null
 
 for _ in $(seq 1 40); do
   if docker exec "$CONTAINER_NAME" pg_isready -h 127.0.0.1 -p 5432 -U substate -d substate >/dev/null 2>&1; then
@@ -158,7 +159,7 @@ grep -q '"replayed":true' "${WORK_DIR}/sli.jsonl"
 ROLLBACK_STATUS="$("$SUBSTATE" status --db "${WORK_DIR}/rollback.db")"
 grep -q "6 nodes" <<<"$ROLLBACK_STATUS"
 
-PLAN_PG="$("$SUBSTATE" plan --db "$PG_URL" --tfshim-socket "$SOCK_PATH" --metrics-out "${WORK_DIR}/plan.prom" "${WORK_DIR}/ir-v2.json")"
+PLAN_PG="$("$SUBSTATE" plan --db "$PG_URL" --tfshim-socket "$SOCK_PATH" --no-refresh --metrics-out "${WORK_DIR}/plan.prom" "${WORK_DIR}/ir-v2.json")"
 echo "$PLAN_PG"
 grep -q "6 nodes, 0 mutations, 0 drifted, 0 refreshed" <<<"$PLAN_PG"
 grep -q 'substate_run_success{command="plan",outcome="success"} 1' "${WORK_DIR}/plan.prom"

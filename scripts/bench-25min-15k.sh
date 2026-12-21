@@ -593,7 +593,7 @@ echo "import-tfstate (15,120 resources): ${SUB_IMPORT_MS} ms"
 
 echo "=== 4. Benchmark B — Zero-Change Plan (0/15,120 dirty) ==="
 T0="$(now_ms)"
-SUB_NOOP_OUT="$("$SUBSTATE_BIN" plan "$IR_15K" --db "$DB_PATH")"
+SUB_NOOP_OUT="$("$SUBSTATE_BIN" plan "$IR_15K" --db "$DB_PATH" --no-refresh)"
 T1="$(now_ms)"
 SUB_NOOP_MS=$((T1 - T0))
 echo "$SUB_NOOP_OUT"
@@ -612,14 +612,14 @@ json.dump(d, open(sys.argv[2], "w"), separators=(",", ":"))
 PYEOF
 
 T0="$(now_ms)"
-SUB_1P_OUT="$("$SUBSTATE_BIN" plan "$IR_1EDIT" --db "$DB_PATH")"
+SUB_1P_OUT="$("$SUBSTATE_BIN" plan "$IR_1EDIT" --db "$DB_PATH" --no-refresh)"
 T1="$(now_ms)"
 SUB_1P_MS=$((T1 - T0))
 echo "$SUB_1P_OUT"
 echo "$SUB_1P_OUT" | grep -q "15120 nodes, 1 mutations, 0 drifted, 1 refreshed"
 
 T0="$(now_ms)"
-SUB_1A_OUT="$("$SUBSTATE_BIN" apply "$IR_1EDIT" --db "$DB_PATH" --auto-approve)"
+SUB_1A_OUT="$("$SUBSTATE_BIN" apply "$IR_1EDIT" --db "$DB_PATH" --no-refresh --auto-approve)"
 T1="$(now_ms)"
 SUB_1A_MS=$((T1 - T0))
 echo "$SUB_1A_OUT"
@@ -644,14 +644,14 @@ json.dump(d, open(sys.argv[2], "w"), separators=(",", ":"))
 PYEOF
 
 T0="$(now_ms)"
-SUB_4P_OUT="$("$SUBSTATE_BIN" plan "$IR_4EDIT" --db "$DB_PATH")"
+SUB_4P_OUT="$("$SUBSTATE_BIN" plan "$IR_4EDIT" --db "$DB_PATH" --no-refresh)"
 T1="$(now_ms)"
 SUB_4P_MS=$((T1 - T0))
 echo "$SUB_4P_OUT"
 echo "$SUB_4P_OUT" | grep -q "15120 nodes, 4 mutations, 0 drifted, 4 refreshed"
 
 T0="$(now_ms)"
-SUB_4A_OUT="$("$SUBSTATE_BIN" apply "$IR_4EDIT" --db "$DB_PATH" --auto-approve)"
+SUB_4A_OUT="$("$SUBSTATE_BIN" apply "$IR_4EDIT" --db "$DB_PATH" --no-refresh --auto-approve)"
 T1="$(now_ms)"
 SUB_4A_MS=$((T1 - T0))
 echo "$SUB_4A_OUT"
