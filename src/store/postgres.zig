@@ -2387,4 +2387,9 @@ test "PostgresStore live integration (gated on SUBSTATE_TEST_PG_URL)" {
     try pg_a.execAdminSimple("TRUNCATE nodes, edges, wal_intents, leases, idempotency_keys, observer_heartbeats, reconcile_pauses");
     const store_contract = @import("../tests/store_contract.zig");
     try store_contract.runGraphStoreContractSuite(alloc, io, store_a, store_b);
+
+    // 9. Stateful TLA+-mirrored WAL/lease/fencing/idempotency property fuzzer against live PostgreSQL 16!
+    try pg_a.execAdminSimple("TRUNCATE nodes, edges, wal_intents, leases, idempotency_keys, observer_heartbeats, reconcile_pauses");
+    const prop_wal = @import("../tests/prop_wal_lease.zig");
+    try prop_wal.runWalLeasePropertyFuzzer(alloc, store_a, store_b, 0x50B57A7E, 100);
 }

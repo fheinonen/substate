@@ -20,6 +20,7 @@ pub const tfstate = @import("importer/tfstate.zig");
 pub const opentofu = @import("registry/opentofu.zig");
 pub const verification_gates = @import("tests/verification_gates.zig");
 pub const store_contract = @import("tests/store_contract.zig");
+pub const prop_wal_lease = @import("tests/prop_wal_lease.zig");
 
 pub fn sqliteVersion() []const u8 {
     return std.mem.span(sqlite3.sqlite3_libversion());
@@ -45,4 +46,5 @@ test {
     _ = opentofu;
     _ = verification_gates;
     _ = store_contract;
+    _ = prop_wal_lease;
 }
