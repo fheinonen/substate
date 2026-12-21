@@ -113,9 +113,10 @@ The Zig engine consumes a deterministic, versioned JSON graph (`src/ir/graph_ir.
 ```
 
 Key mechanics:
-- **Schema-Free Multi-Provider HCL2 Compiler (`tfshim/hcl_compile.go`)**: Built on `github.com/hashicorp/hcl/v2` and `github.com/zclconf/go-cty/cty/function/stdlib`. Evaluates multi-file `.tf`/`.tf.json`, `terraform { required_providers }`, `provider` blocks with `alias`, child-module `providers = { ... }` forwarding, per-resource `provider` routing / type-prefix inference, `terraform.tfvars` / `*.auto.tfvars`, `TF_VAR_*`, `--var`, `--var-file`, `locals`, recursive `module` blocks (local paths + `.terraform/modules/modules.json`), `count`, `for_each`, `dynamic` blocks, `depends_on`, and cross-module outputs **without hardcoding any provider schemas** — `tfshim/codec.go` automatically coerces 1-element nested block arrays to `cty.Object` when a provider schema declares `NestingSingle`/`NestingGroup`, and `injectRefProxies` dynamically synthesizes `$ref` proxy trees directly from HCL AST traversals.
-- **Dependency Extraction & `$concat`**: `parseGraphIR` scans every node's `config` for direct `{"$ref": "<from_node_id>", "attr": "<path>"}` references (supporting dotted paths, list indices `roots[0].id`, and quoted map keys `tags["Owner"]`), interpolated `{"$concat": [...]}` strings (used for `"${aws_s3_bucket.app.arn}/*"` and `jsonencode(...)` policies containing live resource refs), and explicit `depends_on` arrays.
-- **`$unknown` Propagation**: During planning, if an upstream node's referenced attribute is not yet known (e.g., `CREATE` or `ForceNew` `REPLACE`), both `$ref` and any enclosing `$concat` resolve to `{"$unknown": true}`. `tfshim` translates this sentinel into a genuine `tftypes.UnknownValue` so providers accurately compute cascading `requires_replace` plans.
+- **Schema-Free Multi-Provider HCL2 Compiler (`tfshim/hcl_compile.go`, `hcl_extras.go`, `hcl_funcs.go`, `hcl_modules.go`, `hcl_eval.go`)**: Built on `github.com/hashicorp/hcl/v2` and `github.com/zclconf/go-cty/cty/function/stdlib`. Evaluates multi-file `.tf`/`.tf.json`, `override.tf`/`*_override.tf` block merging, `.terraform.lock.hcl` version pinning, `terraform { required_providers }`, `provider` blocks with `alias`, child-module `providers = { ... }` forwarding, per-resource `provider` routing / type-prefix inference, `variable` type constraints + `optional(type, default)` + `nullable` + `sensitive` + `validation` blocks, `terraform.tfvars` / `*.auto.tfvars`, `TF_VAR_*`, `--var`, `--var-file`, `locals`, recursive `module` blocks (local paths, `.terraform/modules/modules.json`, and built-in remote fetching from OpenTofu Registry / Git URLs / `github.com/...` + `//subdir` cached under `.substate/modules/`), `count`, `for_each`, `dynamic` blocks, `depends_on`, cross-module outputs, and full OpenTofu HCL stdlib (`templatefile`, `templatestring`, `yamldecode`/`yamlencode`, `fileset`, `file*` hashes, `cidrsubnets`, `uuid`/`uuidv5`, `timestamp`/`plantimestamp`/`timecmp`, `sensitive`/`nonsensitive`/`issensitive`, `sum`/`index`/`transpose`/`matchkeys`, `urlencode`/`urldecode`, string+collection `length()`) **without hardcoding any provider schemas** — `tfshim/codec.go` automatically coerces 1-element nested block arrays to `cty.Object` when a provider schema declares `NestingSingle`/`NestingGroup`, and `injectRefProxies` dynamically synthesizes `$ref` proxy trees directly from HCL AST traversals.
+- **Two-Phase Data-Backed Expansion**: When `count`, `for_each`, or `locals` depend on a `data.*` source (e.g., `data.aws_availability_zones.available.names`), `substate` seeds Pass 1 with cached `data.*` states from `GraphStore` (`--data-states`). Any unresolved `data.*` sources are emitted in `needs_data`, read live via `ProviderManager` + `data.read`, and passed into Pass 2 so dynamic counts/loops expand cleanly without a monolithic refresh.
+- **Dependency Extraction, `$concat`, and Deferred `$hcl_expr`**: `parseGraphIR` scans every node's `config` for direct `{"$ref": "<from_node_id>", "attr": "<path>"}` references, interpolated `{"$concat": [...]}` strings, and deferred `{"$hcl_expr": "...", "refs": {...}, "locals": {...}}` expressions (automatically captured whenever HCL transforms live upstream refs via `for` loops, splats, conditionals, `merge`/`flatten`/`upper`/`cidrsubnet`, or `provider::*` functions). Unchanged `CLEAN` nodes incur **zero** `hcl.eval` overhead; dirty/drifted nodes evaluate `$hcl_expr` at plan/apply time via `tfshim`'s `hcl.eval` RPC with full `$unknown` propagation.
+- **Lifecycle, Refactoring, Checks, Provider Functions & Ephemeral Resources**: Supports `lifecycle` (`prevent_destroy`, `create_before_destroy`, `ignore_changes`, `replace_triggered_by`, `precondition`, `postcondition`), non-fatal `check { assert {} }` blocks, `moved` (atomic `store.moveNode`), `import` (live read & adopt without recreate), `removed { lifecycle { destroy = false } }` (`FORGET` via `store.forgetNode`), `provider::<ns>::<fn>(...)` calls (`provider.call_function` on v5 & v6), and `ephemeral` resources (`ephemeral.open` / `defer ephemeral.close` in memory with **zero persistence** to `GraphStore`).
 - **Zero-Rewrite, Invisible-IR UX**: Users do not hand-edit or commit `.ir.json` files. Passing an HCL directory (`substate plan ./infra`), a `.tf` file, or a `.pkl` entrypoint compiles to Graph IR v1 JSON in memory (defaulting to `tfshim --compile-hcl`, with `$SUBSTATE_HCL_COMPILER=scripts/tofu-to-ir.py` available as an opt-in fallback). `substate import-tfstate` and `substate export-tfstate` preserve multi-provider keys and aliases losslessly across `.tfstate` v4 round-trips.
 
 ---
@@ -211,10 +212,12 @@ sequenceDiagram
 
 `substate` talks to Terraform providers through a thin Go bridge (`tfshim/main.go`, `pool.go`, `codec.go`) using line-delimited, request-ID-multiplexed JSON-RPC 2.0:
 
-- **6 core RPC methods** (+ `schema.export_pkl`):
-  - `provider.open`, `provider.close`
+- **10 core RPC methods** (+ `schema.export_pkl`):
+  - `provider.open`, `provider.close`, `provider.call_function`
   - `resource.read`, `resource.plan`, `resource.apply`
   - `data.read`
+  - `ephemeral.open`, `ephemeral.close`
+  - `hcl.eval` (deferred `$hcl_expr` evaluation with live upstream states & `provider::*` functions)
 - **Two transport modes**:
   - **Ephemeral stdio**: `substate` spawns `tfshim` as a child process for standalone CLI runs.
   - **Warm Unix-socket daemon** (`tfshim --listen /path/to/tfshim.sock`): Keeps provider processes warm across runs, eliminating the ~2s AWS provider cold-start penalty. Supports LRU eviction (`SUBSTATE_MAX_OPEN_PROVIDERS`), per-key singleflight opens, dead-provider detection & respawn, bounded RPC timeouts, and safe in-flight RPC draining before shutdown.
@@ -248,17 +251,18 @@ Drift detection is decoupled from CI plans so plans stay fast without blinding o
 substate/
 ├── build.zig                      # Zig 0.17.1 build graph: SQLite3 + libpq translate-c + Go tfshim build
 ├── src/
-│   ├── main.zig                   # CLI entrypoint, flags, signal handlers, command dispatch
-│   ├── ir/graph_ir.zig            # Graph IR v1 parser, $ref resolver, $unknown propagation
+│   ├── main.zig                   # CLI entrypoint, two-phase HCL compile, signal handlers, dispatch
+│   ├── ir/graph_ir.zig            # Graph IR v1 parser, $ref/$hcl_expr edges, ignore_changes, $unknown
 │   ├── store/
-│   │   ├── graph_store.zig        # Backend-agnostic GraphStore VTable & record types
+│   │   ├── graph_store.zig        # Backend-agnostic GraphStore VTable (incl. moveNode / forgetNode)
 │   │   ├── sqlite.zig             # SQLite3 WAL backend (recursive CTE locks, batched queries)
 │   │   ├── postgres.zig           # PostgreSQL C libpq backend (TLS, pooled conns, SERIALIZABLE CTE)
 │   │   └── migrate.zig            # One-shot store migration + bit-for-bit SHA-256 parity verifier
 │   ├── engine/
 │   │   ├── dag.zig                # Topological sort, cycle detection, parallel wave grouping
-│   │   ├── planner.zig            # Local fast-path DAG planner, policy enforcement, plan receipts
-│   │   ├── executor.zig           # Fenced WAL executor, startup reconciliation, heartbeat thread
+│   │   ├── hcl_runtime.zig        # Deferred $hcl_expr resolution, condition eval, ephemeral lifecycle
+│   │   ├── planner.zig            # Local fast-path DAG planner, lifecycle/refactor/check, receipts
+│   │   ├── executor.zig           # Fenced WAL executor, CBD post-replace destroy, FORGET, heartbeat
 │   │   ├── scheduler.zig          # Adaptive per-(account, service) token-bucket scheduler
 │   │   ├── resilience.zig         # Idempotency fingerprints, staged rollout waves, Chaos Monkey
 │   │   ├── observer.zig           # CloudTrail/SQS drift consumer, sweeps, ReadSingleflight
@@ -268,15 +272,20 @@ substate/
 │   ├── shim/client.zig            # Multiplexed Zig JSON-RPC client (stdio + Unix socket + timeouts)
 │   ├── importer/tfstate.zig       # Terraform v4 import-tfstate & export-tfstate rollback bridge
 │   ├── registry/opentofu.zig      # OpenTofu Registry provider downloader + SHA-256 verifier
-│   └── tests/verification_gates.zig # Automated chaos, zombie-writer, parity, throttle & SIGKILL gates
+│   └── tests/verification_gates.zig # Automated chaos, zombie-writer, parity, HCL Tier 1-3 & SIGKILL gates
 ├── tfshim/
-│   ├── main.go                    # JSON-RPC stdio / --listen Unix-socket server
-│   ├── pool.go                    # LRU ProviderPool, v5/v6 gRPC clients, singleflight & drain
+│   ├── main.go                    # JSON-RPC stdio / --listen Unix-socket server & --compile-hcl CLI
+│   ├── pool.go                    # LRU ProviderPool, v5/v6 gRPC clients, functions & ephemeral RPCs
 │   ├── codec.go                   # Schema-guided JSON <-> cty/MessagePack codec ($unknown, blocks)
+│   ├── hcl_compile.go             # Native schema-free HCL2 -> Graph IR v1 compiler
+│   ├── hcl_extras.go              # Lockfile, overrides, variable constraints/validation, lifecycle/refactor
+│   ├── hcl_funcs.go               # OpenTofu HCL stdlib (templatefile, yaml, fileset, hashes, cidr, etc.)
+│   ├── hcl_modules.go             # Built-in remote module fetcher (OpenTofu Registry, Git, //subdir)
+│   ├── hcl_eval.go                # Deferred $hcl_expr capture & runtime hcl.eval + provider::* calls
 │   ├── schema_pkl.go              # Offline provider schema -> typed Pkl class generator
-│   └── cmd/testprovider/main.go   # Dual-protocol v5/v6 mock provider with atomic cloud DB
+│   └── cmd/testprovider/main.go   # Dual-protocol v5/v6 mock provider (resources, data, ephemeral, funcs)
 └── scripts/
-    ├── tofu-to-ir.py              # Read-only HCL/module compiler -> Graph IR v1 JSON
+    ├── tofu-to-ir.py              # Read-only HCL/module compiler -> Graph IR v1 JSON (opt-in fallback)
     ├── postgres-e2e.sh            # Live PostgreSQL 16 TLS verify-full + CLI E2E suite
     └── resilience-e2e.sh          # Idempotency, rollout, Chaos Monkey, migrate & rollback E2E
 ```

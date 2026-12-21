@@ -328,6 +328,8 @@ pub const GraphStore = struct {
         setReconcilePause: *const fn (ptr: *anyopaque, prefix: []const u8, reason: []const u8, now_sec: i64, ttl_sec: i64) StoreError!void,
         clearReconcilePause: *const fn (ptr: *anyopaque, prefix: ?[]const u8) StoreError!void,
         listActiveReconcilePauses: *const fn (ptr: *anyopaque, alloc: Allocator, now_sec: i64) StoreError![]ReconcilePauseRecord,
+        moveNode: *const fn (ptr: *anyopaque, from_id: []const u8, to_id: []const u8) StoreError!bool,
+        forgetNode: *const fn (ptr: *anyopaque, node_id: []const u8) StoreError!void,
     };
 
     pub fn deinit(self: GraphStore) void {
@@ -541,5 +543,13 @@ pub const GraphStore = struct {
 
     pub fn listActiveReconcilePauses(self: GraphStore, alloc: Allocator, now_sec: i64) StoreError![]ReconcilePauseRecord {
         return self.vtable.listActiveReconcilePauses(self.ptr, alloc, now_sec);
+    }
+
+    pub fn moveNode(self: GraphStore, from_id: []const u8, to_id: []const u8) StoreError!bool {
+        return self.vtable.moveNode(self.ptr, from_id, to_id);
+    }
+
+    pub fn forgetNode(self: GraphStore, node_id: []const u8) StoreError!void {
+        return self.vtable.forgetNode(self.ptr, node_id);
     }
 };

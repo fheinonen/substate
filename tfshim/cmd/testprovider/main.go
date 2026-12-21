@@ -257,6 +257,27 @@ var externalEchoDataAttrs = []attrDef{
 	{name: "output", ty: tftypes.String, computed: true},
 }
 
+var azDataAttrs = []attrDef{
+	{name: "id", ty: tftypes.String, computed: true},
+	{name: "state", ty: tftypes.String, optional: true},
+	{name: "names", ty: tftypes.List{ElementType: tftypes.String}, computed: true},
+}
+
+var ephemeralTokenAttrs = []attrDef{
+	{name: "scope", ty: tftypes.String, required: true},
+	{name: "token", ty: tftypes.String, computed: true},
+}
+
+var arnParseReturnType = tftypes.Object{
+	AttributeTypes: map[string]tftypes.Type{
+		"partition":  tftypes.String,
+		"service":    tftypes.String,
+		"region":     tftypes.String,
+		"account_id": tftypes.String,
+		"resource":   tftypes.String,
+	},
+}
+
 var providerAttrs = []attrDef{
 	{name: "region", ty: tftypes.String, optional: true},
 	{name: "account_id", ty: tftypes.String, optional: true},
@@ -631,6 +652,8 @@ func dataAttrsForType(typeName string) ([]attrDef, error) {
 		return orgDataAttrs, nil
 	case "external_echo":
 		return externalEchoDataAttrs, nil
+	case "aws_availability_zones":
+		return azDataAttrs, nil
 	default:
 		return nil, fmt.Errorf("unknown data source %s", typeName)
 	}
@@ -666,8 +689,90 @@ func (c *coreBackend) readData(typeName string, cfg tftypes.Value) (tftypes.Valu
 			"input":  tftypes.NewValue(tftypes.String, input),
 			"output": tftypes.NewValue(tftypes.String, "echo:"+input),
 		}), ty, nil
+	case "aws_availability_zones":
+		stateFilter := "available"
+		if cfg.IsKnown() && !cfg.IsNull() {
+			var m map[string]tftypes.Value
+			if err := cfg.As(&m); err == nil {
+				if sv, ok := m["state"]; ok && sv.IsKnown() && !sv.IsNull() {
+					_ = sv.As(&stateFilter)
+				}
+			}
+		}
+		reg := c.defaultRegion
+		if reg == "" {
+			reg = "eu-north-1"
+		}
+		ty := objType(azDataAttrs)
+		return tftypes.NewValue(ty, map[string]tftypes.Value{
+			"id":    tftypes.NewValue(tftypes.String, reg),
+			"state": tftypes.NewValue(tftypes.String, stateFilter),
+			"names": tftypes.NewValue(tftypes.List{ElementType: tftypes.String}, []tftypes.Value{
+				tftypes.NewValue(tftypes.String, reg+"a"),
+				tftypes.NewValue(tftypes.String, reg+"b"),
+			}),
+		}), ty, nil
 	default:
 		return tftypes.Value{}, nil, fmt.Errorf("unknown data source %s", typeName)
+	}
+}
+
+func (c *coreBackend) openEphemeral(typeName string, cfg tftypes.Value) (tftypes.Value, tftypes.Type, []byte, error) {
+	if typeName != "aws_ephemeral_token" {
+		return tftypes.Value{}, nil, nil, fmt.Errorf("unknown ephemeral resource %s", typeName)
+	}
+	scope := "default"
+	if cfg.IsKnown() && !cfg.IsNull() {
+		var m map[string]tftypes.Value
+		if err := cfg.As(&m); err == nil {
+			if sv, ok := m["scope"]; ok && sv.IsKnown() && !sv.IsNull() {
+				_ = sv.As(&scope)
+			}
+		}
+	}
+	ty := objType(ephemeralTokenAttrs)
+	val := tftypes.NewValue(ty, map[string]tftypes.Value{
+		"scope": tftypes.NewValue(tftypes.String, scope),
+		"token": tftypes.NewValue(tftypes.String, "ephemeral-secret-"+scope),
+	})
+	return val, ty, []byte("eph-handle:" + scope), nil
+}
+
+func (c *coreBackend) callFunction(name string, args []tftypes.Value) (tftypes.Value, tftypes.Type, error) {
+	switch name {
+	case "arn_parse":
+		if len(args) != 1 {
+			return tftypes.Value{}, nil, fmt.Errorf("arn_parse expects 1 argument")
+		}
+		var raw string
+		if err := args[0].As(&raw); err != nil {
+			return tftypes.Value{}, nil, err
+		}
+		parts := strings.SplitN(raw, ":", 6)
+		if len(parts) < 6 || parts[0] != "arn" {
+			return tftypes.Value{}, nil, fmt.Errorf("invalid ARN %q", raw)
+		}
+		return tftypes.NewValue(arnParseReturnType, map[string]tftypes.Value{
+			"partition":  tftypes.NewValue(tftypes.String, parts[1]),
+			"service":    tftypes.NewValue(tftypes.String, parts[2]),
+			"region":     tftypes.NewValue(tftypes.String, parts[3]),
+			"account_id": tftypes.NewValue(tftypes.String, parts[4]),
+			"resource":   tftypes.NewValue(tftypes.String, parts[5]),
+		}), arnParseReturnType, nil
+	case "tag_join":
+		if len(args) != 2 {
+			return tftypes.Value{}, nil, fmt.Errorf("tag_join expects 2 arguments")
+		}
+		var a, b string
+		if err := args[0].As(&a); err != nil {
+			return tftypes.Value{}, nil, err
+		}
+		if err := args[1].As(&b); err != nil {
+			return tftypes.Value{}, nil, err
+		}
+		return tftypes.NewValue(tftypes.String, a+"::"+b), tftypes.String, nil
+	default:
+		return tftypes.Value{}, nil, fmt.Errorf("unknown provider function %q", name)
 	}
 }
 
@@ -737,7 +842,18 @@ func (p *providerV6) GetProviderSchema(ctx context.Context, req *tfprotov6.GetPr
 				Version: 0,
 				Block:   &tfprotov6.SchemaBlock{Attributes: v6Attrs(externalEchoDataAttrs)},
 			},
+			"aws_availability_zones": {
+				Version: 0,
+				Block:   &tfprotov6.SchemaBlock{Attributes: v6Attrs(azDataAttrs)},
+			},
 		},
+		EphemeralResourceSchemas: map[string]*tfprotov6.Schema{
+			"aws_ephemeral_token": {
+				Version: 0,
+				Block:   &tfprotov6.SchemaBlock{Attributes: v6Attrs(ephemeralTokenAttrs)},
+			},
+		},
+		Functions: v6FunctionSpecs(),
 	}, nil
 }
 
@@ -935,12 +1051,55 @@ func (p *providerV6) ReadDataSource(ctx context.Context, req *tfprotov6.ReadData
 	return &tfprotov6.ReadDataSourceResponse{State: &dv}, nil
 }
 
+func v6FunctionSpecs() map[string]*tfprotov6.Function {
+	return map[string]*tfprotov6.Function{
+		"arn_parse": {
+			Parameters: []*tfprotov6.FunctionParameter{{Name: "arn", Type: tftypes.String}},
+			Return:     &tfprotov6.FunctionReturn{Type: arnParseReturnType},
+		},
+		"tag_join": {
+			Parameters: []*tfprotov6.FunctionParameter{
+				{Name: "prefix", Type: tftypes.String},
+				{Name: "suffix", Type: tftypes.String},
+			},
+			Return: &tfprotov6.FunctionReturn{Type: tftypes.String},
+		},
+	}
+}
+
 func (p *providerV6) CallFunction(ctx context.Context, req *tfprotov6.CallFunctionRequest) (*tfprotov6.CallFunctionResponse, error) {
-	return &tfprotov6.CallFunctionResponse{}, nil
+	specs := v6FunctionSpecs()
+	spec, ok := specs[req.Name]
+	if !ok {
+		return &tfprotov6.CallFunctionResponse{
+			Error: &tfprotov6.FunctionError{Text: fmt.Sprintf("unknown function %q", req.Name)},
+		}, nil
+	}
+	args := make([]tftypes.Value, len(req.Arguments))
+	for i, dv := range req.Arguments {
+		var pt tftypes.Type = tftypes.DynamicPseudoType
+		if i < len(spec.Parameters) {
+			pt = spec.Parameters[i].Type
+		}
+		v, err := dv.Unmarshal(pt)
+		if err != nil {
+			return &tfprotov6.CallFunctionResponse{Error: &tfprotov6.FunctionError{Text: err.Error()}}, nil
+		}
+		args[i] = v
+	}
+	resVal, resTy, err := p.core.callFunction(req.Name, args)
+	if err != nil {
+		return &tfprotov6.CallFunctionResponse{Error: &tfprotov6.FunctionError{Text: err.Error()}}, nil
+	}
+	dv, err := tfprotov6.NewDynamicValue(resTy, resVal)
+	if err != nil {
+		return nil, err
+	}
+	return &tfprotov6.CallFunctionResponse{Result: &dv}, nil
 }
 
 func (p *providerV6) GetFunctions(ctx context.Context, req *tfprotov6.GetFunctionsRequest) (*tfprotov6.GetFunctionsResponse, error) {
-	return &tfprotov6.GetFunctionsResponse{}, nil
+	return &tfprotov6.GetFunctionsResponse{Functions: v6FunctionSpecs()}, nil
 }
 
 func (p *providerV6) ValidateEphemeralResourceConfig(ctx context.Context, req *tfprotov6.ValidateEphemeralResourceConfigRequest) (*tfprotov6.ValidateEphemeralResourceConfigResponse, error) {
@@ -948,7 +1107,26 @@ func (p *providerV6) ValidateEphemeralResourceConfig(ctx context.Context, req *t
 }
 
 func (p *providerV6) OpenEphemeralResource(ctx context.Context, req *tfprotov6.OpenEphemeralResourceRequest) (*tfprotov6.OpenEphemeralResourceResponse, error) {
-	return &tfprotov6.OpenEphemeralResourceResponse{}, nil
+	var cfg tftypes.Value
+	var err error
+	if req.Config != nil {
+		cfg, err = req.Config.Unmarshal(objType(ephemeralTokenAttrs))
+		if err != nil {
+			return nil, err
+		}
+	}
+	val, ty, priv, err := p.core.openEphemeral(req.TypeName, cfg)
+	if err != nil {
+		return nil, err
+	}
+	dv, err := tfprotov6.NewDynamicValue(ty, val)
+	if err != nil {
+		return nil, err
+	}
+	return &tfprotov6.OpenEphemeralResourceResponse{
+		Result:  &dv,
+		Private: priv,
+	}, nil
 }
 
 func (p *providerV6) RenewEphemeralResource(ctx context.Context, req *tfprotov6.RenewEphemeralResourceRequest) (*tfprotov6.RenewEphemeralResourceResponse, error) {
@@ -986,8 +1164,24 @@ func (p *providerV5) GetMetadata(ctx context.Context, req *tfprotov5.GetMetadata
 	}
 	return &tfprotov5.GetMetadataResponse{
 		Resources:   res,
-		DataSources: []tfprotov5.DataSourceMetadata{{TypeName: "aws_organizations_organization"}},
+		DataSources: []tfprotov5.DataSourceMetadata{{TypeName: "aws_organizations_organization"}, {TypeName: "aws_availability_zones"}},
 	}, nil
+}
+
+func v5FunctionSpecs() map[string]*tfprotov5.Function {
+	return map[string]*tfprotov5.Function{
+		"arn_parse": {
+			Parameters: []*tfprotov5.FunctionParameter{{Name: "arn", Type: tftypes.String}},
+			Return:     &tfprotov5.FunctionReturn{Type: arnParseReturnType},
+		},
+		"tag_join": {
+			Parameters: []*tfprotov5.FunctionParameter{
+				{Name: "prefix", Type: tftypes.String},
+				{Name: "suffix", Type: tftypes.String},
+			},
+			Return: &tfprotov5.FunctionReturn{Type: tftypes.String},
+		},
+	}
 }
 
 func (p *providerV5) GetProviderSchema(ctx context.Context, req *tfprotov5.GetProviderSchemaRequest) (*tfprotov5.GetProviderSchemaResponse, error) {
@@ -1013,7 +1207,18 @@ func (p *providerV5) GetProviderSchema(ctx context.Context, req *tfprotov5.GetPr
 				Version: 0,
 				Block:   &tfprotov5.SchemaBlock{Attributes: v5Attrs(externalEchoDataAttrs)},
 			},
+			"aws_availability_zones": {
+				Version: 0,
+				Block:   &tfprotov5.SchemaBlock{Attributes: v5Attrs(azDataAttrs)},
+			},
 		},
+		EphemeralResourceSchemas: map[string]*tfprotov5.Schema{
+			"aws_ephemeral_token": {
+				Version: 0,
+				Block:   &tfprotov5.SchemaBlock{Attributes: v5Attrs(ephemeralTokenAttrs)},
+			},
+		},
+		Functions: v5FunctionSpecs(),
 	}, nil
 }
 
@@ -1196,11 +1401,38 @@ func (p *providerV5) ReadDataSource(ctx context.Context, req *tfprotov5.ReadData
 }
 
 func (p *providerV5) CallFunction(ctx context.Context, req *tfprotov5.CallFunctionRequest) (*tfprotov5.CallFunctionResponse, error) {
-	return &tfprotov5.CallFunctionResponse{}, nil
+	specs := v5FunctionSpecs()
+	spec, ok := specs[req.Name]
+	if !ok {
+		return &tfprotov5.CallFunctionResponse{
+			Error: &tfprotov5.FunctionError{Text: fmt.Sprintf("unknown function %q", req.Name)},
+		}, nil
+	}
+	args := make([]tftypes.Value, len(req.Arguments))
+	for i, dv := range req.Arguments {
+		var pt tftypes.Type = tftypes.DynamicPseudoType
+		if i < len(spec.Parameters) {
+			pt = spec.Parameters[i].Type
+		}
+		v, err := dv.Unmarshal(pt)
+		if err != nil {
+			return &tfprotov5.CallFunctionResponse{Error: &tfprotov5.FunctionError{Text: err.Error()}}, nil
+		}
+		args[i] = v
+	}
+	resVal, resTy, err := p.core.callFunction(req.Name, args)
+	if err != nil {
+		return &tfprotov5.CallFunctionResponse{Error: &tfprotov5.FunctionError{Text: err.Error()}}, nil
+	}
+	dv, err := tfprotov5.NewDynamicValue(resTy, resVal)
+	if err != nil {
+		return nil, err
+	}
+	return &tfprotov5.CallFunctionResponse{Result: &dv}, nil
 }
 
 func (p *providerV5) GetFunctions(ctx context.Context, req *tfprotov5.GetFunctionsRequest) (*tfprotov5.GetFunctionsResponse, error) {
-	return &tfprotov5.GetFunctionsResponse{}, nil
+	return &tfprotov5.GetFunctionsResponse{Functions: v5FunctionSpecs()}, nil
 }
 
 func (p *providerV5) ValidateEphemeralResourceConfig(ctx context.Context, req *tfprotov5.ValidateEphemeralResourceConfigRequest) (*tfprotov5.ValidateEphemeralResourceConfigResponse, error) {
@@ -1208,7 +1440,26 @@ func (p *providerV5) ValidateEphemeralResourceConfig(ctx context.Context, req *t
 }
 
 func (p *providerV5) OpenEphemeralResource(ctx context.Context, req *tfprotov5.OpenEphemeralResourceRequest) (*tfprotov5.OpenEphemeralResourceResponse, error) {
-	return &tfprotov5.OpenEphemeralResourceResponse{}, nil
+	var cfg tftypes.Value
+	var err error
+	if req.Config != nil {
+		cfg, err = req.Config.Unmarshal(objType(ephemeralTokenAttrs))
+		if err != nil {
+			return nil, err
+		}
+	}
+	val, ty, priv, err := p.core.openEphemeral(req.TypeName, cfg)
+	if err != nil {
+		return nil, err
+	}
+	dv, err := tfprotov5.NewDynamicValue(ty, val)
+	if err != nil {
+		return nil, err
+	}
+	return &tfprotov5.OpenEphemeralResourceResponse{
+		Result:  &dv,
+		Private: priv,
+	}, nil
 }
 
 func (p *providerV5) RenewEphemeralResource(ctx context.Context, req *tfprotov5.RenewEphemeralResourceRequest) (*tfprotov5.RenewEphemeralResourceResponse, error) {

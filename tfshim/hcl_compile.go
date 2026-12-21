@@ -92,6 +92,7 @@ type CompileHCLParams struct {
 	S3PathStyle  bool              `json:"s3_path_style,omitempty"`
 	Vars         map[string]string `json:"vars,omitempty"`
 	VarFiles     []string          `json:"var_files,omitempty"`
+	DataStates   map[string]any    `json:"data_states,omitempty"`
 }
 
 // CompileHCLResult is returned by the `hcl.compile` JSON-RPC method.
@@ -104,6 +105,11 @@ type irDocument struct {
 	IRVersion int                   `json:"ir_version"`
 	Providers map[string]irProvider `json:"providers"`
 	Nodes     []irNode              `json:"nodes"`
+	Moves     []irMove              `json:"moves,omitempty"`
+	Imports   []irImport            `json:"imports,omitempty"`
+	Removed   []irRemoved           `json:"removed,omitempty"`
+	Checks    []irCheck             `json:"checks,omitempty"`
+	NeedsData []string              `json:"needs_data,omitempty"`
 }
 
 type irProvider struct {
@@ -122,6 +128,7 @@ type irNode struct {
 	Type        string         `json:"type"`
 	Config      map[string]any `json:"config"`
 	DependsOn   []string       `json:"depends_on,omitempty"`
+	Lifecycle   *irLifecycle   `json:"lifecycle,omitempty"`
 }
 
 type tfModulesManifest struct {
@@ -149,10 +156,20 @@ type hclCompiler struct {
 	accountID           string
 	region              string
 	manifest            map[string]string // module key -> dir (from .terraform/modules/modules.json)
+	lockVersions        map[string]string // normalized source -> locked version (from .terraform.lock.hcl)
+	dataStates          map[string]any    // pre-resolved data.* node states for two-phase compilation
+	needsData           map[string]bool   // data node IDs required to expand count/for_each
+	fileBytes           map[string][]byte // parsed filename -> raw source bytes (for $hcl_expr extraction)
 	requiredProviders   map[string]requiredProviderSpec
 	configuredProviders map[string]*configuredProviderSpec // provRef ("aws" or "aws.west") -> config
 	usedProviders       map[string]string                  // provRef -> localName
+	currentModDir       string
+	currentProviderMap  map[string]string
 	nodes               []irNode
+	moves               []irMove
+	imports             []irImport
+	removed             []irRemoved
+	checks              []irCheck
 }
 
 type parsedModule struct {
@@ -161,10 +178,15 @@ type parsedModule struct {
 	locals     []*hcl.Block
 	resources  []*hcl.Block
 	datas      []*hcl.Block
+	ephemerals []*hcl.Block
 	modules    []*hcl.Block
 	outputs    []*hcl.Block
 	providers  []*hcl.Block
 	terraforms []*hcl.Block
+	moveds     []*hcl.Block
+	imports    []*hcl.Block
+	removeds   []*hcl.Block
+	checks     []*hcl.Block
 }
 
 type instanceMode int
@@ -184,8 +206,8 @@ type expandedInstance struct {
 }
 
 type blockInventory struct {
-	kind      string // "resource", "data", "module"
-	resType   string // for resource/data
+	kind      string // "resource", "data", "ephemeral", "module"
+	resType   string // for resource/data/ephemeral
 	name      string // local label name
 	block     *hcl.Block
 	mode      instanceMode
@@ -198,17 +220,23 @@ var topLevelSchema = &hcl.BodySchema{
 		{Type: "locals"},
 		{Type: "resource", LabelNames: []string{"type", "name"}},
 		{Type: "data", LabelNames: []string{"type", "name"}},
+		{Type: "ephemeral", LabelNames: []string{"type", "name"}},
 		{Type: "module", LabelNames: []string{"name"}},
 		{Type: "output", LabelNames: []string{"name"}},
 		{Type: "provider", LabelNames: []string{"name"}},
 		{Type: "terraform"},
+		{Type: "moved"},
+		{Type: "import"},
+		{Type: "removed"},
+		{Type: "check", LabelNames: []string{"name"}},
 	},
 }
 
-// CompileHCLDir compiles a Terraform/OpenTofu HCL2 directory (including local & cached
-// modules, locals, variables, count, for_each, dynamic blocks, outputs, and cross-resource
-// $ref dependencies) directly into deterministic substate Graph IR v1 JSON with zero
-// external `tofu`/`terraform` CLI invocations.
+// CompileHCLDir compiles a Terraform/OpenTofu HCL2 directory (including local & remote
+// modules, lockfiles, overrides, variable type constraints/optional defaults/validations,
+// locals, count, for_each, dynamic blocks, lifecycle, moved/import/removed/check blocks,
+// ephemeral resources, deferred $hcl_expr expressions, provider::* functions, and
+// two-phase data-backed expansion) directly into deterministic substate Graph IR v1 JSON.
 func CompileHCLDir(params CompileHCLParams) ([]byte, int, error) {
 	if params.Dir == "" {
 		return nil, 0, fmt.Errorf("hcl compile: dir is required")
@@ -231,6 +259,10 @@ func CompileHCLDir(params CompileHCLParams) ([]byte, int, error) {
 		accountID:           acct,
 		region:              reg,
 		manifest:            loadModulesManifest(absRoot),
+		lockVersions:        loadProviderLockfile(absRoot),
+		dataStates:          params.DataStates,
+		needsData:           make(map[string]bool),
+		fileBytes:           make(map[string][]byte),
 		requiredProviders:   make(map[string]requiredProviderSpec),
 		configuredProviders: make(map[string]*configuredProviderSpec),
 		usedProviders:       make(map[string]string),
@@ -283,6 +315,10 @@ func CompileHCLDir(params CompileHCLParams) ([]byte, int, error) {
 			}
 			version = req.Version
 		}
+		// `.terraform.lock.hcl` pins the exact provider version when present.
+		if lockedVer, ok := c.lockVersions[normalizeProviderSource(source, localName)]; ok && lockedVer != "" {
+			version = lockedVer
+		}
 
 		bin := ""
 		if b, ok := params.ProviderBins[ref]; ok && b != "" {
@@ -316,10 +352,21 @@ func CompileHCLDir(params CompileHCLParams) ([]byte, int, error) {
 		}
 	}
 
+	var needsDataSlice []string
+	for id := range c.needsData {
+		needsDataSlice = append(needsDataSlice, id)
+	}
+	sort.Strings(needsDataSlice)
+
 	doc := irDocument{
 		IRVersion: 1,
 		Providers: irProviders,
 		Nodes:     c.nodes,
+		Moves:     c.moves,
+		Imports:   c.imports,
+		Removed:   c.removed,
+		Checks:    c.checks,
+		NeedsData: needsDataSlice,
 	}
 	if doc.Nodes == nil {
 		doc.Nodes = []irNode{}
@@ -449,62 +496,125 @@ func parseLooseVarString(raw string) cty.Value {
 	return cty.StringVal(raw)
 }
 
-func parseModuleDir(dir string) (*parsedModule, error) {
+func (c *hclCompiler) parseModuleDir(dir string) (*parsedModule, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, fmt.Errorf("read hcl dir %s: %w", dir, err)
 	}
-	var tfFiles []string
+	var regularFiles []string
+	var overrideFiles []string
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		n := e.Name()
-		if strings.HasSuffix(n, ".tf") || strings.HasSuffix(n, ".tf.json") {
-			tfFiles = append(tfFiles, filepath.Join(dir, n))
+		if !strings.HasSuffix(n, ".tf") && !strings.HasSuffix(n, ".tf.json") {
+			continue
+		}
+		full := filepath.Join(dir, n)
+		if isOverrideFile(n) {
+			overrideFiles = append(overrideFiles, full)
+		} else {
+			regularFiles = append(regularFiles, full)
 		}
 	}
-	sort.Strings(tfFiles)
-	if len(tfFiles) == 0 {
+	sort.Strings(regularFiles)
+	sort.Strings(overrideFiles)
+	if len(regularFiles) == 0 && len(overrideFiles) == 0 {
 		return nil, fmt.Errorf("no .tf files found in %s", dir)
 	}
 
 	parser := hclparse.NewParser()
 	pm := &parsedModule{dir: dir}
-	for _, path := range tfFiles {
+	parseFile := func(path string, isOverride bool) error {
+		rawBytes, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return fmt.Errorf("read %s: %w", path, rerr)
+		}
+		c.fileBytes[path] = rawBytes
 		var f *hcl.File
 		var diags hcl.Diagnostics
 		if strings.HasSuffix(path, ".tf.json") {
-			f, diags = parser.ParseJSONFile(path)
+			f, diags = parser.ParseJSON(rawBytes, path)
 		} else {
-			f, diags = parser.ParseHCLFile(path)
+			f, diags = parser.ParseHCL(rawBytes, path)
 		}
 		if diags.HasErrors() {
-			return nil, fmt.Errorf("parse %s: %s", path, diags.Error())
+			return fmt.Errorf("parse %s: %s", path, diags.Error())
 		}
 		content, _, diags := f.Body.PartialContent(topLevelSchema)
 		if diags.HasErrors() {
-			return nil, fmt.Errorf("decode %s: %s", path, diags.Error())
+			return fmt.Errorf("decode %s: %s", path, diags.Error())
 		}
 		for _, blk := range content.Blocks {
 			switch blk.Type {
 			case "variable":
-				pm.variables = append(pm.variables, blk)
+				if isOverride {
+					pm.variables = applyOverrideBlock(pm.variables, blk)
+				} else {
+					pm.variables = append(pm.variables, blk)
+				}
 			case "locals":
 				pm.locals = append(pm.locals, blk)
 			case "resource":
-				pm.resources = append(pm.resources, blk)
+				if isOverride {
+					pm.resources = applyOverrideBlock(pm.resources, blk)
+				} else {
+					pm.resources = append(pm.resources, blk)
+				}
 			case "data":
-				pm.datas = append(pm.datas, blk)
+				if isOverride {
+					pm.datas = applyOverrideBlock(pm.datas, blk)
+				} else {
+					pm.datas = append(pm.datas, blk)
+				}
+			case "ephemeral":
+				if isOverride {
+					pm.ephemerals = applyOverrideBlock(pm.ephemerals, blk)
+				} else {
+					pm.ephemerals = append(pm.ephemerals, blk)
+				}
 			case "module":
-				pm.modules = append(pm.modules, blk)
+				if isOverride {
+					pm.modules = applyOverrideBlock(pm.modules, blk)
+				} else {
+					pm.modules = append(pm.modules, blk)
+				}
 			case "output":
-				pm.outputs = append(pm.outputs, blk)
+				if isOverride {
+					pm.outputs = applyOverrideBlock(pm.outputs, blk)
+				} else {
+					pm.outputs = append(pm.outputs, blk)
+				}
 			case "provider":
-				pm.providers = append(pm.providers, blk)
+				if isOverride {
+					pm.providers = applyOverrideBlock(pm.providers, blk)
+				} else {
+					pm.providers = append(pm.providers, blk)
+				}
 			case "terraform":
 				pm.terraforms = append(pm.terraforms, blk)
+			case "moved":
+				pm.moveds = append(pm.moveds, blk)
+			case "import":
+				pm.imports = append(pm.imports, blk)
+			case "removed":
+				pm.removeds = append(pm.removeds, blk)
+			case "check":
+				pm.checks = append(pm.checks, blk)
 			}
+		}
+		return nil
+	}
+
+	for _, path := range regularFiles {
+		if err := parseFile(path, false); err != nil {
+			return nil, err
+		}
+	}
+	for _, path := range overrideFiles {
+		if err := parseFile(path, true); err != nil {
+			return nil, err
 		}
 	}
 	return pm, nil
@@ -520,7 +630,16 @@ func (c *hclCompiler) compileModule(
 	inputVars map[string]cty.Value,
 	providerMap map[string]string, // child provRef -> root provRef
 ) (map[string]cty.Value, []string, error) {
-	pm, err := parseModuleDir(modDir)
+	prevModDir := c.currentModDir
+	prevProvMap := c.currentProviderMap
+	c.currentModDir = modDir
+	c.currentProviderMap = providerMap
+	defer func() {
+		c.currentModDir = prevModDir
+		c.currentProviderMap = prevProvMap
+	}()
+
+	pm, err := c.parseModuleDir(modDir)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -531,25 +650,16 @@ func (c *hclCompiler) compileModule(
 	cwd, _ := os.Getwd()
 	fns := hclStdFunctions(modDir)
 
-	// 1. Evaluate `variable` blocks using inputVars + defaults.
+	// 1. Evaluate `variable` blocks using inputVars + defaults + type constraints/optional() + validations.
 	varMap := make(map[string]cty.Value, len(pm.variables))
 	varBaseCtx := &hcl.EvalContext{Functions: fns}
 	for _, vb := range pm.variables {
 		vname := vb.Labels[0]
-		if supplied, ok := inputVars[vname]; ok {
-			varMap[vname] = supplied
-			continue
+		vv, err := evalVariableBlock(vb, modAddrPrefix, inputVars, varBaseCtx)
+		if err != nil {
+			return nil, nil, err
 		}
-		attrs, _ := vb.Body.JustAttributes()
-		if defAttr, ok := attrs["default"]; ok {
-			dv, diags := defAttr.Expr.Value(varBaseCtx)
-			if diags.HasErrors() {
-				return nil, nil, fmt.Errorf("module %q variable %q default: %s", modAddrPrefix, vname, diags.Error())
-			}
-			varMap[vname] = dv
-		} else {
-			varMap[vname] = cty.NullVal(cty.DynamicPseudoType)
-		}
+		varMap[vname] = vv
 	}
 
 	pathObj := cty.ObjectVal(map[string]cty.Value{
@@ -560,6 +670,9 @@ func (c *hclCompiler) compileModule(
 	tfObj := cty.ObjectVal(map[string]cty.Value{
 		"workspace": cty.StringVal("default"),
 	})
+
+	// Concrete pre-resolved `data.*` states injected during two-phase compilation.
+	var resolvedDataCty cty.Value = cty.NilVal
 
 	baseVars := func(locals map[string]cty.Value, modules map[string]cty.Value) map[string]cty.Value {
 		m := map[string]cty.Value{
@@ -572,6 +685,9 @@ func (c *hclCompiler) compileModule(
 			m["module"] = cty.ObjectVal(modules)
 		} else {
 			m["module"] = cty.EmptyObjectVal
+		}
+		if resolvedDataCty != cty.NilVal {
+			m["data"] = resolvedDataCty
 		}
 		return m
 	}
@@ -602,10 +718,10 @@ func (c *hclCompiler) compileModule(
 					Functions: fns,
 				}
 				if len(invs) > 0 {
-					injectRefProxies(ctx, invs, []hcl.Expression{expr})
+					injectRefProxies(ctx, invs, []hcl.Expression{expr}, c.dataStates)
 				}
 				v, diags := expr.Value(ctx)
-				if !diags.HasErrors() {
+				if !diags.HasErrors() && !exprNeedsDeferredDueToTransform(expr, v, invs) {
 					resolvedLocals[k] = v
 					progress = true
 				}
@@ -628,22 +744,44 @@ func (c *hclCompiler) compileModule(
 		}
 	}
 
-	// 2. Build instance inventories (single / count / for_each) for resources, datas, and modules.
+	// 2a. Expand `data` inventories FIRST so concrete `dataStates` can drive downstream
+	//     `locals`, `count`, and `for_each` (two-phase data-backed expansion!).
 	var inventories []*blockInventory
+	var dataInventories []*blockInventory
 	preCtx := &hcl.EvalContext{
 		Variables: baseVars(resolvedLocals, nil),
 		Functions: fns,
 	}
+	for _, db := range pm.datas {
+		inv, err := c.expandBlockInventory("data", db.Labels[0], db.Labels[1], db, modAddrPrefix, preCtx, nil, localExprs)
+		if err != nil {
+			return nil, nil, err
+		}
+		inventories = append(inventories, inv)
+		dataInventories = append(dataInventories, inv)
+	}
 
+	// Hydrate any pre-resolved `data.*` states into `resolvedDataCty` and re-evaluate locals.
+	if len(c.dataStates) > 0 && len(dataInventories) > 0 {
+		resolvedDataCty = buildConcreteDataCty(dataInventories, c.dataStates)
+		evalLocalsPass(nil, nil)
+		preCtx = &hcl.EvalContext{
+			Variables: baseVars(resolvedLocals, nil),
+			Functions: fns,
+		}
+	}
+
+	// 2b. Expand `resource`, `ephemeral`, and `module` inventories (recording `needs_data` if a
+	//     `count`/`for_each` depends on an unresolved `data.*` node).
 	for _, rb := range pm.resources {
-		inv, err := expandBlockInventory("resource", rb.Labels[0], rb.Labels[1], rb, modAddrPrefix, preCtx)
+		inv, err := c.expandBlockInventory("resource", rb.Labels[0], rb.Labels[1], rb, modAddrPrefix, preCtx, dataInventories, localExprs)
 		if err != nil {
 			return nil, nil, err
 		}
 		inventories = append(inventories, inv)
 	}
-	for _, db := range pm.datas {
-		inv, err := expandBlockInventory("data", db.Labels[0], db.Labels[1], db, modAddrPrefix, preCtx)
+	for _, eb := range pm.ephemerals {
+		inv, err := c.expandBlockInventory("ephemeral", eb.Labels[0], eb.Labels[1], eb, modAddrPrefix, preCtx, dataInventories, localExprs)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -651,14 +789,14 @@ func (c *hclCompiler) compileModule(
 	}
 	var modInventories []*blockInventory
 	for _, mb := range pm.modules {
-		inv, err := expandBlockInventory("module", "", mb.Labels[0], mb, modAddrPrefix, preCtx)
+		inv, err := c.expandBlockInventory("module", "", mb.Labels[0], mb, modAddrPrefix, preCtx, dataInventories, localExprs)
 		if err != nil {
 			return nil, nil, err
 		}
 		modInventories = append(modInventories, inv)
 	}
 
-	// Pass 2 of `locals` (now that resource/data proxies exist, e.g. locals referencing aws_vpc.this.id).
+	// Pass 2 of `locals` (now that resource/data/ephemeral proxies exist).
 	evalLocalsPass(nil, inventories)
 
 	// 3. Compile child `module` blocks in dependency order (multi-pass so module B can use module A's outputs).
@@ -695,18 +833,22 @@ func (c *hclCompiler) compileModule(
 
 	// Final `locals` pass now that all child `module.*` outputs are also populated.
 	evalLocalsPass(moduleOutputs, inventories)
-	if len(resolvedLocals) < len(localExprs) {
+	if len(resolvedLocals) < len(localExprs) && len(c.needsData) == 0 {
 		for k, expr := range localExprs {
 			if _, ok := resolvedLocals[k]; !ok {
+				// Allow locals that require deferred live-ref evaluation (they are inlined/deferred at use sites).
+				if exprUsesLiveDeps(expr, inventories) || exprCallsProviderFunc(expr) {
+					continue
+				}
 				ctx := &hcl.EvalContext{Variables: baseVars(resolvedLocals, moduleOutputs), Functions: fns}
-				injectRefProxies(ctx, inventories, []hcl.Expression{expr})
+				injectRefProxies(ctx, inventories, []hcl.Expression{expr}, c.dataStates)
 				_, diags := expr.Value(ctx)
 				return nil, nil, fmt.Errorf("module %q local.%s: %s", modAddrPrefix, k, diags.Error())
 			}
 		}
 	}
 
-	// 4. Evaluate all `resource` and `data` instances into Graph IR nodes.
+	// 4. Evaluate all `resource`, `data`, and `ephemeral` instances into Graph IR nodes.
 	for _, inv := range inventories {
 		rawProvRef := extractBlockProviderRef(inv.block.Body)
 		if rawProvRef == "" {
@@ -734,11 +876,32 @@ func (c *hclCompiler) compileModule(
 			}
 
 			allExprs := collectBodyExpressions(inv.block.Body)
-			injectRefProxies(instCtx, inventories, allExprs)
+			injectRefProxies(instCtx, inventories, allExprs, c.dataStates)
 
-			cfgMap, deps, err := evalResourceBody(inv.block.Body, instCtx, inventories, moduleNodeIDs, true)
+			cfgMap, deps, err := c.evalResourceBody(inv.block.Body, instCtx, inventories, moduleNodeIDs, inst.fullAddr, true)
 			if err != nil {
 				return nil, nil, fmt.Errorf("%s: %w", inst.fullAddr, err)
+			}
+
+			var lc *irLifecycle
+			if inv.kind == "resource" || inv.kind == "data" {
+				lc, err = c.parseResourceLifecycle(inv.block.Body, instCtx, modAddrPrefix, inst.fullAddr, inventories)
+				if err != nil {
+					return nil, nil, fmt.Errorf("%s: %w", inst.fullAddr, err)
+				}
+				if lc != nil && len(lc.ReplaceTriggeredBy) > 0 {
+					depSet := make(map[string]bool, len(deps))
+					for _, d := range deps {
+						depSet[d] = true
+					}
+					for _, trig := range lc.ReplaceTriggeredBy {
+						if !depSet[trig] {
+							deps = append(deps, trig)
+							depSet[trig] = true
+						}
+					}
+					sort.Strings(deps)
+				}
 			}
 
 			nodeRegion := c.region
@@ -751,9 +914,9 @@ func (c *hclCompiler) compileModule(
 				nodeRegion = rVal
 			}
 
-			kind := "resource"
-			if inv.kind == "data" {
-				kind = "data"
+			kind := inv.kind
+			if kind == "" {
+				kind = "resource"
 			}
 			node := irNode{
 				ID:          inst.fullAddr,
@@ -764,21 +927,43 @@ func (c *hclCompiler) compileModule(
 				Type:        inv.resType,
 				Config:      cfgMap,
 				DependsOn:   deps,
+				Lifecycle:   lc,
 			}
 			c.nodes = append(c.nodes, node)
 			myNodeIDs = append(myNodeIDs, inst.fullAddr)
 		}
 	}
 
+	// 4b. Parse `moved`, `import`, `removed`, and `check` blocks in this module.
+	modCtx := &hcl.EvalContext{
+		Variables: baseVars(resolvedLocals, moduleOutputs),
+		Functions: fns,
+	}
+	if err := c.parseRefactoringAndChecks(pm, modAddrPrefix, modCtx, inventories, providerMap); err != nil {
+		return nil, nil, fmt.Errorf("module %q: %w", modAddrPrefix, err)
+	}
+
 	// 5. Evaluate module `output` blocks so parent modules can reference `module.<name>.<out>`.
 	outMap := make(map[string]cty.Value, len(pm.outputs))
 	for _, ob := range pm.outputs {
 		oname := ob.Labels[0]
-		attrs, diags := ob.Body.JustAttributes()
+		outSchema := &hcl.BodySchema{
+			Attributes: []hcl.AttributeSchema{
+				{Name: "value"},
+				{Name: "description"},
+				{Name: "sensitive"},
+				{Name: "ephemeral"},
+				{Name: "depends_on"},
+			},
+			Blocks: []hcl.BlockHeaderSchema{
+				{Type: "precondition"},
+			},
+		}
+		oc, _, diags := ob.Body.PartialContent(outSchema)
 		if diags.HasErrors() {
 			return nil, nil, fmt.Errorf("module %q output %q: %s", modAddrPrefix, oname, diags.Error())
 		}
-		valAttr, ok := attrs["value"]
+		valAttr, ok := oc.Attributes["value"]
 		if !ok {
 			continue
 		}
@@ -786,9 +971,12 @@ func (c *hclCompiler) compileModule(
 			Variables: baseVars(resolvedLocals, moduleOutputs),
 			Functions: fns,
 		}
-		injectRefProxies(octx, inventories, []hcl.Expression{valAttr.Expr})
+		injectRefProxies(octx, inventories, []hcl.Expression{valAttr.Expr}, c.dataStates)
 		ov, diags := valAttr.Expr.Value(octx)
 		if diags.HasErrors() {
+			if len(c.needsData) > 0 {
+				continue
+			}
 			return nil, nil, fmt.Errorf("module %q output %q: %s", modAddrPrefix, oname, diags.Error())
 		}
 		outMap[oname] = ov
@@ -822,11 +1010,18 @@ func (c *hclCompiler) compileChildModuleInventory(
 	}
 	source := srcVal.AsString()
 
+	version := ""
+	if verAttr, ok := attrs["version"]; ok {
+		if vv, vd := verAttr.Expr.Value(&hcl.EvalContext{Functions: fns}); !vd.HasErrors() && vv.Type() == cty.String && !vv.IsNull() {
+			version = vv.AsString()
+		}
+	}
+
 	childManifestKey := minv.name
 	if parentManifestKey != "" {
 		childManifestKey = parentManifestKey + "." + minv.name
 	}
-	childDir, err := c.resolveModuleDir(parentDir, childManifestKey, source)
+	childDir, err := c.resolveOrFetchModuleDir(parentDir, childManifestKey, source, version)
 	if err != nil {
 		return cty.NilVal, nil, fmt.Errorf("module %q: %w", minv.name, err)
 	}
@@ -844,9 +1039,12 @@ func (c *hclCompiler) compileChildModuleInventory(
 	var allChildIDs []string
 	switch minv.mode {
 	case instSingle:
+		if len(minv.instances) == 0 {
+			return cty.EmptyObjectVal, nil, nil
+		}
 		inst := minv.instances[0]
 		mctx := &hcl.EvalContext{Variables: baseVars(resolvedLocals, moduleOutputs), Functions: fns}
-		injectRefProxies(mctx, inventories, allExprs)
+		injectRefProxies(mctx, inventories, allExprs, c.dataStates)
 		childVars, err := evalModuleInputs(attrs, mctx)
 		if err != nil {
 			return cty.NilVal, nil, err
@@ -864,7 +1062,7 @@ func (c *hclCompiler) compileChildModuleInventory(
 			mctx.Variables["count"] = cty.ObjectVal(map[string]cty.Value{
 				"index": cty.NumberIntVal(int64(inst.indexInt)),
 			})
-			injectRefProxies(mctx, inventories, allExprs)
+			injectRefProxies(mctx, inventories, allExprs, c.dataStates)
 			childVars, err := evalModuleInputs(attrs, mctx)
 			if err != nil {
 				return cty.NilVal, nil, err
@@ -886,7 +1084,7 @@ func (c *hclCompiler) compileChildModuleInventory(
 				"key":   cty.StringVal(inst.indexKey),
 				"value": inst.eachVal,
 			})
-			injectRefProxies(mctx, inventories, allExprs)
+			injectRefProxies(mctx, inventories, allExprs, c.dataStates)
 			childVars, err := evalModuleInputs(attrs, mctx)
 			if err != nil {
 				return cty.NilVal, nil, err
@@ -1016,7 +1214,7 @@ func (c *hclCompiler) evalProviderBlocks(provBlocks []*hcl.Block, ctx *hcl.EvalC
 			continue
 		}
 		localName := pb.Labels[0]
-		cfgMap, _, err := evalResourceBody(pb.Body, ctx, nil, nil, false)
+		cfgMap, _, err := c.evalResourceBody(pb.Body, ctx, nil, nil, "", false)
 		if err != nil {
 			return fmt.Errorf("provider %q: %w", localName, err)
 		}
@@ -1121,19 +1319,6 @@ func resolveProviderRef(ref string, providerMap map[string]string) string {
 	return ref
 }
 
-func (c *hclCompiler) resolveModuleDir(parentDir, manifestKey, source string) (string, error) {
-	if strings.HasPrefix(source, "./") || strings.HasPrefix(source, "../") {
-		return filepath.Abs(filepath.Join(parentDir, source))
-	}
-	if filepath.IsAbs(source) {
-		return source, nil
-	}
-	if rel, ok := c.manifest[manifestKey]; ok {
-		return filepath.Abs(filepath.Join(c.rootDir, rel))
-	}
-	return "", fmt.Errorf("external module source %q not found in .terraform/modules/modules.json (run `tofu init` once to cache external modules)", source)
-}
-
 func evalModuleInputs(attrs hcl.Attributes, ctx *hcl.EvalContext) (map[string]cty.Value, error) {
 	out := make(map[string]cty.Value, len(attrs))
 	for k, a := range attrs {
@@ -1149,11 +1334,140 @@ func evalModuleInputs(attrs hcl.Attributes, ctx *hcl.EvalContext) (map[string]ct
 	return out, nil
 }
 
-func expandBlockInventory(
+// buildConcreteDataCty constructs a `data.<type>.<name>` cty.Value object from pre-resolved
+// `dataStates` so `locals`, `count`, and `for_each` can expand dynamically from live/cached data sources.
+func buildConcreteDataCty(dataInvs []*blockInventory, dataStates map[string]any) cty.Value {
+	byType := make(map[string]map[string]cty.Value)
+	for _, inv := range dataInvs {
+		switch inv.mode {
+		case instSingle:
+			if len(inv.instances) == 0 {
+				continue
+			}
+			raw, ok := dataStates[inv.instances[0].fullAddr]
+			if !ok {
+				continue
+			}
+			cv, err := jsonToCtyDynamicWithUnknown(raw)
+			if err != nil {
+				continue
+			}
+			if byType[inv.resType] == nil {
+				byType[inv.resType] = make(map[string]cty.Value)
+			}
+			byType[inv.resType][inv.name] = cv
+		case instCount:
+			allFound := len(inv.instances) > 0
+			elems := make([]cty.Value, len(inv.instances))
+			for i, inst := range inv.instances {
+				raw, ok := dataStates[inst.fullAddr]
+				if !ok {
+					allFound = false
+					break
+				}
+				cv, err := jsonToCtyDynamicWithUnknown(raw)
+				if err != nil {
+					allFound = false
+					break
+				}
+				elems[i] = cv
+			}
+			if allFound {
+				if byType[inv.resType] == nil {
+					byType[inv.resType] = make(map[string]cty.Value)
+				}
+				byType[inv.resType][inv.name] = cty.TupleVal(elems)
+			}
+		case instForEach:
+			allFound := len(inv.instances) > 0
+			m := make(map[string]cty.Value, len(inv.instances))
+			for _, inst := range inv.instances {
+				raw, ok := dataStates[inst.fullAddr]
+				if !ok {
+					allFound = false
+					break
+				}
+				cv, err := jsonToCtyDynamicWithUnknown(raw)
+				if err != nil {
+					allFound = false
+					break
+				}
+				m[inst.indexKey] = cv
+			}
+			if allFound {
+				if byType[inv.resType] == nil {
+					byType[inv.resType] = make(map[string]cty.Value)
+				}
+				byType[inv.resType][inv.name] = cty.ObjectVal(m)
+			}
+		}
+	}
+	if len(byType) == 0 {
+		return cty.NilVal
+	}
+	dmap := make(map[string]cty.Value, len(byType))
+	for dt, names := range byType {
+		dmap[dt] = cty.ObjectVal(names)
+	}
+	return cty.ObjectVal(dmap)
+}
+
+// collectMissingDataRefs inspects `expr` (and transitively any referenced `local.*` expressions)
+// for `data.<type>.<name>` references whose instances are not yet in `c.dataStates`.
+func (c *hclCompiler) collectMissingDataRefs(
+	expr hcl.Expression,
+	dataInvs []*blockInventory,
+	localExprs map[string]hcl.Expression,
+	visitedLocals map[string]bool,
+) []string {
+	if len(dataInvs) == 0 {
+		return nil
+	}
+	var missing []string
+	for _, trav := range expr.Variables() {
+		if len(trav) < 2 {
+			continue
+		}
+		root, ok := trav[0].(hcl.TraverseRoot)
+		if !ok {
+			continue
+		}
+		if root.Name == "local" {
+			if la, ok := trav[1].(hcl.TraverseAttr); ok && !visitedLocals[la.Name] {
+				visitedLocals[la.Name] = true
+				if lexpr, exists := localExprs[la.Name]; exists {
+					missing = append(missing, c.collectMissingDataRefs(lexpr, dataInvs, localExprs, visitedLocals)...)
+				}
+			}
+			continue
+		}
+		if root.Name == "data" && len(trav) >= 3 {
+			ta, ok1 := trav[1].(hcl.TraverseAttr)
+			na, ok2 := trav[2].(hcl.TraverseAttr)
+			if !ok1 || !ok2 {
+				continue
+			}
+			for _, dinv := range dataInvs {
+				if dinv.resType == ta.Name && dinv.name == na.Name {
+					for _, inst := range dinv.instances {
+						if _, ok := c.dataStates[inst.fullAddr]; !ok {
+							missing = append(missing, inst.fullAddr)
+						}
+					}
+				}
+			}
+		}
+	}
+	return missing
+}
+
+func (c *hclCompiler) expandBlockInventory(
 	kind, resType, name string,
 	blk *hcl.Block,
 	modAddrPrefix string,
 	ctx *hcl.EvalContext,
+	dataInvs []*blockInventory,
+	localExprs map[string]hcl.Expression,
 ) (*blockInventory, error) {
 	inv := &blockInventory{
 		kind:    kind,
@@ -1169,6 +1483,8 @@ func expandBlockInventory(
 		shortBase = resType + "." + name
 	case "data":
 		shortBase = "data." + resType + "." + name
+	case "ephemeral":
+		shortBase = "ephemeral." + resType + "." + name
 	case "module":
 		shortBase = "module." + name
 	}
@@ -1189,8 +1505,16 @@ func expandBlockInventory(
 		inv.mode = instForEach
 		val, diags := feAttr.Expr.Value(ctx)
 		if diags.HasErrors() {
+			missing := c.collectMissingDataRefs(feAttr.Expr, dataInvs, localExprs, map[string]bool{})
+			if len(missing) > 0 {
+				for _, id := range missing {
+					c.needsData[id] = true
+				}
+				return inv, nil
+			}
 			return nil, fmt.Errorf("%s for_each: %s", fullBase, diags.Error())
 		}
+		val, _ = val.UnmarkDeep()
 		if val.IsNull() || !val.IsKnown() {
 			return inv, nil
 		}
@@ -1233,8 +1557,16 @@ func expandBlockInventory(
 		inv.mode = instCount
 		val, diags := cntAttr.Expr.Value(ctx)
 		if diags.HasErrors() {
+			missing := c.collectMissingDataRefs(cntAttr.Expr, dataInvs, localExprs, map[string]bool{})
+			if len(missing) > 0 {
+				for _, id := range missing {
+					c.needsData[id] = true
+				}
+				return inv, nil
+			}
 			return nil, fmt.Errorf("%s count: %s", fullBase, diags.Error())
 		}
+		val, _ = val.UnmarkDeep()
 		if val.IsNull() || !val.IsKnown() {
 			return inv, nil
 		}
@@ -1381,25 +1713,33 @@ func formatAttrPath(steps []hcl.Traverser) string {
 }
 
 // injectRefProxies inspects all HCL traversals and relative attribute accesses across `exprs`
-// and populates lazy `$ref` proxy objects in `ctx.Variables` for every referenced resource or data source.
-func injectRefProxies(ctx *hcl.EvalContext, invs []*blockInventory, exprs []hcl.Expression) {
+// and populates lazy `$ref` proxy objects in `ctx.Variables` for every referenced resource,
+// data source, or ephemeral resource (preserving concrete `dataStates` where supplied).
+func injectRefProxies(ctx *hcl.EvalContext, invs []*blockInventory, exprs []hcl.Expression, dataStates map[string]any) {
 	if len(invs) == 0 || len(exprs) == 0 {
 		return
 	}
 	// Index inventories by (kind, resType, name).
 	resIndex := make(map[string]map[string]*blockInventory)
 	dataIndex := make(map[string]map[string]*blockInventory)
+	ephIndex := make(map[string]map[string]*blockInventory)
 	for _, inv := range invs {
-		if inv.kind == "resource" {
+		switch inv.kind {
+		case "resource":
 			if resIndex[inv.resType] == nil {
 				resIndex[inv.resType] = make(map[string]*blockInventory)
 			}
 			resIndex[inv.resType][inv.name] = inv
-		} else if inv.kind == "data" {
+		case "data":
 			if dataIndex[inv.resType] == nil {
 				dataIndex[inv.resType] = make(map[string]*blockInventory)
 			}
 			dataIndex[inv.resType][inv.name] = inv
+		case "ephemeral":
+			if ephIndex[inv.resType] == nil {
+				ephIndex[inv.resType] = make(map[string]*blockInventory)
+			}
+			ephIndex[inv.resType][inv.name] = inv
 		}
 	}
 
@@ -1424,7 +1764,7 @@ func injectRefProxies(ctx *hcl.EvalContext, invs []*blockInventory, exprs []hcl.
 		}
 		var inv *blockInventory
 		var rest []hcl.Traverser
-		if root.Name == "data" {
+		if root.Name == "data" || root.Name == "ephemeral" {
 			if len(trav) < 3 {
 				return
 			}
@@ -1433,7 +1773,11 @@ func injectRefProxies(ctx *hcl.EvalContext, invs []*blockInventory, exprs []hcl.
 			if !ok1 || !ok2 {
 				return
 			}
-			inv = dataIndex[tAttr.Name][nAttr.Name]
+			if root.Name == "data" {
+				inv = dataIndex[tAttr.Name][nAttr.Name]
+			} else {
+				inv = ephIndex[tAttr.Name][nAttr.Name]
+			}
 			rest = trav[3:]
 		} else {
 			nAttr, ok2 := trav[1].(hcl.TraverseAttr)
@@ -1466,13 +1810,10 @@ func injectRefProxies(ctx *hcl.EvalContext, invs []*blockInventory, exprs []hcl.
 		for _, trav := range expr.Variables() {
 			addTraversal(trav)
 		}
-		// Also walk syntax AST for dynamic index / splat / for-loop relative attribute accesses
-		// (e.g., `aws_subnet.pub[each.key].id` or `aws_subnet.pub[*].id`).
 		if synExpr, ok := expr.(hclsyntax.Expression); ok {
 			_ = hclsyntax.VisitAll(synExpr, func(node hclsyntax.Node) hcl.Diagnostics {
 				switch n := node.(type) {
 				case *hclsyntax.RelativeTraversalExpr:
-					// Find any resource/data variable inside n.Source and register n.Traversal on it.
 					for _, sv := range n.Source.Variables() {
 						if len(sv) >= 2 {
 							combined := make(hcl.Traversal, 0, len(sv)+len(n.Traversal))
@@ -1502,15 +1843,20 @@ func injectRefProxies(ctx *hcl.EvalContext, invs []*blockInventory, exprs []hcl.
 		return
 	}
 
-	// Build cty objects for referenced resource types and `data`.
+	// Build cty objects for referenced resource types, `data`, and `ephemeral`.
 	resByType := make(map[string]map[string]cty.Value)
 	dataByType := make(map[string]map[string]cty.Value)
+	ephByType := make(map[string]map[string]cty.Value)
 
 	for inv, tree := range requested {
 		var val cty.Value
 		switch inv.mode {
 		case instSingle:
-			val = tree.toCty(inv.instances[0].fullAddr)
+			if len(inv.instances) == 0 {
+				val = cty.NullVal(cty.DynamicPseudoType)
+			} else {
+				val = tree.toCty(inv.instances[0].fullAddr)
+			}
 		case instCount:
 			elems := make([]cty.Value, len(inv.instances))
 			for i, inst := range inv.instances {
@@ -1525,16 +1871,22 @@ func injectRefProxies(ctx *hcl.EvalContext, invs []*blockInventory, exprs []hcl.
 			val = cty.ObjectVal(m)
 		}
 
-		if inv.kind == "resource" {
+		switch inv.kind {
+		case "resource":
 			if resByType[inv.resType] == nil {
 				resByType[inv.resType] = make(map[string]cty.Value)
 			}
 			resByType[inv.resType][inv.name] = val
-		} else if inv.kind == "data" {
+		case "data":
 			if dataByType[inv.resType] == nil {
 				dataByType[inv.resType] = make(map[string]cty.Value)
 			}
 			dataByType[inv.resType][inv.name] = val
+		case "ephemeral":
+			if ephByType[inv.resType] == nil {
+				ephByType[inv.resType] = make(map[string]cty.Value)
+			}
+			ephByType[inv.resType][inv.name] = val
 		}
 	}
 
@@ -1548,13 +1900,50 @@ func injectRefProxies(ctx *hcl.EvalContext, invs []*blockInventory, exprs []hcl.
 		}
 		ctx.Variables["data"] = cty.ObjectVal(dmap)
 	}
+	if len(ephByType) > 0 {
+		emap := make(map[string]cty.Value, len(ephByType))
+		for etype, names := range ephByType {
+			emap[etype] = cty.ObjectVal(names)
+		}
+		ctx.Variables["ephemeral"] = cty.ObjectVal(emap)
+	}
 }
 
-func evalResourceBody(
+func (c *hclCompiler) evalAttrExpr(
+	attrName string,
+	expr hcl.Expression,
+	ctx *hcl.EvalContext,
+	invs []*blockInventory,
+	selfNodeID string,
+) (any, error) {
+	// Always defer `provider::*` calls so `hcl.eval` executes them against the live provider pool.
+	if exprCallsProviderFunc(expr) {
+		return c.buildDeferredExpr(expr, ctx, invs, selfNodeID)
+	}
+
+	v, diags := expr.Value(ctx)
+	if diags.HasErrors() {
+		if exprUsesLiveDeps(expr, invs) {
+			return c.buildDeferredExpr(expr, ctx, invs, selfNodeID)
+		}
+		return nil, fmt.Errorf("attribute %q: %s", attrName, diags.Error())
+	}
+
+	// If the expression transformed live refs (e.g. `upper(res.attr)`, `for x in res.list : ...`,
+	// `merge(res.tags, ...)`, `res[*].id`, `cidrsubnet(res.cidr, ...)`, `cond ? a : b`),
+	// emit a deferred `$hcl_expr` so `hcl.eval` evaluates it against real live upstream values!
+	if exprNeedsDeferredDueToTransform(expr, v, invs) {
+		return c.buildDeferredExpr(expr, ctx, invs, selfNodeID)
+	}
+	return ctyToIRValue(v), nil
+}
+
+func (c *hclCompiler) evalResourceBody(
 	body hcl.Body,
 	ctx *hcl.EvalContext,
 	invs []*blockInventory,
 	moduleNodeIDs map[string][]string,
+	selfNodeID string,
 	isTopLevel bool,
 ) (map[string]any, []string, error) {
 	out := make(map[string]any)
@@ -1573,11 +1962,11 @@ func evalResourceBody(
 				}
 				continue
 			}
-			v, diags := a.Expr.Value(ctx)
-			if diags.HasErrors() {
-				return nil, nil, fmt.Errorf("attribute %q: %s", k, diags.Error())
+			val, err := c.evalAttrExpr(k, a.Expr, ctx, invs, selfNodeID)
+			if err != nil {
+				return nil, nil, err
 			}
-			out[k] = ctyToIRValue(v)
+			out[k] = val
 		}
 		return out, dependsOn, nil
 	}
@@ -1597,11 +1986,11 @@ func evalResourceBody(
 			}
 			continue
 		}
-		v, diags := a.Expr.Value(ctx)
-		if diags.HasErrors() {
-			return nil, nil, fmt.Errorf("attribute %q: %s", k, diags.Error())
+		val, err := c.evalAttrExpr(k, a.Expr, ctx, invs, selfNodeID)
+		if err != nil {
+			return nil, nil, err
 		}
-		out[k] = ctyToIRValue(v)
+		out[k] = val
 	}
 
 	// 2. Evaluate nested blocks and `dynamic "<name>"` blocks.
@@ -1615,14 +2004,14 @@ func evalResourceBody(
 				return nil, nil, fmt.Errorf("dynamic block requires 1 label")
 			}
 			targetType := blk.Labels[0]
-			items, err := evalDynamicBlock(blk, targetType, ctx, invs, moduleNodeIDs)
+			items, err := c.evalDynamicBlock(blk, targetType, ctx, invs, moduleNodeIDs, selfNodeID)
 			if err != nil {
 				return nil, nil, err
 			}
 			blockLists[targetType] = append(blockLists[targetType], items...)
 			continue
 		}
-		childMap, _, err := evalResourceBody(blk.Body, ctx, invs, moduleNodeIDs, false)
+		childMap, _, err := c.evalResourceBody(blk.Body, ctx, invs, moduleNodeIDs, selfNodeID, false)
 		if err != nil {
 			return nil, nil, fmt.Errorf("block %q: %w", blk.Type, err)
 		}
@@ -1635,12 +2024,13 @@ func evalResourceBody(
 	return out, dependsOn, nil
 }
 
-func evalDynamicBlock(
+func (c *hclCompiler) evalDynamicBlock(
 	dynBlk *hclsyntax.Block,
 	targetType string,
 	parentCtx *hcl.EvalContext,
 	invs []*blockInventory,
 	moduleNodeIDs map[string][]string,
+	selfNodeID string,
 ) ([]any, error) {
 	feAttr, ok := dynBlk.Body.Attributes["for_each"]
 	if !ok {
@@ -1650,6 +2040,7 @@ func evalDynamicBlock(
 	if diags.HasErrors() {
 		return nil, fmt.Errorf("dynamic %q for_each: %s", targetType, diags.Error())
 	}
+	feVal, _ = feVal.UnmarkDeep()
 	if feVal.IsNull() || !feVal.IsKnown() {
 		return nil, nil
 	}
@@ -1692,7 +2083,7 @@ func evalDynamicBlock(
 			Variables: childVars,
 			Functions: parentCtx.Functions,
 		}
-		m, _, err := evalResourceBody(contentBlock.Body, childCtx, invs, moduleNodeIDs, false)
+		m, _, err := c.evalResourceBody(contentBlock.Body, childCtx, invs, moduleNodeIDs, selfNodeID, false)
 		if err != nil {
 			return nil, fmt.Errorf("dynamic %q content: %w", targetType, err)
 		}
@@ -1737,7 +2128,7 @@ func extractDependsOn(expr hcl.Expression, invs []*blockInventory, moduleNodeIDs
 			continue
 		}
 		for _, inv := range invs {
-			if root.Name == "data" && inv.kind == "data" && len(trav) >= 3 {
+			if (root.Name == "data" || root.Name == "ephemeral") && inv.kind == root.Name && len(trav) >= 3 {
 				tAttr, ok1 := trav[1].(hcl.TraverseAttr)
 				nAttr, ok2 := trav[2].(hcl.TraverseAttr)
 				if ok1 && ok2 && inv.resType == tAttr.Name && inv.name == nAttr.Name {
@@ -1761,7 +2152,11 @@ func extractDependsOn(expr hcl.Expression, invs []*blockInventory, moduleNodeIDs
 // ctyToIRValue converts a cty.Value into Graph IR JSON values, decoding any embedded
 // substate `$ref` sentinel string into `{"$ref": "<node_id>", "attr": "<attr_path>"}`.
 func ctyToIRValue(val cty.Value) any {
-	if val == cty.NilVal || val.IsNull() {
+	if val == cty.NilVal {
+		return nil
+	}
+	val, _ = val.UnmarkDeep()
+	if val.IsNull() {
 		return nil
 	}
 	if !val.IsKnown() {

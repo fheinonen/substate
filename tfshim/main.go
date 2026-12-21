@@ -143,6 +143,21 @@ func (s *Server) handleRequest(ctx context.Context, req RPCRequest) {
 		if err = decodeParams(req.Params, &p); err == nil {
 			res, err = s.pool.DataRead(ctx, p)
 		}
+	case "provider.call_function":
+		var p ProviderCallFunctionParams
+		if err = decodeParams(req.Params, &p); err == nil {
+			res, err = s.pool.CallProviderFunction(ctx, p)
+		}
+	case "ephemeral.open":
+		var p EphemeralOpenParams
+		if err = decodeParams(req.Params, &p); err == nil {
+			res, err = s.pool.EphemeralOpen(ctx, p)
+		}
+	case "ephemeral.close":
+		var p EphemeralCloseParams
+		if err = decodeParams(req.Params, &p); err == nil {
+			res, err = s.pool.EphemeralClose(ctx, p)
+		}
 	case "provider.close":
 		var p CloseParams
 		if err = decodeParams(req.Params, &p); err == nil {
@@ -162,6 +177,11 @@ func (s *Server) handleRequest(ctx context.Context, req RPCRequest) {
 			if err == nil {
 				res = &CompileHCLResult{IRJSON: string(raw), NodeCount: count}
 			}
+		}
+	case "hcl.eval":
+		var p HCLEvalParams
+		if err = decodeParams(req.Params, &p); err == nil {
+			res, err = EvalDeferredHCL(ctx, s.pool, p)
 		}
 	default:
 		s.writeResponse(RPCResponse{
@@ -283,6 +303,7 @@ func main() {
 	hclAccount := flag.String("account", "111122223333", "AWS account ID for --compile-hcl")
 	hclRegion := flag.String("region", "eu-north-1", "Default AWS region for --compile-hcl")
 	hclS3PathStyle := flag.Bool("s3-path-style", false, "Set s3_use_path_style=true in provider config for --compile-hcl")
+	hclDataStatesFile := flag.String("data-states", "", "Path to JSON file mapping data node IDs to resolved states for two-phase compilation")
 	var hclVars stringSliceFlag
 	var hclVarFiles stringSliceFlag
 	var hclProviderMaps stringSliceFlag
@@ -304,6 +325,14 @@ func main() {
 				provBins[kv[:idx]] = kv[idx+1:]
 			}
 		}
+		var dataStates map[string]any
+		if *hclDataStatesFile != "" {
+			if dsRaw, err := os.ReadFile(*hclDataStatesFile); err == nil && len(dsRaw) > 0 {
+				dec := json.NewDecoder(bytes.NewReader(dsRaw))
+				dec.UseNumber()
+				_ = dec.Decode(&dataStates)
+			}
+		}
 		raw, _, err := CompileHCLDir(CompileHCLParams{
 			Dir:          *compileHCL,
 			ProviderBin:  *hclProvider,
@@ -314,6 +343,7 @@ func main() {
 			S3PathStyle:  *hclS3PathStyle,
 			Vars:         varsMap,
 			VarFiles:     hclVarFiles,
+			DataStates:   dataStates,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "tfshim hcl compile error: %v\n", err)

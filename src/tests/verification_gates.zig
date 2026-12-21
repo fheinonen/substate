@@ -3091,6 +3091,343 @@ test "Per-node provider_version tracking invalidates fast-path on provider upgra
     }
 }
 
+test "HCL Parity Tier 1: moved, import, removed(destroy=false), lifecycle, preconditions, and checks" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const db_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/tier1.db", .{tmp.sub_path});
+    defer alloc.free(db_path);
+    const cloud_db = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/cloud.json", .{tmp.sub_path});
+    defer alloc.free(cloud_db);
+
+    const sq = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sq.graphStore();
+    defer store.deinit();
+
+    const shim = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer shim.deinit();
+
+    // 1. Apply baseline stack: `old`, `keep`, `trigger`, `follower`.
+    const base_ir_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "version": "6.75.0",
+        \\      "env": {{ "TESTPROVIDER_STATE_FILE": "{s}" }},
+        \\      "config": {{ "region": "eu-north-1" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{ "id": "aws_s3_bucket.old", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-old", "tags": {{ "Owner": "orig" }} }} }},
+        \\    {{ "id": "aws_s3_bucket.keep", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-keep", "tags": {{ "Env": "dev" }} }} }},
+        \\    {{ "id": "aws_s3_bucket.trigger", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-trig", "tags": {{ "Rev": "1" }} }} }},
+        \\    {{ "id": "aws_s3_bucket.follower", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-follow", "tags": {{ "Role": "follow" }} }}, "depends_on": ["aws_s3_bucket.trigger"], "lifecycle": {{ "create_before_destroy": true, "replace_triggered_by": ["aws_s3_bucket.trigger"] }} }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_db });
+    defer alloc.free(base_ir_json);
+
+    var ir1 = try ir_mod.parseGraphIR(alloc, base_ir_json);
+    defer ir1.deinit();
+    var pm1 = planner.ProviderManager.init(alloc, io, shim, &ir1, null);
+    defer pm1.deinit();
+
+    var p1 = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{ .refresh_mode = .cached });
+    defer p1.deinit();
+    const s1 = try executor.applyPlan(alloc, io, store, &pm1, &ir1, &p1, .{ .run_id = "t1-base" });
+    try std.testing.expectEqual(@as(usize, 4), s1.created);
+
+    // 2. Test `moved` (`old` -> `renamed`), `ignore_changes = ["tags"]`, `removed(destroy=false)` on `keep`,
+    //    `replace_triggered_by` + `create_before_destroy` on `follower`, and non-fatal `check` warning!
+    const v2_ir_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "version": "6.75.0",
+        \\      "env": {{ "TESTPROVIDER_STATE_FILE": "{s}" }},
+        \\      "config": {{ "region": "eu-north-1" }}
+        \\    }}
+        \\  }},
+        \\  "moves": [{{ "from": "aws_s3_bucket.old", "to": "aws_s3_bucket.renamed" }}],
+        \\  "removed": [{{ "from": "aws_s3_bucket.keep", "destroy": false }}],
+        \\  "checks": [{{ "name": "warn_only", "assertions": [{{ "condition": false, "error_message": "expected non-fatal check" }}] }}],
+        \\  "nodes": [
+        \\    {{ "id": "aws_s3_bucket.renamed", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-old", "tags": {{ "Owner": "ignored-edit" }} }}, "lifecycle": {{ "ignore_changes": ["tags"], "prevent_destroy": true }} }},
+        \\    {{ "id": "aws_s3_bucket.trigger", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-trig", "tags": {{ "Rev": "2" }} }} }},
+        \\    {{ "id": "aws_s3_bucket.follower", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-follow", "tags": {{ "Role": "follow" }} }}, "depends_on": ["aws_s3_bucket.trigger"], "lifecycle": {{ "create_before_destroy": true, "replace_triggered_by": ["aws_s3_bucket.trigger"] }} }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_db });
+    defer alloc.free(v2_ir_json);
+
+    var ir2 = try ir_mod.parseGraphIR(alloc, v2_ir_json);
+    defer ir2.deinit();
+    var pm2 = planner.ProviderManager.init(alloc, io, shim, &ir2, null);
+    defer pm2.deinit();
+
+    var p2 = try planner.planGraph(alloc, io, store, &pm2, &ir2, .{ .refresh_mode = .cached });
+    defer p2.deinit();
+    try std.testing.expectEqual(@as(usize, 1), p2.check_warnings);
+
+    // Verify actions: renamed=NOOP (moved + ignore_changes!), keep=FORGET, trigger=UPDATE, follower=REPLACE (cbd=true)
+    var saw_renamed_noop = false;
+    var saw_keep_forget = false;
+    var saw_follower_cbd_replace = false;
+    for (p2.items) |it| {
+        if (std.mem.eql(u8, it.node_id, "aws_s3_bucket.renamed") and it.action == .NOOP) saw_renamed_noop = true;
+        if (std.mem.eql(u8, it.node_id, "aws_s3_bucket.keep") and it.action == .FORGET) saw_keep_forget = true;
+        if (std.mem.eql(u8, it.node_id, "aws_s3_bucket.follower") and it.action == .REPLACE and it.create_before_destroy) saw_follower_cbd_replace = true;
+    }
+    try std.testing.expect(saw_renamed_noop);
+    try std.testing.expect(saw_keep_forget);
+    try std.testing.expect(saw_follower_cbd_replace);
+
+    const s2 = try executor.applyPlan(alloc, io, store, &pm2, &ir2, &p2, .{ .run_id = "t1-v2" });
+    try std.testing.expectEqual(@as(usize, 1), s2.updated);
+    try std.testing.expectEqual(@as(usize, 1), s2.replaced);
+    try std.testing.expectEqual(@as(usize, 0), s2.deleted);
+
+    // `keep` is gone from SQLite state, yet STILL exists in the cloud DB!
+    try std.testing.expect((try store.getNode(alloc, "aws_s3_bucket.keep")) == null);
+    const cloud_raw = try Io.Dir.cwd().readFileAlloc(io, cloud_db, alloc, .limited(1024 * 1024));
+    defer alloc.free(cloud_raw);
+    try std.testing.expect(std.mem.indexOf(u8, cloud_raw, ":aws_s3_bucket:b-keep\"") != null);
+
+    // 3. Test `prevent_destroy = true` blocks REPLACE on `renamed`!
+    const pd_ir_json = try std.mem.replaceOwned(u8, alloc, v2_ir_json, "\"bucket\": \"b-old\"", "\"bucket\": \"b-old-force-new\"");
+    defer alloc.free(pd_ir_json);
+    var ir_pd = try ir_mod.parseGraphIR(alloc, pd_ir_json);
+    defer ir_pd.deinit();
+    var pm_pd = planner.ProviderManager.init(alloc, io, shim, &ir_pd, null);
+    defer pm_pd.deinit();
+    try std.testing.expectError(
+        error.PreventDestroyViolation,
+        planner.planGraph(alloc, io, store, &pm_pd, &ir_pd, .{ .refresh_mode = .cached }),
+    );
+
+    // 4. Test `precondition` failure returns `error.PreconditionFailed`.
+    const pre_ir_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "version": "6.75.0",
+        \\      "env": {{ "TESTPROVIDER_STATE_FILE": "{s}" }},
+        \\      "config": {{ "region": "eu-north-1" }}
+        \\    }}
+        \\  }},
+        \\  "nodes": [
+        \\    {{ "id": "aws_s3_bucket.bad_pre", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-bad" }}, "lifecycle": {{ "preconditions": [{{ "condition": false, "error_message": "blocked by precondition" }}] }} }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_db });
+    defer alloc.free(pre_ir_json);
+    var ir_pre = try ir_mod.parseGraphIR(alloc, pre_ir_json);
+    defer ir_pre.deinit();
+    var pm_pre = planner.ProviderManager.init(alloc, io, shim, &ir_pre, null);
+    defer pm_pre.deinit();
+    try std.testing.expectError(
+        error.PreconditionFailed,
+        planner.planGraph(alloc, io, store, &pm_pre, &ir_pre, .{ .refresh_mode = .cached }),
+    );
+
+    // 5. Test `import` adopts the forgotten `b-keep` cloud bucket back into SQLite with 0 creates!
+    const imp_ir_json = try std.fmt.allocPrint(alloc,
+        \\{{
+        \\  "ir_version": 1,
+        \\  "providers": {{
+        \\    "aws:111122223333": {{
+        \\      "binary": "{s}",
+        \\      "version": "6.75.0",
+        \\      "env": {{ "TESTPROVIDER_STATE_FILE": "{s}" }},
+        \\      "config": {{ "region": "eu-north-1" }}
+        \\    }}
+        \\  }},
+        \\  "imports": [{{ "to": "aws_s3_bucket.reimported", "id": "b-keep" }}],
+        \\  "nodes": [
+        \\    {{ "id": "aws_s3_bucket.renamed", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-old", "tags": {{ "Owner": "ignored-edit" }} }}, "lifecycle": {{ "ignore_changes": ["tags"] }} }},
+        \\    {{ "id": "aws_s3_bucket.trigger", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-trig", "tags": {{ "Rev": "2" }} }} }},
+        \\    {{ "id": "aws_s3_bucket.follower", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-follow", "tags": {{ "Role": "follow" }} }}, "depends_on": ["aws_s3_bucket.trigger"] }},
+        \\    {{ "id": "aws_s3_bucket.reimported", "account_id": "111122223333", "region": "eu-north-1", "provider_key": "aws:111122223333", "type": "aws_s3_bucket", "config": {{ "bucket": "b-keep", "tags": {{ "Env": "dev" }} }} }}
+        \\  ]
+        \\}}
+    , .{ testproviderBin(), cloud_db });
+    defer alloc.free(imp_ir_json);
+    var ir_imp = try ir_mod.parseGraphIR(alloc, imp_ir_json);
+    defer ir_imp.deinit();
+    var pm_imp = planner.ProviderManager.init(alloc, io, shim, &ir_imp, null);
+    defer pm_imp.deinit();
+
+    var p_imp = try planner.planGraph(alloc, io, store, &pm_imp, &ir_imp, .{ .refresh_mode = .cached });
+    defer p_imp.deinit();
+    var saw_imported = false;
+    for (p_imp.items) |it| {
+        if (std.mem.eql(u8, it.node_id, "aws_s3_bucket.reimported") and it.imported and it.action == .NOOP) saw_imported = true;
+    }
+    try std.testing.expect(saw_imported);
+    const s_imp = try executor.applyPlan(alloc, io, store, &pm_imp, &ir_imp, &p_imp, .{ .run_id = "t1-imp" });
+    try std.testing.expectEqual(@as(usize, 0), s_imp.created);
+    var adopted = (try store.getNode(alloc, "aws_s3_bucket.reimported")).?;
+    defer adopted.deinit(alloc);
+    try std.testing.expect(adopted.live_state_json != null);
+}
+
+test "HCL Parity Tier 2 & 3: two-phase data for_each, deferred $hcl_expr, provider::* functions, and zero-persistence ephemeral" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hcl_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/hcl_t23", .{tmp.sub_path});
+    defer alloc.free(hcl_dir);
+    try Io.Dir.cwd().createDirPath(io, hcl_dir);
+
+    const db_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/t23.db", .{tmp.sub_path});
+    defer alloc.free(db_path);
+    const cloud_db = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/cloud_t23.json", .{tmp.sub_path});
+    defer alloc.free(cloud_db);
+    const cloud_env = try std.fmt.allocPrint(alloc, "TESTPROVIDER_STATE_FILE={s}", .{cloud_db});
+    defer alloc.free(cloud_env);
+
+    const tf_src =
+        \\data "aws_availability_zones" "available" {
+        \\  state = "available"
+        \\}
+        \\
+        \\ephemeral "aws_ephemeral_token" "tok" {
+        \\  scope = "ci"
+        \\}
+        \\
+        \\resource "aws_vpc" "main" {
+        \\  cidr_block = "10.10.0.0/16"
+        \\}
+        \\
+        \\resource "aws_subnet" "pub" {
+        \\  for_each          = toset(data.aws_availability_zones.available.names)
+        \\  vpc_id            = aws_vpc.main.id
+        \\  availability_zone = each.key
+        \\  cidr_block        = each.key == "eu-north-1a" ? "10.10.1.0/24" : "10.10.2.0/24"
+        \\}
+        \\
+        \\resource "aws_s3_bucket" "base" {
+        \\  bucket = "substate-base"
+        \\  tags = {
+        \\    Origin = "base"
+        \\  }
+        \\}
+        \\
+        \\resource "aws_s3_bucket" "derived" {
+        \\  bucket = lower(upper(aws_s3_bucket.base.bucket))
+        \\  tags = merge(aws_s3_bucket.base.tags, {
+        \\    Service = provider::aws::arn_parse(aws_s3_bucket.base.arn).service
+        \\    Joined  = provider::aws::tag_join("substate", "v3")
+        \\    Tok     = ephemeral.aws_ephemeral_token.tok.token
+        \\  })
+        \\}
+    ;
+    const tf_path = try std.fmt.allocPrint(alloc, "{s}/main.tf", .{hcl_dir});
+    defer alloc.free(tf_path);
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = tf_path, .data = tf_src });
+
+    // Run `substate apply <hcl_dir>` end-to-end via CLI (exercises two-phase data compilation,
+    // deferred `$hcl_expr`, `provider::aws::arn_parse`, `provider::aws::tag_join`, and `ephemeral`!).
+    {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{
+                "/usr/bin/env",
+                cloud_env,
+                substateBin(),
+                "apply",
+                hcl_dir,
+                "--db",
+                db_path,
+                "--tfshim",
+                tfshimBin(),
+                "--provider",
+                testproviderBin(),
+                "--account",
+                "111122223333",
+                "--region",
+                "eu-north-1",
+                "--no-refresh",
+            },
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        });
+        var out_buf: std.ArrayList(u8) = .empty;
+        defer out_buf.deinit(alloc);
+        if (child.stdout) |sf| {
+            var tmp_b: [4096]u8 = undefined;
+            while (true) {
+                var sl = [_][]u8{&tmp_b};
+                const n = sf.readStreaming(io, &sl) catch break;
+                if (n == 0) break;
+                try out_buf.appendSlice(alloc, tmp_b[0..n]);
+            }
+            sf.close(io);
+            child.stdout = null;
+        }
+        var err_buf: std.ArrayList(u8) = .empty;
+        defer err_buf.deinit(alloc);
+        if (child.stderr) |ef| {
+            var tmp_b: [4096]u8 = undefined;
+            while (true) {
+                var sl = [_][]u8{&tmp_b};
+                const n = ef.readStreaming(io, &sl) catch break;
+                if (n == 0) break;
+                try err_buf.appendSlice(alloc, tmp_b[0..n]);
+            }
+            ef.close(io);
+            child.stderr = null;
+        }
+        const term = try child.wait(io);
+        switch (term) {
+            .exited => |code| {
+                if (code != 0) {
+                    std.debug.print("substate apply stderr:\n{s}\nstdout:\n{s}\n", .{ err_buf.items, out_buf.items });
+                }
+                try std.testing.expectEqual(@as(u8, 0), code);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Verify SQLite state:
+    // 1. Both data-driven `for_each` subnets (`eu-north-1a` & `eu-north-1b`) exist cleanly!
+    // 2. `aws_s3_bucket.derived` contains exact evaluated `$hcl_expr` + `provider::*` + ephemeral values!
+    // 3. `ephemeral.aws_ephemeral_token.tok` has ZERO rows in SQLite `nodes`!
+    const sq = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sq.graphStore();
+    defer store.deinit();
+
+    var sub_a = (try store.getNode(alloc, "aws_subnet.pub[\"eu-north-1a\"]")).?;
+    defer sub_a.deinit(alloc);
+    try std.testing.expect(sub_a.live_state_json != null);
+
+    var sub_b = (try store.getNode(alloc, "aws_subnet.pub[\"eu-north-1b\"]")).?;
+    defer sub_b.deinit(alloc);
+    try std.testing.expect(sub_b.live_state_json != null);
+
+    var derived = (try store.getNode(alloc, "aws_s3_bucket.derived")).?;
+    defer derived.deinit(alloc);
+    const dstate = derived.live_state_json.?;
+    try std.testing.expect(std.mem.indexOf(u8, dstate, "\"Origin\":\"base\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dstate, "\"Service\":\"s3\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dstate, "\"Joined\":\"substate::v3\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dstate, "\"Tok\":\"ephemeral-secret-ci\"") != null);
+
+    // Ephemeral node MUST NEVER be persisted to GraphStore!
+    try std.testing.expect((try store.getNode(alloc, "ephemeral.aws_ephemeral_token.tok")) == null);
+}
+
 
 
 

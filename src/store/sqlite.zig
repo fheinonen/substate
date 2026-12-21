@@ -180,6 +180,8 @@ pub const SqliteStore = struct {
         .setReconcilePause = setReconcilePauseImpl,
         .clearReconcilePause = clearReconcilePauseImpl,
         .listActiveReconcilePauses = listActiveReconcilePausesImpl,
+        .moveNode = moveNodeImpl,
+        .forgetNode = forgetNodeImpl,
     };
 
     fn fromPtr(ptr: *anyopaque) *SqliteStore {
@@ -1372,6 +1374,101 @@ pub const SqliteStore = struct {
             });
         }
         return try out.toOwnedSlice(alloc);
+    }
+
+    fn moveNodeImpl(ptr: *anyopaque, from_id: []const u8, to_id: []const u8) StoreError!bool {
+        if (std.mem.eql(u8, from_id, to_id)) return false;
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        execSimple(self.db, "BEGIN IMMEDIATE;") catch return error.DatabaseError;
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        // Check `from_id` exists.
+        {
+            const chk = try prepare(self.db, "SELECT 1 FROM nodes WHERE node_id = ?1;");
+            defer _ = c.sqlite3_finalize(chk);
+            try bindText(chk, 1, from_id);
+            if (c.sqlite3_step(chk) != c.SQLITE_ROW) {
+                execSimple(self.db, "ROLLBACK;") catch {};
+                return false;
+            }
+        }
+        // Check `to_id` does not already have live state.
+        {
+            const chk_to = try prepare(self.db, "SELECT live_state_json FROM nodes WHERE node_id = ?1;");
+            defer _ = c.sqlite3_finalize(chk_to);
+            try bindText(chk_to, 1, to_id);
+            if (c.sqlite3_step(chk_to) == c.SQLITE_ROW) {
+                if (c.sqlite3_column_type(chk_to, 0) != c.SQLITE_NULL) {
+                    execSimple(self.db, "ROLLBACK;") catch {};
+                    return false;
+                }
+                const del_skel = try prepare(self.db, "DELETE FROM nodes WHERE node_id = ?1;");
+                defer _ = c.sqlite3_finalize(del_skel);
+                try bindText(del_skel, 1, to_id);
+                if (c.sqlite3_step(del_skel) != c.SQLITE_DONE) return error.DatabaseError;
+            }
+        }
+
+        const upd_node = try prepare(self.db, "UPDATE nodes SET node_id = ?2 WHERE node_id = ?1;");
+        defer _ = c.sqlite3_finalize(upd_node);
+        try bindText(upd_node, 1, from_id);
+        try bindText(upd_node, 2, to_id);
+        if (c.sqlite3_step(upd_node) != c.SQLITE_DONE) return error.DatabaseError;
+
+        const upd_e1 = try prepare(self.db, "UPDATE OR IGNORE edges SET from_node_id = ?2 WHERE from_node_id = ?1;");
+        defer _ = c.sqlite3_finalize(upd_e1);
+        try bindText(upd_e1, 1, from_id);
+        try bindText(upd_e1, 2, to_id);
+        if (c.sqlite3_step(upd_e1) != c.SQLITE_DONE) return error.DatabaseError;
+
+        const upd_e2 = try prepare(self.db, "UPDATE OR IGNORE edges SET to_node_id = ?2 WHERE to_node_id = ?1;");
+        defer _ = c.sqlite3_finalize(upd_e2);
+        try bindText(upd_e2, 1, from_id);
+        try bindText(upd_e2, 2, to_id);
+        if (c.sqlite3_step(upd_e2) != c.SQLITE_DONE) return error.DatabaseError;
+
+        const del_old_e = try prepare(self.db, "DELETE FROM edges WHERE from_node_id = ?1 OR to_node_id = ?1;");
+        defer _ = c.sqlite3_finalize(del_old_e);
+        try bindText(del_old_e, 1, from_id);
+        if (c.sqlite3_step(del_old_e) != c.SQLITE_DONE) return error.DatabaseError;
+
+        const upd_l = try prepare(self.db, "UPDATE OR IGNORE leases SET node_id = ?2 WHERE node_id = ?1;");
+        defer _ = c.sqlite3_finalize(upd_l);
+        try bindText(upd_l, 1, from_id);
+        try bindText(upd_l, 2, to_id);
+        if (c.sqlite3_step(upd_l) != c.SQLITE_DONE) return error.DatabaseError;
+
+        execSimple(self.db, "COMMIT;") catch return error.DatabaseError;
+        return true;
+    }
+
+    fn forgetNodeImpl(ptr: *anyopaque, node_id: []const u8) StoreError!void {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        execSimple(self.db, "BEGIN IMMEDIATE;") catch return error.DatabaseError;
+        errdefer execSimple(self.db, "ROLLBACK;") catch {};
+
+        const d1 = try prepare(self.db, "DELETE FROM edges WHERE from_node_id = ?1 OR to_node_id = ?1;");
+        defer _ = c.sqlite3_finalize(d1);
+        try bindText(d1, 1, node_id);
+        if (c.sqlite3_step(d1) != c.SQLITE_DONE) return error.DatabaseError;
+
+        const d2 = try prepare(self.db, "DELETE FROM leases WHERE node_id = ?1;");
+        defer _ = c.sqlite3_finalize(d2);
+        try bindText(d2, 1, node_id);
+        if (c.sqlite3_step(d2) != c.SQLITE_DONE) return error.DatabaseError;
+
+        const d3 = try prepare(self.db, "DELETE FROM nodes WHERE node_id = ?1;");
+        defer _ = c.sqlite3_finalize(d3);
+        try bindText(d3, 1, node_id);
+        if (c.sqlite3_step(d3) != c.SQLITE_DONE) return error.DatabaseError;
+
+        execSimple(self.db, "COMMIT;") catch return error.DatabaseError;
     }
 
     fn getNodesByIdsImpl(ptr: *anyopaque, alloc: Allocator, node_ids: []const []const u8) StoreError![]NodeRecord {

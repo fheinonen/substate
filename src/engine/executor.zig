@@ -8,6 +8,7 @@ const dag = @import("dag.zig");
 const planner = @import("planner.zig");
 const scheduler = @import("scheduler.zig");
 const resilience = @import("resilience.zig");
+const hcl_runtime = @import("hcl_runtime.zig");
 
 pub const ApplyOptions = struct {
     run_id: []const u8,
@@ -380,13 +381,14 @@ fn sealNoopCandidates(
             else
                 false;
             break :blk st.status != .IN_FLIGHT and
-                (st.desired_config_json == null or
+                (item.imported or
+                    st.desired_config_json == null or
                     !std.mem.eql(u8, st.desired_config_json.?, item.raw_config_json.?) or
                     st.live_state_json == null or
                     !std.mem.eql(u8, st.live_state_json.?, target_live) or
                     pv_diff or
                     st.status != .CLEAN);
-        } else item.kind == .data;
+        } else (item.kind == .data or item.imported);
         if (needs_seal) {
             try noop_to_seal.append(alloc, .{
                 .node_id = item.node_id,
@@ -398,6 +400,8 @@ fn sealNoopCandidates(
                 .schema_version = item.schema_version,
                 .desired_config_json = item.raw_config_json,
                 .live_state_json = target_live,
+                .private_state_blob = item.planned_private_b64,
+                .identity_json = item.planned_identity_json,
                 .status = .CLEAN,
                 .last_observed_at = seal_now,
             });
@@ -651,11 +655,35 @@ pub fn applyPlan(
         live_states.deinit(alloc);
     }
 
+    // Track opened ephemeral resources in-memory during apply and always close them on exit.
+    var open_ephemerals: std.ArrayList(hcl_runtime.OpenEphemeralHandle) = .empty;
+    defer hcl_runtime.closeEphemerals(alloc, &open_ephemerals, providers.client);
+
     for (plan.items) |item| {
         if (item.kind == .data and item.planned_state_json != null) {
             try live_states.put(alloc, item.node_id, try alloc.dupe(u8, item.planned_state_json.?));
         } else if (item.action == .NOOP and item.prior_state_json != null) {
             try live_states.put(alloc, item.node_id, try alloc.dupe(u8, item.prior_state_json.?));
+        } else if (item.kind == .ephemeral) {
+            const raw_ecfg = item.raw_config_json orelse "{}";
+            const rcfg = try hcl_runtime.resolveConfigFull(alloc, raw_ecfg, &live_states, providers);
+            defer alloc.free(rcfg);
+            if (!ir_mod.containsUnknown(alloc, rcfg)) {
+                _ = try providers.ensureOpen(item.provider_key);
+                var eres = try providers.client.ephemeralOpen(.{
+                    .provider_key = item.provider_key,
+                    .type_name = item.type_name,
+                    .config_json = rcfg,
+                });
+                defer eres.deinit();
+                if (eres.has_error_diag) return error.ProviderDiagnosticError;
+                try open_ephemerals.append(alloc, .{
+                    .provider_key = try alloc.dupe(u8, item.provider_key),
+                    .type_name = try alloc.dupe(u8, item.type_name),
+                    .private_b64 = if (eres.private_b64) |pb| try alloc.dupe(u8, pb) else null,
+                });
+                try live_states.put(alloc, item.node_id, try alloc.dupe(u8, eres.result_json));
+            }
         }
     }
 
@@ -693,6 +721,7 @@ pub fn applyPlan(
         io: Io,
         store: gs.GraphStore,
         providers: *planner.ProviderManager,
+        graph_ir: *const ir_mod.GraphIR,
         opts: ApplyOptions,
         chaos: *resilience.ChaosMonkey,
         lease_lost: *std.atomic.Value(bool),
@@ -847,13 +876,42 @@ pub fn applyPlan(
             }
         }
 
-        /// Phase 2 worker: executes CREATE, UPDATE, and the fresh recreate-half of REPLACE nodes
+        /// Phase 3 worker (for `lifecycle.create_before_destroy` REPLACE nodes): destroys the OLD
+        /// cloud instance AFTER the replacement instance has already been created and committed.
+        fn destroyPostReplaceNode(task: scheduler.AdaptiveScheduler.Task) !void {
+            const self: *@This() = @ptrCast(@alignCast(task.ctx));
+            errdefer _ = self.failed_ops.fetchAdd(1, .monotonic);
+            try self.checkActive();
+            const pn = self.mutating_map.get(task.id).?;
+            if (pn.prior_state_json == null) return;
+
+            _ = try self.providers.ensureOpen(pn.provider_key);
+            var ares = try self.resourceApplyWithRetry(.{
+                .provider_key = pn.provider_key,
+                .type_name = pn.type_name,
+                .prior_state_json = pn.prior_state_json,
+                .planned_state_json = null,
+                .config_json = null,
+                .planned_private_b64 = pn.planned_private_b64,
+                .planned_identity_json = pn.planned_identity_json,
+            });
+            defer ares.deinit();
+            if (ares.has_error_diag) return error.ProviderDiagnosticError;
+        }
+
+        /// Phase 2 worker: executes CREATE, UPDATE, FORGET, and the fresh recreate-half of REPLACE nodes
         /// in forward topological order.
         fn executeNode(task: scheduler.AdaptiveScheduler.Task) !void {
             const self: *@This() = @ptrCast(@alignCast(task.ctx));
             errdefer _ = self.failed_ops.fetchAdd(1, .monotonic);
             try self.checkActive();
             const pn = self.mutating_map.get(task.id).?;
+
+            // `removed { lifecycle { destroy = false } }`: forget node from GraphStore with zero cloud calls.
+            if (pn.action == .FORGET) {
+                try self.store.forgetNode(pn.node_id);
+                return;
+            }
 
             _ = try self.providers.ensureOpen(pn.provider_key);
 
@@ -863,7 +921,7 @@ pub fn applyPlan(
                 if (pn.raw_config_json) |raw_cfg| {
                     self.live_mu.lockUncancelable(self.io);
                     defer self.live_mu.unlock(self.io);
-                    resolved_data_cfg = try ir_mod.resolveConfigRefs(self.alloc, raw_cfg, self.live_states);
+                    resolved_data_cfg = try hcl_runtime.resolveConfigFull(self.alloc, raw_cfg, self.live_states, self.providers);
                 } else {
                     resolved_data_cfg = try self.alloc.dupe(u8, pn.resolved_config_json orelse "{}");
                 }
@@ -909,15 +967,25 @@ pub fn applyPlan(
                 else => return,
             };
 
-            // Re-resolve config references against real live upstream states now that prior waves finished.
+            const ir_spec = self.graph_ir.findNode(pn.node_id);
+
+            // Re-resolve config references & deferred `$hcl_expr` against real live upstream states.
             var resolved_cfg: ?[]const u8 = null;
             defer if (resolved_cfg) |s| self.alloc.free(s);
 
             if (pn.action != .DELETE) {
                 if (pn.raw_config_json) |raw_cfg| {
-                    self.live_mu.lockUncancelable(self.io);
-                    defer self.live_mu.unlock(self.io);
-                    resolved_cfg = try ir_mod.resolveConfigRefs(self.alloc, raw_cfg, self.live_states);
+                    const base = blk: {
+                        self.live_mu.lockUncancelable(self.io);
+                        defer self.live_mu.unlock(self.io);
+                        break :blk try hcl_runtime.resolveConfigFull(self.alloc, raw_cfg, self.live_states, self.providers);
+                    };
+                    defer self.alloc.free(base);
+                    if (pn.action != .REPLACE and pn.prior_state_json != null and ir_spec != null and ir_spec.?.lifecycle.ignore_changes.len > 0) {
+                        resolved_cfg = try ir_mod.applyIgnoreChanges(self.alloc, base, pn.prior_state_json.?, ir_spec.?.lifecycle.ignore_changes);
+                    } else {
+                        resolved_cfg = try self.alloc.dupe(u8, base);
+                    }
                 } else if (pn.resolved_config_json) |rc| {
                     resolved_cfg = try self.alloc.dupe(u8, rc);
                 }
@@ -978,7 +1046,6 @@ pub fn applyPlan(
             }
 
             // STEP 2 (Apply): Single cloud resource mutation via tfshim.
-            // (For REPLACE, the old resource was already destroyed in Phase 1 reverse-DAG waves.)
             var ares = try self.resourceApplyWithRetry(.{
                 .provider_key = pn.provider_key,
                 .type_name = pn.type_name,
@@ -990,8 +1057,6 @@ pub fn applyPlan(
             });
             defer ares.deinit();
             if (ares.has_error_diag) {
-                // Preserve any partial live state returned by the provider alongside error diagnostics
-                // so partially-created cloud resources are never orphaned.
                 if (ares.new_state_json != null) {
                     self.store.reconcileNodeState(
                         pn.node_id,
@@ -1044,6 +1109,20 @@ pub fn applyPlan(
                 try self.live_states.put(self.alloc, pn.node_id, dup_ns);
             }
 
+            // Evaluate `lifecycle.postconditions` against the committed post-apply live state.
+            if (ir_spec) |sp| {
+                if (sp.lifecycle.postconditions.len > 0 and ares.new_state_json != null) {
+                    self.live_mu.lockUncancelable(self.io);
+                    defer self.live_mu.unlock(self.io);
+                    for (sp.lifecycle.postconditions) |cond| {
+                        if (try hcl_runtime.evalCondition(self.alloc, cond, self.live_states, ares.new_state_json, self.providers) == .failed) {
+                            std.log.warn("post-apply postcondition failed on {s}: {s}", .{ pn.node_id, cond.error_message });
+                            return error.PostconditionFailed;
+                        }
+                    }
+                }
+            }
+
             switch (pn.action) {
                 .CREATE => _ = self.created.fetchAdd(1, .monotonic),
                 .UPDATE => _ = self.updated.fetchAdd(1, .monotonic),
@@ -1059,6 +1138,7 @@ pub fn applyPlan(
         .io = io,
         .store = store,
         .providers = providers,
+        .graph_ir = graph_ir,
         .opts = opts,
         .chaos = &chaos_monkey,
         .lease_lost = &hb.lease_lost,
@@ -1086,6 +1166,8 @@ pub fn applyPlan(
         defer pre_destroy_ids.deinit(alloc);
         var forward_ids: std.ArrayList([]const u8) = .empty;
         defer forward_ids.deinit(alloc);
+        var post_destroy_ids: std.ArrayList([]const u8) = .empty;
+        defer post_destroy_ids.deinit(alloc);
 
         for (rw.node_ids) |nid| {
             const pn = mutating_map.get(nid).?;
@@ -1093,7 +1175,11 @@ pub fn applyPlan(
                 try pre_destroy_ids.append(alloc, nid);
             } else if (pn.action == .REPLACE) {
                 if (pn.prior_state_json != null) {
-                    try pre_destroy_ids.append(alloc, nid);
+                    if (pn.create_before_destroy) {
+                        try post_destroy_ids.append(alloc, nid);
+                    } else {
+                        try pre_destroy_ids.append(alloc, nid);
+                    }
                 }
                 try forward_ids.append(alloc, nid);
             } else {
@@ -1150,6 +1236,32 @@ pub fn applyPlan(
                     };
                 }
                 sched.runBatch(tasks, ExecCtx.executeNode) catch |err| {
+                    wave_err = err;
+                    break;
+                };
+            }
+        }
+
+        // Phase 3: post-create destroy for `lifecycle.create_before_destroy` REPLACE nodes
+        if (wave_err == null and post_destroy_ids.items.len > 0) {
+            const cbd_waves = try dag.computeWaves(alloc, post_destroy_ids.items, rev_edges.items);
+            defer {
+                for (cbd_waves) |w| alloc.free(w);
+                alloc.free(cbd_waves);
+            }
+            for (cbd_waves) |wave| {
+                const tasks = try alloc.alloc(scheduler.AdaptiveScheduler.Task, wave.len);
+                defer alloc.free(tasks);
+                for (wave, 0..) |nid, i| {
+                    const pn = mutating_map.get(nid).?;
+                    tasks[i] = .{
+                        .id = nid,
+                        .account_id = pn.account_id,
+                        .type_name = pn.type_name,
+                        .ctx = &exec_ctx,
+                    };
+                }
+                sched.runBatch(tasks, ExecCtx.destroyPostReplaceNode) catch |err| {
                     wave_err = err;
                     break;
                 };

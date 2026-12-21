@@ -6,6 +6,7 @@ const gs = @import("../store/graph_store.zig");
 const shim_mod = @import("../shim/client.zig");
 const opentofu = @import("../registry/opentofu.zig");
 const dag = @import("dag.zig");
+const hcl_runtime = @import("hcl_runtime.zig");
 
 pub const PolicyError = error{
     BlastRadiusExceeded,
@@ -17,6 +18,9 @@ pub const PolicyError = error{
     PrefixNotAllowed,
     ShadowModeMutationBlocked,
     PlanDigestMismatch,
+    PreventDestroyViolation,
+    PreconditionFailed,
+    PostconditionFailed,
 };
 
 pub const BlastRadiusPolicy = struct {
@@ -38,7 +42,9 @@ pub const PlanAction = enum {
     UPDATE,
     REPLACE,
     DELETE,
+    FORGET,
     DATA_READ,
+    EPHEMERAL_OPEN,
 
     pub fn toString(self: PlanAction) []const u8 {
         return switch (self) {
@@ -47,14 +53,16 @@ pub const PlanAction = enum {
             .UPDATE => "UPDATE",
             .REPLACE => "REPLACE",
             .DELETE => "DELETE",
+            .FORGET => "FORGET",
             .DATA_READ => "DATA_READ",
+            .EPHEMERAL_OPEN => "EPHEMERAL_OPEN",
         };
     }
 
     pub fn isMutation(self: PlanAction) bool {
         return switch (self) {
-            .CREATE, .UPDATE, .REPLACE, .DELETE => true,
-            .NOOP, .DATA_READ => false,
+            .CREATE, .UPDATE, .REPLACE, .DELETE, .FORGET => true,
+            .NOOP, .DATA_READ, .EPHEMERAL_OPEN => false,
         };
     }
 };
@@ -96,6 +104,8 @@ pub const PlannedNode = struct {
     drifted: bool = false,
     deferred_data: bool = false,
     data_status: DataReadStatus = .none,
+    create_before_destroy: bool = false,
+    imported: bool = false,
     schema_version: i64 = 0,
     prior_state_json: ?[]const u8 = null,
     raw_config_json: ?[]const u8 = null,
@@ -198,6 +208,7 @@ pub const GraphPlan = struct {
     refreshed_count: usize,
     observer_active: bool = false,
     fast_path_enabled: bool = false,
+    check_warnings: usize = 0,
     local_eval_ns: i64,
 
     pub fn deinit(self: *GraphPlan) void {
@@ -540,6 +551,14 @@ pub fn planGraph(
     };
     const fast_path_enabled = !opts.shadow_mode and !effective_force_refresh;
 
+    // 0. Apply `moved` refactoring blocks before loading tracked state so renamed resources
+    //    preserve live state & identity with zero destroy/recreate.
+    if (!opts.shadow_mode and !opts.destroy_all and graph_ir.moves.len > 0) {
+        for (graph_ir.moves) |mv| {
+            _ = try store.moveNode(mv.from, mv.to);
+        }
+    }
+
     // 1. Load existing stored nodes and edges.
     const existing_nodes = try store.listNodes(alloc);
     defer {
@@ -551,6 +570,31 @@ pub fn planGraph(
     defer stored_map.deinit(alloc);
     for (existing_nodes) |*n| {
         try stored_map.put(alloc, n.node_id, n);
+    }
+    if (opts.shadow_mode and !opts.destroy_all and graph_ir.moves.len > 0) {
+        for (graph_ir.moves) |mv| {
+            if (!stored_map.contains(mv.to)) {
+                if (stored_map.get(mv.from)) |rec| {
+                    try stored_map.put(alloc, mv.to, rec);
+                    _ = stored_map.remove(mv.from);
+                }
+            }
+        }
+    }
+
+    // Index `import` and `removed` blocks.
+    var imports_map: std.StringHashMapUnmanaged(*const ir_mod.ImportSpec) = .{};
+    defer imports_map.deinit(alloc);
+    for (graph_ir.imports) |*imp| {
+        try imports_map.put(alloc, imp.to, imp);
+    }
+
+    var removed_forget_set: std.StringHashMapUnmanaged(void) = .{};
+    defer removed_forget_set.deinit(alloc);
+    for (graph_ir.removed) |rem| {
+        if (!rem.destroy) {
+            try removed_forget_set.put(alloc, rem.from, {});
+        }
     }
 
     // Build O(1) IR lookup & incoming-edge index to eliminate O(N*E) scans at 10,000+ nodes.
@@ -571,7 +615,8 @@ pub fn planGraph(
         try gop.value_ptr.append(alloc, e);
     }
 
-    // 2. Sync ONLY new or metadata-changed IR nodes & edges in ONE batched SQLite transaction.
+    // 2. Sync ONLY new or metadata-changed IR nodes & edges in ONE batched transaction.
+    //    Ephemeral resources are NEVER persisted to GraphStore.
     if (!opts.shadow_mode and !opts.destroy_all) {
         var nodes_to_sync: std.ArrayList(gs.NodeRecord) = .empty;
         defer nodes_to_sync.deinit(alloc);
@@ -581,6 +626,7 @@ pub fn planGraph(
         defer edges_to_sync.deinit(alloc);
 
         for (graph_ir.nodes) |node| {
+            if (node.kind == .ephemeral) continue;
             const prev = stored_map.get(node.id);
             const meta_same = if (prev) |p|
                 std.mem.eql(u8, p.account_id, node.account_id) and
@@ -618,6 +664,10 @@ pub fn planGraph(
                 try edge_targets_to_sync.append(alloc, node.id);
                 if (incoming_edges.get(node.id)) |elist| {
                     for (elist.items) |e| {
+                        // Do not persist edges from ephemeral nodes into DB.
+                        if (ir_map.get(e.from_node_id)) |from_spec| {
+                            if (from_spec.kind == .ephemeral) continue;
+                        }
                         try edges_to_sync.append(alloc, .{
                             .from_node_id = e.from_node_id,
                             .to_node_id = e.to_node_id,
@@ -653,7 +703,11 @@ pub fn planGraph(
     const sorted_ids = try dag.topoSort(alloc, ir_ids.items, dag_edges.items);
     defer alloc.free(sorted_ids);
 
-    // Track evaluated states for downstream $ref resolution & $unknown propagation.
+    // Track opened ephemeral resources in-memory and always close them when planGraph exits.
+    var open_ephemerals: std.ArrayList(hcl_runtime.OpenEphemeralHandle) = .empty;
+    defer hcl_runtime.closeEphemerals(alloc, &open_ephemerals, if (providers) |pm| pm.client else null);
+
+    // Track evaluated states for downstream $ref / $hcl_expr resolution & $unknown propagation.
     var eval_states: std.StringHashMapUnmanaged([]const u8) = .{};
     defer {
         var it = eval_states.valueIterator();
@@ -697,6 +751,51 @@ pub fn planGraph(
                 }
             }
 
+            // Ephemeral resources: open in memory, populate `eval_states`, close on defer,
+            // and NEVER persist to GraphStore.
+            if (spec.kind == .ephemeral) {
+                const rcfg = try hcl_runtime.resolveConfigFull(alloc, spec.config_json, &eval_states, providers);
+                if (providers) |pm| {
+                    if (ir_mod.containsUnknown(alloc, rcfg)) {
+                        try eval_states.put(alloc, nid, try alloc.dupe(u8, "{\"$unknown\":true}"));
+                    } else {
+                        _ = try pm.ensureOpen(spec.provider_key);
+                        var eres = try pm.client.ephemeralOpen(.{
+                            .provider_key = spec.provider_key,
+                            .type_name = spec.type_name,
+                            .config_json = rcfg,
+                        });
+                        defer eres.deinit();
+                        if (eres.has_error_diag) {
+                            alloc.free(rcfg);
+                            return error.ProviderDiagnosticError;
+                        }
+                        try open_ephemerals.append(alloc, .{
+                            .provider_key = try alloc.dupe(u8, spec.provider_key),
+                            .type_name = try alloc.dupe(u8, spec.type_name),
+                            .private_b64 = if (eres.private_b64) |pb| try alloc.dupe(u8, pb) else null,
+                        });
+                        try eval_states.put(alloc, nid, try alloc.dupe(u8, eres.result_json));
+                    }
+                } else {
+                    try eval_states.put(alloc, nid, try alloc.dupe(u8, "{}"));
+                }
+
+                try planned_items.append(alloc, .{
+                    .node_id = try alloc.dupe(u8, spec.id),
+                    .account_id = try alloc.dupe(u8, spec.account_id),
+                    .region = try alloc.dupe(u8, spec.region),
+                    .provider_key = try alloc.dupe(u8, spec.provider_key),
+                    .type_name = try alloc.dupe(u8, spec.type_name),
+                    .kind = .ephemeral,
+                    .action = .EPHEMERAL_OPEN,
+                    .raw_config_json = try alloc.dupe(u8, spec.config_json),
+                    .resolved_config_json = rcfg,
+                    .planned_state_json = null, // never expose ephemeral secret in plan state
+                });
+                continue;
+            }
+
             // Fast local path check (shared by both data sources and managed resources).
             const config_unchanged = if (stored) |st|
                 if (st.desired_config_json) |prev_cfg|
@@ -718,15 +817,6 @@ pub fn planGraph(
             const is_stale = opts.max_age_sec > 0 and stored != null and
                 (stored.?.last_observed_at <= 0 or (plan_now_sec - stored.?.last_observed_at) > opts.max_age_sec);
 
-            // Data source evaluation:
-            // - Impure/unobservable data sources (`external`, `http`, `local_*`, `dns_*`, `shell_*`)
-            //   always re-evaluate on `plan` under `.impure` (default) so external script changes
-            //   always surface their exact downstream plan impact.
-            // - Observable cloud data sources (`aws_*`, `google_*`, `azurerm_*`) use the 0 ms cache
-            //   unless config changed, provider version changed, `--max-age` expired, `DRIFTED`,
-            //   upstream dirty, `--refresh`, `--shadow`, or `--data-refresh=all`.
-            // - Defers `data.read` until `apply` when resolved config contains `$unknown`.
-            // - Marks `dirty_upstream` whenever output changes (or is deferred) so downstream resources re-plan.
             if (spec.kind == .data) {
                 const policy_refresh = switch (opts.data_refresh) {
                     .all => true,
@@ -744,9 +834,8 @@ pub fn planGraph(
 
                 if (providers) |pm| {
                     if (needs_read) {
-                        const rcfg = try ir_mod.resolveConfigRefs(alloc, spec.config_json, &eval_states);
+                        const rcfg = try hcl_runtime.resolveConfigFull(alloc, spec.config_json, &eval_states, providers);
                         if (ir_mod.containsUnknown(alloc, rcfg)) {
-                            // Upstream attribute is unknown during plan -> defer data.read until apply!
                             deferred_data = true;
                             data_status = .deferred;
                             resolved_data_cfg = rcfg;
@@ -790,6 +879,22 @@ pub fn planGraph(
                     try eval_states.put(alloc, nid, try alloc.dupe(u8, "{}"));
                 }
 
+                // Evaluate data source preconditions & postconditions.
+                for (spec.lifecycle.preconditions) |cond| {
+                    if (try hcl_runtime.evalCondition(alloc, cond, &eval_states, null, providers) == .failed) {
+                        std.log.warn("precondition failed on {s}: {s}", .{ nid, cond.error_message });
+                        return error.PreconditionFailed;
+                    }
+                }
+                if (data_state) |ds| {
+                    for (spec.lifecycle.postconditions) |cond| {
+                        if (try hcl_runtime.evalCondition(alloc, cond, &eval_states, ds, providers) == .failed) {
+                            std.log.warn("postcondition failed on {s}: {s}", .{ nid, cond.error_message });
+                            return error.PostconditionFailed;
+                        }
+                    }
+                }
+
                 try planned_items.append(alloc, .{
                     .node_id = try alloc.dupe(u8, spec.id),
                     .account_id = try alloc.dupe(u8, spec.account_id),
@@ -809,7 +914,20 @@ pub fn planGraph(
                 continue;
             }
 
+            // Check `lifecycle.replace_triggered_by` upstream triggers.
+            var force_replace_trigger = false;
+            for (spec.lifecycle.replace_triggered_by) |trig_id| {
+                if (dirty_upstream.contains(trig_id)) {
+                    force_replace_trigger = true;
+                    break;
+                }
+            }
+
+            const has_pending_import = imports_map.contains(nid) and (stored == null or stored.?.live_state_json == null);
+            const has_preconditions = spec.lifecycle.preconditions.len > 0;
+
             const is_clean_local = !effective_force_refresh and !opts.shadow_mode and !has_dirty_dep and !is_stale and
+                !force_replace_trigger and !has_pending_import and !has_preconditions and
                 provider_version_unchanged and
                 stored != null and stored.?.status == .CLEAN and stored.?.live_state_json != null and config_unchanged;
 
@@ -825,6 +943,7 @@ pub fn planGraph(
                     .type_name = try alloc.dupe(u8, spec.type_name),
                     .kind = .resource,
                     .action = .NOOP,
+                    .create_before_destroy = spec.lifecycle.create_before_destroy,
                     .schema_version = stored.?.schema_version,
                     .prior_state_json = try alloc.dupe(u8, live),
                     .raw_config_json = try alloc.dupe(u8, spec.config_json),
@@ -834,7 +953,15 @@ pub fn planGraph(
                 continue;
             }
 
-            // Slow/dirty path: refresh (if applicable) + plan via tfshim.
+            // Evaluate `lifecycle.preconditions` before mutating/planning.
+            for (spec.lifecycle.preconditions) |cond| {
+                if (try hcl_runtime.evalCondition(alloc, cond, &eval_states, null, providers) == .failed) {
+                    std.log.warn("precondition failed on {s}: {s}", .{ nid, cond.error_message });
+                    return error.PreconditionFailed;
+                }
+            }
+
+            // Slow/dirty path: refresh (or import) + plan via tfshim.
             var prior_state: ?[]const u8 = if (stored) |st|
                 if (st.live_state_json) |ls| try alloc.dupe(u8, ls) else null
             else
@@ -854,9 +981,41 @@ pub fn planGraph(
             errdefer if (prior_identity) |s| alloc.free(s);
 
             var drifted = (stored != null and stored.?.status == .DRIFTED);
+            var imported = false;
 
-            // Refresh live state when requested (shadow mode, no active observer, drifted, stale, provider upgraded, or refresh_dirty).
-            const should_refresh = prior_state != null and providers != null and
+            // Resolve config references + deferred `$hcl_expr` (injecting per-resource region if needed).
+            const base_resolved = try hcl_runtime.resolveConfigFull(alloc, spec.config_json, &eval_states, providers);
+            defer alloc.free(base_resolved);
+            const region_resolved = try injectRegionIfNeeded(alloc, base_resolved, spec.region);
+            defer alloc.free(region_resolved);
+
+            // Handle `import` block when resource is not yet in state: read existing live cloud object.
+            if (prior_state == null and providers != null) {
+                if (imports_map.get(nid)) |imp| {
+                    const pm = providers.?;
+                    const imp_pk = imp.provider_key orelse spec.provider_key;
+                    _ = try pm.ensureOpen(imp_pk);
+                    const seed_json = try buildImportSeedJson(alloc, imp.id, region_resolved);
+                    defer alloc.free(seed_json);
+                    var rres = try pm.client.resourceRead(.{
+                        .provider_key = imp_pk,
+                        .type_name = spec.type_name,
+                        .current_state_json = seed_json,
+                    });
+                    defer rres.deinit();
+                    if (rres.has_error_diag) return error.ProviderDiagnosticError;
+                    if (rres.new_state_json) |ns| {
+                        prior_state = try alloc.dupe(u8, ns);
+                        if (rres.private_b64) |np| prior_private = try alloc.dupe(u8, np);
+                        if (rres.new_identity_json) |ni| prior_identity = try alloc.dupe(u8, ni);
+                        imported = true;
+                        refreshed_count += 1;
+                    }
+                }
+            }
+
+            // Refresh live state when requested.
+            const should_refresh = !imported and prior_state != null and providers != null and
                 (opts.shadow_mode or effective_force_refresh or is_stale or !provider_version_unchanged or (opts.refresh_dirty and (drifted or !config_unchanged or stored.?.status == .RECONCILE_NEEDED)));
 
             if (should_refresh) {
@@ -881,34 +1040,47 @@ pub fn planGraph(
                 if (remote_changed) {
                     drifted = true;
                 } else if (!opts.shadow_mode and stored != null and stored.?.status == .CLEAN) {
-                    // Live resource.read confirmed no drift; bump last_observed_at safely
-                    // (guarded against IN_FLIGHT / active leases) so subsequent plans stay fast.
                     store.markNodeStatus(nid, .CLEAN, plan_now_sec) catch {};
                 }
                 alloc.free(prior_state.?);
+                prior_state = null;
                 prior_state = if (rres.new_state_json) |ns| try alloc.dupe(u8, ns) else null;
 
                 if (rres.private_b64) |np| {
-                    if (prior_private) |old| alloc.free(old);
+                    if (prior_private) |old| {
+                        alloc.free(old);
+                        prior_private = null;
+                    }
                     prior_private = try alloc.dupe(u8, np);
                 }
                 if (rres.new_identity_json) |ni| {
-                    if (prior_identity) |old| alloc.free(old);
+                    if (prior_identity) |old| {
+                        alloc.free(old);
+                        prior_identity = null;
+                    }
                     prior_identity = try alloc.dupe(u8, ni);
                 }
             }
 
-            // Resolve config references (injecting node's per-resource region if not explicitly set).
-            const base_resolved = try ir_mod.resolveConfigRefs(alloc, spec.config_json, &eval_states);
-            defer alloc.free(base_resolved);
-            const resolved_cfg = try injectRegionIfNeeded(alloc, base_resolved, spec.region);
+            // Apply `lifecycle.ignore_changes` over `prior_state` before planning.
+            const resolved_cfg = if (prior_state != null and spec.lifecycle.ignore_changes.len > 0)
+                try ir_mod.applyIgnoreChanges(alloc, region_resolved, prior_state.?, spec.lifecycle.ignore_changes)
+            else
+                try alloc.dupe(u8, region_resolved);
             errdefer alloc.free(resolved_cfg);
 
             var action: PlanAction = .NOOP;
             var planned_state: ?[]const u8 = null;
+            errdefer if (planned_state) |s| alloc.free(s);
             var planned_priv: ?[]const u8 = null;
+            errdefer if (planned_priv) |s| alloc.free(s);
             var planned_id: ?[]const u8 = null;
+            errdefer if (planned_id) |s| alloc.free(s);
             var requires_replace: []const []const u8 = &.{};
+            errdefer {
+                for (requires_replace) |r| alloc.free(r);
+                if (requires_replace.len > 0) alloc.free(requires_replace);
+            }
             var schema_ver: i64 = if (stored) |st| st.schema_version else 0;
 
             if (providers) |pm| {
@@ -937,10 +1109,13 @@ pub fn planGraph(
 
                 if (prior_state == null) {
                     action = .CREATE;
-                } else if (requires_replace.len > 0) {
+                } else if (requires_replace.len > 0 or force_replace_trigger) {
                     action = .REPLACE;
-                    // Match Terraform Core: compute a fresh create plan (prior=null) so computed
-                    // attributes (id, arn, etc.) become $unknown and cascade to downstream dependents.
+                    if (requires_replace.len == 0 and force_replace_trigger) {
+                        const rr = try alloc.alloc([]const u8, 1);
+                        rr[0] = try alloc.dupe(u8, "lifecycle.replace_triggered_by");
+                        requires_replace = rr;
+                    }
                     var create_pres = try pm.client.resourcePlan(.{
                         .provider_key = spec.provider_key,
                         .type_name = spec.type_name,
@@ -951,16 +1126,24 @@ pub fn planGraph(
                     });
                     defer create_pres.deinit();
                     if (!create_pres.has_error_diag and create_pres.planned_state_json != null) {
-                        if (planned_state) |old_ps| alloc.free(old_ps);
+                        if (planned_state) |old_ps| {
+                            alloc.free(old_ps);
+                            planned_state = null;
+                        }
                         planned_state = try alloc.dupe(u8, create_pres.planned_state_json.?);
                     }
-                    // Preserve prior private/identity for destroying the old resource in Phase 1.
                     if (prior_private) |pp| {
-                        if (planned_priv) |old_pp| alloc.free(old_pp);
+                        if (planned_priv) |old_pp| {
+                            alloc.free(old_pp);
+                            planned_priv = null;
+                        }
                         planned_priv = try alloc.dupe(u8, pp);
                     }
                     if (prior_identity) |pi| {
-                        if (planned_id) |old_pi| alloc.free(old_pi);
+                        if (planned_id) |old_pi| {
+                            alloc.free(old_pi);
+                            planned_id = null;
+                        }
                         planned_id = try alloc.dupe(u8, pi);
                     }
                 } else if (planned_state) |ps| {
@@ -972,21 +1155,44 @@ pub fn planGraph(
                     }
                 }
             } else {
-                // Offline local-only diff fallback when no provider binary is attached.
                 planned_state = try alloc.dupe(u8, resolved_cfg);
                 if (prior_state == null) {
                     action = .CREATE;
+                } else if (force_replace_trigger) {
+                    action = .REPLACE;
                 } else if (!config_unchanged or drifted) {
                     action = .UPDATE;
                 }
             }
 
-            if (prior_private) |pp| alloc.free(pp);
-            if (prior_identity) |pi| alloc.free(pi);
+            if (prior_private) |pp| {
+                alloc.free(pp);
+                prior_private = null;
+            }
+            if (prior_identity) |pi| {
+                alloc.free(pi);
+                prior_identity = null;
+            }
 
+            // Enforce `lifecycle.prevent_destroy` on REPLACE.
+            if (action == .REPLACE and spec.lifecycle.prevent_destroy) {
+                std.log.warn("lifecycle.prevent_destroy blocked REPLACE on {s}", .{nid});
+                return error.PreventDestroyViolation;
+            }
+
+            // Evaluate `lifecycle.postconditions` when planned_state is known.
             if (planned_state) |ps| {
+                if (!ir_mod.containsUnknown(alloc, ps)) {
+                    for (spec.lifecycle.postconditions) |cond| {
+                        if (try hcl_runtime.evalCondition(alloc, cond, &eval_states, ps, providers) == .failed) {
+                            std.log.warn("postcondition failed on {s}: {s}", .{ nid, cond.error_message });
+                            return error.PostconditionFailed;
+                        }
+                    }
+                }
                 try eval_states.put(alloc, nid, try alloc.dupe(u8, ps));
             }
+
             if (action.isMutation()) {
                 try dirty_upstream.put(alloc, nid, {});
                 try dirty_ids.append(alloc, try alloc.dupe(u8, nid));
@@ -1003,6 +1209,8 @@ pub fn planGraph(
                 .kind = .resource,
                 .action = action,
                 .drifted = drifted,
+                .create_before_destroy = spec.lifecycle.create_before_destroy,
+                .imported = imported,
                 .schema_version = schema_ver,
                 .prior_state_json = prior_state,
                 .raw_config_json = try alloc.dupe(u8, spec.config_json),
@@ -1016,7 +1224,7 @@ pub fn planGraph(
         }
     }
 
-    // 4. Plan deletes for resources removed from IR (or all resources if destroy_all) in reverse DAG order.
+    // 4. Plan deletes (or FORGET for `removed { lifecycle { destroy = false } }`) in reverse DAG order.
     var ir_set: std.StringHashMapUnmanaged(void) = .{};
     defer ir_set.deinit(alloc);
     if (!opts.destroy_all) {
@@ -1040,7 +1248,6 @@ pub fn planGraph(
         var del_edges: std.ArrayList(dag.Edge) = .empty;
         defer del_edges.deinit(alloc);
         for (stored_edges) |e| {
-            // Reverse edge direction so dependents are destroyed BEFORE dependencies!
             try del_edges.append(alloc, .{ .from = e.to_node_id, .to = e.from_node_id });
         }
         const del_sorted = try dag.topoSort(alloc, del_ids.items, del_edges.items);
@@ -1048,6 +1255,15 @@ pub fn planGraph(
 
         for (del_sorted) |nid| {
             const st = stored_map.get(nid).?;
+            const is_forget = !opts.destroy_all and removed_forget_set.contains(nid);
+            if (!is_forget) {
+                if (ir_map.get(nid)) |spec| {
+                    if (spec.lifecycle.prevent_destroy) {
+                        std.log.warn("lifecycle.prevent_destroy blocked DELETE on {s}", .{nid});
+                        return error.PreventDestroyViolation;
+                    }
+                }
+            }
             try dirty_ids.append(alloc, try alloc.dupe(u8, nid));
             try touched_accounts_set.put(alloc, st.account_id, {});
             try planned_items.append(alloc, .{
@@ -1057,13 +1273,25 @@ pub fn planGraph(
                 .provider_key = try alloc.dupe(u8, st.provider_key),
                 .type_name = try alloc.dupe(u8, st.type_name),
                 .kind = .resource,
-                .action = .DELETE,
+                .action = if (is_forget) .FORGET else .DELETE,
                 .schema_version = st.schema_version,
                 .prior_state_json = try alloc.dupe(u8, st.live_state_json.?),
                 .planned_private_b64 = if (st.private_state_blob) |pb| try alloc.dupe(u8, pb) else null,
                 .planned_identity_json = if (st.identity_json) |ij| try alloc.dupe(u8, ij) else null,
                 .expected_state_hash = computeNodeStateHash(st),
             });
+        }
+    }
+
+    // 5. Evaluate `check` blocks (non-fatal warnings matching OpenTofu semantics).
+    var check_warnings: usize = 0;
+    for (graph_ir.checks) |chk| {
+        for (chk.assertions) |assertion| {
+            const outcome = hcl_runtime.evalCondition(alloc, assertion, &eval_states, null, providers) catch .unknown;
+            if (outcome == .failed) {
+                check_warnings += 1;
+                std.log.warn("[CHECK WARNING] check.{s}: {s}", .{ chk.name, assertion.error_message });
+            }
         }
     }
 
@@ -1092,9 +1320,26 @@ pub fn planGraph(
         .refreshed_count = refreshed_count,
         .observer_active = observer_active,
         .fast_path_enabled = fast_path_enabled,
+        .check_warnings = check_warnings,
         .local_eval_ns = @intCast(end_ns - start_ns),
     };
     return plan;
+}
+
+fn buildImportSeedJson(alloc: Allocator, import_id: []const u8, resolved_cfg_json: []const u8) ![]const u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var obj: std.json.ObjectMap = .empty;
+    if (std.json.parseFromSlice(std.json.Value, a, resolved_cfg_json, .{})) |p| {
+        if (p.value == .object) {
+            if (p.value.object.get("region")) |rv| try obj.put(a, "region", rv);
+            if (p.value.object.get("bucket")) |bv| try obj.put(a, "bucket", bv);
+        }
+    } else |_| {}
+    try obj.put(a, "id", .{ .string = import_id });
+    return try ir_mod.stringifyValue(alloc, .{ .object = obj });
 }
 
 fn isDataNode(node_id: []const u8, ir_map: *const std.StringHashMapUnmanaged(*const ir_mod.NodeSpec)) bool {

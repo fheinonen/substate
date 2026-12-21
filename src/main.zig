@@ -675,7 +675,7 @@ fn runCli(init: std.process.Init) !void {
     var maybe_ir: ?substate.graph_ir.GraphIR = null;
     var raw_ir_bytes: []const u8 = "";
     if (cfg.positionals.items.len >= 1) {
-        raw_ir_bytes = try loadRawGraphIR(alloc, io, cfg.positionals.items[0], &cfg, init.environ_map);
+        raw_ir_bytes = try loadRawGraphIRWithStore(alloc, io, cfg.positionals.items[0], &cfg, init.environ_map, store, shim_client);
         maybe_ir = try substate.graph_ir.parseGraphIR(alloc, raw_ir_bytes);
     }
     defer if (maybe_ir) |*ir| ir.deinit();
@@ -1209,15 +1209,18 @@ fn printPlan(alloc: Allocator, out: anytype, plan: *const substate.planner.Graph
         plan.refreshed_count,
         eval_ms,
     });
+    if (plan.check_warnings > 0) {
+        try out.print("  [WARN] {d} check assertion(s) failed\n", .{plan.check_warnings});
+    }
     for (plan.items) |item| {
-        if (item.action == .NOOP and !item.drifted) continue;
+        if (item.action == .NOOP and !item.drifted and !item.imported) continue;
         const data_tag: []const u8 = if (item.kind == .data) switch (item.data_status) {
             .changed => " [re-read: CHANGED]",
             .unchanged => " [re-read: unchanged]",
             .deferred => " [DEFERRED until apply]",
             .cached => " [cached]",
             .none => "",
-        } else "";
+        } else if (item.imported) " [IMPORTED]" else "";
         const unknown_tag: []const u8 = if (item.kind == .resource and item.action.isMutation() and
             item.resolved_config_json != null and substate.graph_ir.containsUnknown(alloc, item.resolved_config_json.?))
             " (known after apply)"
@@ -1236,26 +1239,100 @@ fn printPlan(alloc: Allocator, out: anytype, plan: *const substate.planner.Graph
     }
 }
 
-/// Loads Graph IR v1 JSON transparently from:
-/// - An HCL/OpenTofu directory (or `.tf` file inside it), compiled read-only in memory via
-///   `$SUBSTATE_HCL_COMPILER` (default `scripts/tofu-to-ir.py`) with zero intermediate IR files.
-/// - A `.pkl` file, evaluated in memory via `$SUBSTATE_PKL_BIN` (default `pkl eval`).
-/// - A Graph IR v1 `.json` file read directly from disk.
-fn loadRawGraphIR(
+/// Loads Graph IR v1 JSON transparently from HCL2, `.pkl`, or raw `.ir.json`.
+/// For HCL2 directories, automatically supports two-phase data-backed `count`/`for_each`/`locals`:
+/// Pass 1 injects cached `data.*` states from `GraphStore` (0 provider calls when warm);
+/// if `needs_data` is non-empty, resolves those exact `data` sources via `ProviderManager`
+/// and runs Pass 2 to expand the full graph.
+fn loadRawGraphIRWithStore(
     alloc: Allocator,
     io: Io,
     target_path: []const u8,
     cfg: *const CliConfig,
     env_map: *const std.process.Environ.Map,
+    store: substate.graph_store.GraphStore,
+    shim_client: *substate.shim.Client,
 ) ![]u8 {
+    var hcl_dir_opt: ?[]const u8 = null;
     if (Io.Dir.cwd().openDir(io, target_path, .{})) |dir| {
         dir.close(io);
-        return compileHclDirToIR(alloc, io, target_path, cfg, env_map);
-    } else |_| {}
+        hcl_dir_opt = target_path;
+    } else |_| {
+        if (std.mem.endsWith(u8, target_path, ".tf")) {
+            hcl_dir_opt = std.fs.path.dirname(target_path) orelse ".";
+        }
+    }
 
-    if (std.mem.endsWith(u8, target_path, ".tf")) {
-        const dir_path = std.fs.path.dirname(target_path) orelse ".";
-        return compileHclDirToIR(alloc, io, dir_path, cfg, env_map);
+    if (hcl_dir_opt) |hcl_dir| {
+        // Seed data_states map from cached GraphStore `data.*` nodes when available.
+        var data_states: std.StringHashMapUnmanaged([]const u8) = .{};
+        defer {
+            var it = data_states.iterator();
+            while (it.next()) |e| {
+                alloc.free(e.key_ptr.*);
+                alloc.free(e.value_ptr.*);
+            }
+            data_states.deinit(alloc);
+        }
+
+        if (store.listNodes(alloc)) |stored_nodes| {
+            defer {
+                for (stored_nodes) |*n| n.deinit(alloc);
+                alloc.free(stored_nodes);
+            }
+            for (stored_nodes) |n| {
+                if (n.live_state_json) |ls| {
+                    if (std.mem.startsWith(u8, n.node_id, "data.") or std.mem.indexOf(u8, n.node_id, ".data.") != null) {
+                        try data_states.put(alloc, try alloc.dupe(u8, n.node_id), try alloc.dupe(u8, ls));
+                    }
+                }
+            }
+        } else |_| {}
+
+        const tmp_path = try std.fmt.allocPrint(alloc, "/tmp/substate-data-states-{d}.json", .{Io.Clock.real.now(io).nanoseconds});
+        defer {
+            Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+            alloc.free(tmp_path);
+        }
+
+        var pass1_file: ?[]const u8 = null;
+        if (data_states.count() > 0) {
+            try writeDataStatesFile(alloc, io, tmp_path, &data_states);
+            pass1_file = tmp_path;
+        }
+
+        const pass1_bytes = try compileHclDirToIR(alloc, io, hcl_dir, cfg, env_map, pass1_file);
+        var pass1_ir = substate.graph_ir.parseGraphIR(alloc, pass1_bytes) catch return pass1_bytes;
+        defer pass1_ir.deinit();
+
+        if (pass1_ir.needs_data.len == 0) {
+            return pass1_bytes;
+        }
+
+        // Two-phase data-backed expansion: resolve missing `data.*` nodes via ProviderManager
+        // and recompile Pass 2 with concrete data values!
+        var temp_pm = substate.planner.ProviderManager.init(alloc, io, shim_client, &pass1_ir, cfg.provider_bin);
+        defer temp_pm.deinit();
+
+        for (pass1_ir.needs_data) |dnid| {
+            if (data_states.contains(dnid)) continue;
+            const dspec = pass1_ir.findNode(dnid) orelse continue;
+            _ = try temp_pm.ensureOpen(dspec.provider_key);
+            const rcfg = try substate.graph_ir.resolveConfigRefs(alloc, dspec.config_json, &data_states);
+            defer alloc.free(rcfg);
+            var dres = try shim_client.dataRead(.{
+                .provider_key = dspec.provider_key,
+                .type_name = dspec.type_name,
+                .config_json = rcfg,
+            });
+            defer dres.deinit();
+            if (dres.has_error_diag) return error.ProviderDiagnosticError;
+            try data_states.put(alloc, try alloc.dupe(u8, dnid), try alloc.dupe(u8, dres.state_json));
+        }
+
+        alloc.free(pass1_bytes);
+        try writeDataStatesFile(alloc, io, tmp_path, &data_states);
+        return compileHclDirToIR(alloc, io, hcl_dir, cfg, env_map, tmp_path);
     }
 
     if (std.mem.endsWith(u8, target_path, ".pkl")) {
@@ -1266,12 +1343,36 @@ fn loadRawGraphIR(
     return try Io.Dir.cwd().readFileAlloc(io, target_path, alloc, .limited(64 * 1024 * 1024));
 }
 
+fn writeDataStatesFile(
+    alloc: Allocator,
+    io: Io,
+    path: []const u8,
+    data_states: *const std.StringHashMapUnmanaged([]const u8),
+) !void {
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    const w = &buf.writer;
+    try w.writeByte('{');
+    var first = true;
+    var it = data_states.iterator();
+    while (it.next()) |entry| {
+        if (!first) try w.writeByte(',');
+        first = false;
+        try substate.shim.writeJsonString(w, entry.key_ptr.*);
+        try w.writeByte(':');
+        try w.writeAll(entry.value_ptr.*);
+    }
+    try w.writeByte('}');
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = buf.written() });
+}
+
 fn compileHclDirToIR(
     alloc: Allocator,
     io: Io,
     hcl_dir: []const u8,
     cfg: *const CliConfig,
     env_map: *const std.process.Environ.Map,
+    data_states_file: ?[]const u8,
 ) ![]u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(alloc);
@@ -1328,6 +1429,9 @@ fn compileHclDirToIR(
     }
     for (cfg.hcl_var_files.items) |vf| {
         try argv.appendSlice(alloc, &.{ "--var-file", vf });
+    }
+    if (data_states_file) |dsf| {
+        try argv.appendSlice(alloc, &.{ "--data-states", dsf });
     }
     if (env_map.get("AWS_ENDPOINT_URL")) |ep| {
         if (ep.len > 0) try argv.append(alloc, "--s3-path-style");

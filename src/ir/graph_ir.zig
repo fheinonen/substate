@@ -4,11 +4,13 @@ const Allocator = std.mem.Allocator;
 pub const NodeKind = enum {
     resource,
     data,
+    ephemeral,
 
     pub fn toString(self: NodeKind) []const u8 {
         return switch (self) {
             .resource => "resource",
             .data => "data",
+            .ephemeral => "ephemeral",
         };
     }
 };
@@ -42,6 +44,41 @@ pub const EdgeSpec = struct {
     ref_path: []const u8,
 };
 
+pub const ConditionSpec = struct {
+    condition_json: []const u8, // "true", "false", or {"$hcl_expr": ...} JSON
+    error_message: []const u8,
+};
+
+pub const LifecycleSpec = struct {
+    prevent_destroy: bool = false,
+    create_before_destroy: bool = false,
+    ignore_changes: []const []const u8 = &.{},
+    replace_triggered_by: []const []const u8 = &.{},
+    preconditions: []const ConditionSpec = &.{},
+    postconditions: []const ConditionSpec = &.{},
+};
+
+pub const MoveSpec = struct {
+    from: []const u8,
+    to: []const u8,
+};
+
+pub const ImportSpec = struct {
+    to: []const u8,
+    id: []const u8,
+    provider_key: ?[]const u8 = null,
+};
+
+pub const RemovedSpec = struct {
+    from: []const u8,
+    destroy: bool = true,
+};
+
+pub const CheckSpec = struct {
+    name: []const u8,
+    assertions: []const ConditionSpec,
+};
+
 pub const NodeSpec = struct {
     id: []const u8,
     kind: NodeKind,
@@ -51,6 +88,7 @@ pub const NodeSpec = struct {
     type_name: []const u8,
     config_json: []const u8,
     depends_on: []const []const u8,
+    lifecycle: LifecycleSpec = .{},
 };
 
 pub const GraphIR = struct {
@@ -59,6 +97,11 @@ pub const GraphIR = struct {
     providers: []ProviderConfig,
     nodes: []NodeSpec,
     edges: []EdgeSpec,
+    moves: []MoveSpec = &.{},
+    imports: []ImportSpec = &.{},
+    removed: []RemovedSpec = &.{},
+    checks: []CheckSpec = &.{},
+    needs_data: [][]const u8 = &.{},
 
     pub fn deinit(self: *GraphIR) void {
         self.arena.deinit();
@@ -209,7 +252,12 @@ pub fn parseGraphIR(backing_allocator: Allocator, input: []const u8) ParseError!
         } else try std.fmt.allocPrint(alloc, "aws:{s}", .{account_id});
 
         const kind: NodeKind = if (obj.get("kind")) |kv| switch (kv) {
-            .string => |s| if (std.mem.eql(u8, s, "data")) .data else .resource,
+            .string => |s| if (std.mem.eql(u8, s, "data"))
+                .data
+            else if (std.mem.eql(u8, s, "ephemeral"))
+                .ephemeral
+            else
+                .resource,
             else => return error.InvalidFieldType,
         } else .resource;
 
@@ -238,6 +286,8 @@ pub fn parseGraphIR(backing_allocator: Allocator, input: []const u8) ParseError!
         try extractRefEdges(alloc, id, config_val, &edges_list);
         const config_json = try stringifyValue(alloc, config_val);
 
+        const lifecycle = if (obj.get("lifecycle")) |lcv| try parseLifecycle(alloc, lcv) else LifecycleSpec{};
+
         try nodes_list.append(alloc, .{
             .id = id,
             .kind = kind,
@@ -247,7 +297,72 @@ pub fn parseGraphIR(backing_allocator: Allocator, input: []const u8) ParseError!
             .type_name = type_name,
             .config_json = config_json,
             .depends_on = try deps_list.toOwnedSlice(alloc),
+            .lifecycle = lifecycle,
         });
+    }
+
+    // Parse optional top-level `moves`, `imports`, `removed`, `checks`, `needs_data`.
+    var moves_list: std.ArrayList(MoveSpec) = .empty;
+    if (root.get("moves")) |mv| {
+        if (mv == .array) {
+            for (mv.array.items) |item| {
+                if (item != .object) continue;
+                const from_s = getOptionalString(alloc, item.object, "from") orelse continue;
+                const to_s = getOptionalString(alloc, item.object, "to") orelse continue;
+                try moves_list.append(alloc, .{ .from = from_s, .to = to_s });
+            }
+        }
+    }
+
+    var imports_list: std.ArrayList(ImportSpec) = .empty;
+    if (root.get("imports")) |iv| {
+        if (iv == .array) {
+            for (iv.array.items) |item| {
+                if (item != .object) continue;
+                const to_s = getOptionalString(alloc, item.object, "to") orelse continue;
+                const id_s = getOptionalString(alloc, item.object, "id") orelse continue;
+                const pk_s = getOptionalString(alloc, item.object, "provider_key");
+                try imports_list.append(alloc, .{ .to = to_s, .id = id_s, .provider_key = pk_s });
+            }
+        }
+    }
+
+    var removed_list: std.ArrayList(RemovedSpec) = .empty;
+    if (root.get("removed")) |rv| {
+        if (rv == .array) {
+            for (rv.array.items) |item| {
+                if (item != .object) continue;
+                const from_s = getOptionalString(alloc, item.object, "from") orelse continue;
+                const destroy = if (item.object.get("destroy")) |dv| switch (dv) {
+                    .bool => |b| b,
+                    else => true,
+                } else true;
+                try removed_list.append(alloc, .{ .from = from_s, .destroy = destroy });
+            }
+        }
+    }
+
+    var checks_list: std.ArrayList(CheckSpec) = .empty;
+    if (root.get("checks")) |cv| {
+        if (cv == .array) {
+            for (cv.array.items) |item| {
+                if (item != .object) continue;
+                const name_s = getOptionalString(alloc, item.object, "name") orelse try alloc.dupe(u8, "");
+                const assertions = try parseConditionsArray(alloc, item.object.get("assertions"));
+                try checks_list.append(alloc, .{ .name = name_s, .assertions = assertions });
+            }
+        }
+    }
+
+    var needs_data_list: std.ArrayList([]const u8) = .empty;
+    if (root.get("needs_data")) |ndv| {
+        if (ndv == .array) {
+            for (ndv.array.items) |item| {
+                if (item == .string) {
+                    try needs_data_list.append(alloc, try alloc.dupe(u8, item.string));
+                }
+            }
+        }
     }
 
     return .{
@@ -256,6 +371,61 @@ pub fn parseGraphIR(backing_allocator: Allocator, input: []const u8) ParseError!
         .providers = try providers_list.toOwnedSlice(alloc),
         .nodes = try nodes_list.toOwnedSlice(alloc),
         .edges = try edges_list.toOwnedSlice(alloc),
+        .moves = try moves_list.toOwnedSlice(alloc),
+        .imports = try imports_list.toOwnedSlice(alloc),
+        .removed = try removed_list.toOwnedSlice(alloc),
+        .checks = try checks_list.toOwnedSlice(alloc),
+        .needs_data = try needs_data_list.toOwnedSlice(alloc),
+    };
+}
+
+fn getOptionalString(alloc: Allocator, obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const val = obj.get(key) orelse return null;
+    return switch (val) {
+        .string => |s| if (s.len > 0) alloc.dupe(u8, s) catch null else null,
+        else => null,
+    };
+}
+
+fn parseStringArray(alloc: Allocator, maybe_val: ?std.json.Value) Allocator.Error![]const []const u8 {
+    const val = maybe_val orelse return &.{};
+    if (val != .array) return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (val.array.items) |item| {
+        if (item == .string) {
+            try out.append(alloc, try alloc.dupe(u8, item.string));
+        }
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+fn parseConditionsArray(alloc: Allocator, maybe_val: ?std.json.Value) Allocator.Error![]const ConditionSpec {
+    const val = maybe_val orelse return &.{};
+    if (val != .array) return &.{};
+    var out: std.ArrayList(ConditionSpec) = .empty;
+    for (val.array.items) |item| {
+        if (item != .object) continue;
+        const cond_v = item.object.get("condition") orelse continue;
+        const cond_json = try stringifyValue(alloc, cond_v);
+        const msg = getOptionalString(alloc, item.object, "error_message") orelse try alloc.dupe(u8, "condition failed");
+        try out.append(alloc, .{
+            .condition_json = cond_json,
+            .error_message = msg,
+        });
+    }
+    return try out.toOwnedSlice(alloc);
+}
+
+fn parseLifecycle(alloc: Allocator, val: std.json.Value) ParseError!LifecycleSpec {
+    if (val != .object) return .{};
+    const obj = val.object;
+    return .{
+        .prevent_destroy = if (obj.get("prevent_destroy")) |v| (v == .bool and v.bool) else false,
+        .create_before_destroy = if (obj.get("create_before_destroy")) |v| (v == .bool and v.bool) else false,
+        .ignore_changes = try parseStringArray(alloc, obj.get("ignore_changes")),
+        .replace_triggered_by = try parseStringArray(alloc, obj.get("replace_triggered_by")),
+        .preconditions = try parseConditionsArray(alloc, obj.get("preconditions")),
+        .postconditions = try parseConditionsArray(alloc, obj.get("postconditions")),
     };
 }
 
@@ -290,6 +460,28 @@ fn extractRefEdges(
                     return;
                 }
             }
+            if (obj.get("$hcl_expr") != null) {
+                if (obj.get("deps")) |deps_v| {
+                    if (deps_v == .array) {
+                        for (deps_v.array.items) |dep_item| {
+                            if (dep_item != .object) continue;
+                            const is_self = if (dep_item.object.get("is_self")) |sv| (sv == .bool and sv.bool) else false;
+                            if (is_self) continue;
+                            if (dep_item.object.get("node_id")) |nid| {
+                                if (nid == .string and nid.string.len > 0 and !std.mem.eql(u8, nid.string, to_node_id)) {
+                                    try edges.append(alloc, .{
+                                        .from_node_id = try alloc.dupe(u8, nid.string),
+                                        .to_node_id = to_node_id,
+                                        .edge_kind = .REF_ATTR,
+                                        .ref_path = "$hcl_expr",
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
             var it = obj.iterator();
             while (it.next()) |entry| {
                 try extractRefEdges(alloc, to_node_id, entry.value_ptr.*, edges);
@@ -302,6 +494,81 @@ fn extractRefEdges(
         },
         else => {},
     }
+}
+
+pub fn configContainsHclExpr(config_json: []const u8) bool {
+    return std.mem.indexOf(u8, config_json, "\"$hcl_expr\"") != null;
+}
+
+/// Applies `lifecycle.ignore_changes` paths by overlaying prior state values onto the resolved
+/// config JSON before `resource.plan` runs. Supports `"all"`, top-level attributes (`"tags"`),
+/// and single-level map/object key paths (`tags["Owner"]` or `tags.Owner`).
+pub fn applyIgnoreChanges(
+    alloc: Allocator,
+    resolved_config_json: []const u8,
+    prior_state_json: []const u8,
+    ignore_changes: []const []const u8,
+) ![]const u8 {
+    if (ignore_changes.len == 0) return try alloc.dupe(u8, resolved_config_json);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const cfg_parsed = try std.json.parseFromSlice(std.json.Value, a, resolved_config_json, .{});
+    const prior_parsed = try std.json.parseFromSlice(std.json.Value, a, prior_state_json, .{});
+    if (cfg_parsed.value != .object or prior_parsed.value != .object) {
+        return try alloc.dupe(u8, resolved_config_json);
+    }
+
+    var cfg_obj = cfg_parsed.value.object;
+    const prior_obj = prior_parsed.value.object;
+
+    // Check for `ignore_changes = all`.
+    for (ignore_changes) |path| {
+        if (std.mem.eql(u8, path, "all")) {
+            var it = cfg_obj.iterator();
+            while (it.next()) |entry| {
+                if (prior_obj.get(entry.key_ptr.*)) |pv| {
+                    entry.value_ptr.* = pv;
+                }
+            }
+            return try stringifyValue(alloc, .{ .object = cfg_obj });
+        }
+    }
+
+    for (ignore_changes) |path| {
+        if (std.mem.indexOfAny(u8, path, ".[")) |sep| {
+            const top = path[0..sep];
+            var sub_key = path[sep..];
+            if (sub_key.len > 0 and sub_key[0] == '.') {
+                sub_key = sub_key[1..];
+            } else if (sub_key.len >= 2 and sub_key[0] == '[' and sub_key[sub_key.len - 1] == ']') {
+                sub_key = sub_key[1 .. sub_key.len - 1];
+                if (sub_key.len >= 2 and sub_key[0] == '"' and sub_key[sub_key.len - 1] == '"') {
+                    sub_key = sub_key[1 .. sub_key.len - 1];
+                }
+            }
+            if (prior_obj.get(top)) |p_map_v| {
+                if (p_map_v == .object) {
+                    if (cfg_obj.getPtr(top)) |c_map_ptr| {
+                        if (c_map_ptr.* == .object) {
+                            if (p_map_v.object.get(sub_key)) |pv| {
+                                try c_map_ptr.object.put(a, sub_key, pv);
+                            } else {
+                                _ = c_map_ptr.object.orderedRemove(sub_key);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            if (prior_obj.get(path)) |pv| {
+                try cfg_obj.put(a, path, pv);
+            }
+        }
+    }
+    return try stringifyValue(alloc, .{ .object = cfg_obj });
 }
 
 pub fn stringifyValue(alloc: Allocator, val: std.json.Value) Allocator.Error![]const u8 {

@@ -144,6 +144,42 @@ pub const DataReadResult = struct {
     }
 };
 
+pub const EphemeralOpenParams = struct {
+    provider_key: []const u8,
+    type_name: []const u8,
+    config_json: []const u8 = "{}",
+};
+
+pub const EphemeralOpenResult = struct {
+    alloc: Allocator,
+    result_json: []const u8,
+    private_b64: ?[]const u8,
+    has_error_diag: bool,
+    error_message: ?[]const u8,
+
+    pub fn deinit(self: *EphemeralOpenResult) void {
+        self.alloc.free(self.result_json);
+        if (self.private_b64) |s| self.alloc.free(s);
+        if (self.error_message) |s| self.alloc.free(s);
+    }
+};
+
+pub const EphemeralCloseParams = struct {
+    provider_key: []const u8,
+    type_name: []const u8,
+    private_b64: ?[]const u8 = null,
+};
+
+pub const HclEvalResult = struct {
+    alloc: Allocator,
+    value_json: []const u8,
+    unknown: bool,
+
+    pub fn deinit(self: *HclEvalResult) void {
+        self.alloc.free(self.value_json);
+    }
+};
+
 const PendingSlot = struct {
     cond: Io.Condition = .init,
     done: bool = false,
@@ -708,6 +744,82 @@ pub const Client = struct {
             .alloc = self.alloc,
             .pkl = pkl_str,
             .resource_count = count,
+        };
+    }
+
+    pub fn ephemeralOpen(self: *Client, params: EphemeralOpenParams) !EphemeralOpenResult {
+        var buf: std.Io.Writer.Allocating = .init(self.alloc);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try w.writeAll("{\"provider_key\":");
+        try writeJsonString(w, params.provider_key);
+        try w.writeAll(",\"type_name\":");
+        try writeJsonString(w, params.type_name);
+        try w.writeAll(",\"config\":");
+        try w.writeAll(params.config_json);
+        try w.writeAll("}");
+
+        const resp_line = try self.callRaw("ephemeral.open", buf.written());
+        defer self.alloc.free(resp_line);
+
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const result_val = try parseRpcResult(arena.allocator(), resp_line);
+        const obj = switch (result_val) {
+            .object => |o| o,
+            else => return error.InvalidResponse,
+        };
+        const res_json = (try extractOptionalJsonField(self.alloc, obj, "result")) orelse try self.alloc.dupe(u8, "{}");
+        errdefer self.alloc.free(res_json);
+        const priv = try extractOptionalStringField(self.alloc, obj, "private");
+        errdefer if (priv) |s| self.alloc.free(s);
+        const diag = try extractDiagError(self.alloc, obj);
+
+        return .{
+            .alloc = self.alloc,
+            .result_json = res_json,
+            .private_b64 = priv,
+            .has_error_diag = diag.has_err,
+            .error_message = diag.msg,
+        };
+    }
+
+    pub fn ephemeralClose(self: *Client, params: EphemeralCloseParams) !void {
+        var buf: std.Io.Writer.Allocating = .init(self.alloc);
+        defer buf.deinit();
+        const w = &buf.writer;
+        try w.writeAll("{\"provider_key\":");
+        try writeJsonString(w, params.provider_key);
+        try w.writeAll(",\"type_name\":");
+        try writeJsonString(w, params.type_name);
+        if (params.private_b64) |p| {
+            try w.writeAll(",\"private\":");
+            try writeJsonString(w, p);
+        }
+        try w.writeAll("}");
+
+        const resp_line = try self.callRaw("ephemeral.close", buf.written());
+        self.alloc.free(resp_line);
+    }
+
+    pub fn hclEvalRaw(self: *Client, params_json: []const u8) !HclEvalResult {
+        const resp_line = try self.callRaw("hcl.eval", params_json);
+        defer self.alloc.free(resp_line);
+
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const result_val = try parseRpcResult(arena.allocator(), resp_line);
+        const obj = switch (result_val) {
+            .object => |o| o,
+            else => return error.InvalidResponse,
+        };
+        const val_json = (try extractOptionalJsonField(self.alloc, obj, "value")) orelse try self.alloc.dupe(u8, "null");
+        errdefer self.alloc.free(val_json);
+        const is_unk = if (obj.get("unknown")) |uv| (uv == .bool and uv.bool) else false;
+        return .{
+            .alloc = self.alloc,
+            .value_json = val_json,
+            .unknown = is_unk,
         };
     }
 };

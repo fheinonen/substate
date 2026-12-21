@@ -575,6 +575,8 @@ pub const PostgresStore = struct {
         .setReconcilePause = setReconcilePauseImpl,
         .clearReconcilePause = clearReconcilePauseImpl,
         .listActiveReconcilePauses = listActiveReconcilePausesImpl,
+        .moveNode = moveNodeImpl,
+        .forgetNode = forgetNodeImpl,
     };
 
     fn deinitImpl(ptr: *anyopaque) void {
@@ -1892,6 +1894,115 @@ pub const PostgresStore = struct {
             });
         }
         return try out.toOwnedSlice(alloc);
+    }
+
+    fn moveNodeImpl(ptr: *anyopaque, from_id: []const u8, to_id: []const u8) gs.StoreError!bool {
+        if (std.mem.eql(u8, from_id, to_id)) return false;
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        var pc = self.acquirePooled() catch return error.DatabaseError;
+        defer pc.release();
+
+        {
+            var b = pc.execSimpleRetry("BEGIN") catch return error.DatabaseError;
+            defer b.deinit();
+            if (!b.isOk()) return error.DatabaseError;
+        }
+        errdefer {
+            if (pc.execSimple("ROLLBACK")) |rb_val| {
+                var rb = rb_val;
+                rb.deinit();
+            } else |_| {}
+        }
+
+        const p_from = [_]?[]const u8{from_id};
+        {
+            var chk = pc.queryParams("SELECT 1 FROM nodes WHERE node_id = $1", &p_from) catch return error.DatabaseError;
+            defer chk.deinit();
+            if (!chk.isOk() or chk.numRows() == 0) {
+                if (pc.execSimple("ROLLBACK")) |rb_val| {
+                    var rb = rb_val;
+                    rb.deinit();
+                } else |_| {}
+                return false;
+            }
+        }
+        const p_to = [_]?[]const u8{to_id};
+        {
+            var chk_to = pc.queryParams("SELECT live_state_json FROM nodes WHERE node_id = $1", &p_to) catch return error.DatabaseError;
+            defer chk_to.deinit();
+            if (chk_to.isOk() and chk_to.numRows() > 0) {
+                if (chk_to.getOpt(0, 0) != null) {
+                    if (pc.execSimple("ROLLBACK")) |rb_val| {
+                        var rb = rb_val;
+                        rb.deinit();
+                    } else |_| {}
+                    return false;
+                }
+                var del_s = pc.queryParams("DELETE FROM nodes WHERE node_id = $1", &p_to) catch return error.DatabaseError;
+                del_s.deinit();
+            }
+        }
+
+        const p_both = [_]?[]const u8{ from_id, to_id };
+        {
+            var r1 = pc.queryParams("UPDATE nodes SET node_id = $2 WHERE node_id = $1", &p_both) catch return error.DatabaseError;
+            defer r1.deinit();
+            if (!r1.isOk()) return error.DatabaseError;
+        }
+        {
+            var r2 = pc.queryParams("DELETE FROM edges WHERE from_node_id = $1 OR to_node_id = $1", &p_from) catch return error.DatabaseError;
+            r2.deinit();
+        }
+        {
+            var r3 = pc.queryParams("UPDATE leases SET node_id = $2 WHERE node_id = $1", &p_both) catch return error.DatabaseError;
+            r3.deinit();
+        }
+        {
+            var c = pc.execSimple("COMMIT") catch return error.DatabaseError;
+            defer c.deinit();
+            if (!c.isOk()) return error.DatabaseError;
+        }
+        return true;
+    }
+
+    fn forgetNodeImpl(ptr: *anyopaque, node_id: []const u8) gs.StoreError!void {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        var pc = self.acquirePooled() catch return error.DatabaseError;
+        defer pc.release();
+
+        {
+            var b = pc.execSimpleRetry("BEGIN") catch return error.DatabaseError;
+            defer b.deinit();
+            if (!b.isOk()) return error.DatabaseError;
+        }
+        errdefer {
+            if (pc.execSimple("ROLLBACK")) |rb_val| {
+                var rb = rb_val;
+                rb.deinit();
+            } else |_| {}
+        }
+
+        const p = [_]?[]const u8{node_id};
+        {
+            var r1 = pc.queryParams("DELETE FROM edges WHERE from_node_id = $1 OR to_node_id = $1", &p) catch return error.DatabaseError;
+            defer r1.deinit();
+            if (!r1.isOk()) return error.DatabaseError;
+        }
+        {
+            var r2 = pc.queryParams("DELETE FROM leases WHERE node_id = $1", &p) catch return error.DatabaseError;
+            defer r2.deinit();
+            if (!r2.isOk()) return error.DatabaseError;
+        }
+        {
+            var r3 = pc.queryParams("DELETE FROM nodes WHERE node_id = $1", &p) catch return error.DatabaseError;
+            defer r3.deinit();
+            if (!r3.isOk()) return error.DatabaseError;
+        }
+        {
+            var c = pc.execSimple("COMMIT") catch return error.DatabaseError;
+            defer c.deinit();
+            if (!c.isOk()) return error.DatabaseError;
+        }
     }
 
     fn listWalIntentsImpl(ptr: *anyopaque, alloc: Allocator) gs.StoreError![]gs.WalIntentRecord {

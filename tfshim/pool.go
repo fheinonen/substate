@@ -16,6 +16,7 @@ import (
 	"github.com/fheinonen/substate/tfshim/internal/tfplugin6"
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
+	"github.com/zclconf/go-cty/cty"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -62,6 +63,12 @@ type Diagnostic struct {
 	Attribute string `json:"attribute,omitempty"`
 }
 
+type UnifiedFunction struct {
+	ParamTypes    []ctyTypeAlias
+	VariadicType  *ctyTypeAlias
+	ReturnType    ctyTypeAlias
+}
+
 type ProviderInstance struct {
 	Key             string
 	ProtocolVersion int
@@ -71,10 +78,12 @@ type ProviderInstance struct {
 	v5              tfplugin5.ProviderClient
 	v6              tfplugin6.ProviderClient
 
-	providerSchema  *UnifiedSchema
-	resourceSchemas map[string]*UnifiedSchema
-	dataSchemas     map[string]*UnifiedSchema
-	identitySchemas map[string]*UnifiedSchema
+	providerSchema   *UnifiedSchema
+	resourceSchemas  map[string]*UnifiedSchema
+	dataSchemas      map[string]*UnifiedSchema
+	ephemeralSchemas map[string]*UnifiedSchema
+	identitySchemas  map[string]*UnifiedSchema
+	functionSchemas  map[string]*UnifiedFunction
 
 	inFlight atomic.Int64
 	lastUsed atomic.Int64
@@ -237,14 +246,16 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (res *OpenRe
 	}
 
 	inst := &ProviderInstance{
-		Key:             params.ProviderKey,
-		ProtocolVersion: client.NegotiatedVersion(),
-		binaryPath:      params.BinaryPath,
-		schemaOnly:      params.SchemaOnly,
-		client:          client,
-		resourceSchemas: make(map[string]*UnifiedSchema),
-		dataSchemas:     make(map[string]*UnifiedSchema),
-		identitySchemas: make(map[string]*UnifiedSchema),
+		Key:              params.ProviderKey,
+		ProtocolVersion:  client.NegotiatedVersion(),
+		binaryPath:       params.BinaryPath,
+		schemaOnly:       params.SchemaOnly,
+		client:           client,
+		resourceSchemas:  make(map[string]*UnifiedSchema),
+		dataSchemas:      make(map[string]*UnifiedSchema),
+		ephemeralSchemas: make(map[string]*UnifiedSchema),
+		identitySchemas:  make(map[string]*UnifiedSchema),
+		functionSchemas:  make(map[string]*UnifiedFunction),
 	}
 	inst.lastUsed.Store(time.Now().UnixNano())
 
@@ -372,6 +383,27 @@ func (inst *ProviderInstance) initV5(ctx context.Context, cfg map[string]any, sc
 		}
 		inst.dataSchemas[name] = us
 	}
+	for name, s := range schemaResp.EphemeralResourceSchemas {
+		us, err := schemaFromV5(s)
+		if err != nil {
+			return nil, fmt.Errorf("v5 ephemeral schema %q: %w", name, err)
+		}
+		inst.ephemeralSchemas[name] = us
+	}
+	for name, fn := range schemaResp.Functions {
+		if uf, err := functionFromV5(fn); err == nil && uf != nil {
+			inst.functionSchemas[name] = uf
+		}
+	}
+	if len(inst.functionSchemas) == 0 {
+		if fResp, ferr := inst.v5.GetFunctions(ctx, &tfplugin5.GetFunctions_Request{}); ferr == nil && fResp != nil {
+			for name, fn := range fResp.Functions {
+				if uf, err := functionFromV5(fn); err == nil && uf != nil {
+					inst.functionSchemas[name] = uf
+				}
+			}
+		}
+	}
 
 	// Optional identity schemas (supported in terraform-plugin-go v0.31.0 / protocol 5.8+).
 	idResp, err := inst.v5.GetResourceIdentitySchemas(ctx, &tfplugin5.GetResourceIdentitySchemas_Request{})
@@ -452,6 +484,27 @@ func (inst *ProviderInstance) initV6(ctx context.Context, cfg map[string]any, sc
 			return nil, fmt.Errorf("v6 data schema %q: %w", name, err)
 		}
 		inst.dataSchemas[name] = us
+	}
+	for name, s := range schemaResp.EphemeralResourceSchemas {
+		us, err := schemaFromV6(s)
+		if err != nil {
+			return nil, fmt.Errorf("v6 ephemeral schema %q: %w", name, err)
+		}
+		inst.ephemeralSchemas[name] = us
+	}
+	for name, fn := range schemaResp.Functions {
+		if uf, err := functionFromV6(fn); err == nil && uf != nil {
+			inst.functionSchemas[name] = uf
+		}
+	}
+	if len(inst.functionSchemas) == 0 {
+		if fResp, ferr := inst.v6.GetFunctions(ctx, &tfplugin6.GetFunctions_Request{}); ferr == nil && fResp != nil {
+			for name, fn := range fResp.Functions {
+				if uf, err := functionFromV6(fn); err == nil && uf != nil {
+					inst.functionSchemas[name] = uf
+				}
+			}
+		}
 	}
 
 	idResp, err := inst.v6.GetResourceIdentitySchemas(ctx, &tfplugin6.GetResourceIdentitySchemas_Request{})
@@ -950,6 +1003,283 @@ func (p *ProviderPool) DataRead(ctx context.Context, params DataReadParams) (*Da
 		State:       state,
 		Diagnostics: convertDiagsV5(resp.Diagnostics),
 	}, nil
+}
+
+// --- provider.call_function (provider::<name>::<fn>) ---
+
+func functionFromV5(fn *tfplugin5.Function) (*UnifiedFunction, error) {
+	if fn == nil {
+		return nil, nil
+	}
+	uf := &UnifiedFunction{
+		ParamTypes: make([]cty.Type, 0, len(fn.Parameters)),
+		ReturnType: cty.DynamicPseudoType,
+	}
+	for _, p := range fn.Parameters {
+		ty, err := decodeCtyType(p.Type)
+		if err != nil {
+			ty = cty.DynamicPseudoType
+		}
+		uf.ParamTypes = append(uf.ParamTypes, ty)
+	}
+	if fn.VariadicParameter != nil {
+		ty, err := decodeCtyType(fn.VariadicParameter.Type)
+		if err != nil {
+			ty = cty.DynamicPseudoType
+		}
+		uf.VariadicType = &ty
+	}
+	if fn.Return != nil {
+		if ty, err := decodeCtyType(fn.Return.Type); err == nil {
+			uf.ReturnType = ty
+		}
+	}
+	return uf, nil
+}
+
+func functionFromV6(fn *tfplugin6.Function) (*UnifiedFunction, error) {
+	if fn == nil {
+		return nil, nil
+	}
+	uf := &UnifiedFunction{
+		ParamTypes: make([]cty.Type, 0, len(fn.Parameters)),
+		ReturnType: cty.DynamicPseudoType,
+	}
+	for _, p := range fn.Parameters {
+		ty, err := decodeCtyType(p.Type)
+		if err != nil {
+			ty = cty.DynamicPseudoType
+		}
+		uf.ParamTypes = append(uf.ParamTypes, ty)
+	}
+	if fn.VariadicParameter != nil {
+		ty, err := decodeCtyType(fn.VariadicParameter.Type)
+		if err != nil {
+			ty = cty.DynamicPseudoType
+		}
+		uf.VariadicType = &ty
+	}
+	if fn.Return != nil {
+		if ty, err := decodeCtyType(fn.Return.Type); err == nil {
+			uf.ReturnType = ty
+		}
+	}
+	return uf, nil
+}
+
+type ProviderCallFunctionParams struct {
+	ProviderKey string `json:"provider_key"`
+	Name        string `json:"name"`
+	Arguments   []any  `json:"arguments"`
+}
+
+type ProviderCallFunctionResult struct {
+	Result any    `json:"result"`
+	Error  string `json:"error,omitempty"`
+}
+
+func (p *ProviderPool) CallProviderFunction(ctx context.Context, params ProviderCallFunctionParams) (*ProviderCallFunctionResult, error) {
+	inst, err := p.acquire(ctx, params.ProviderKey)
+	if err != nil {
+		return nil, err
+	}
+	defer inst.inFlight.Add(-1)
+
+	uf := inst.functionSchemas[params.Name]
+	encodeArg := func(i int, raw any) ([]byte, error) {
+		ty := cty.DynamicPseudoType
+		if uf != nil {
+			if i < len(uf.ParamTypes) {
+				ty = uf.ParamTypes[i]
+			} else if uf.VariadicType != nil {
+				ty = cty.List(*uf.VariadicType)
+			}
+		}
+		return EncodeMsgPack(raw, ty)
+	}
+
+	// Build argument list, grouping trailing arguments into a list if variadic.
+	var encodedArgs [][]byte
+	if uf != nil && uf.VariadicType != nil && len(params.Arguments) >= len(uf.ParamTypes) {
+		for i := 0; i < len(uf.ParamTypes); i++ {
+			b, err := encodeArg(i, params.Arguments[i])
+			if err != nil {
+				return nil, fmt.Errorf("encode function %s arg %d: %w", params.Name, i, err)
+			}
+			encodedArgs = append(encodedArgs, b)
+		}
+		varSlice := params.Arguments[len(uf.ParamTypes):]
+		b, err := EncodeMsgPack(varSlice, cty.List(*uf.VariadicType))
+		if err != nil {
+			return nil, fmt.Errorf("encode function %s variadic arg: %w", params.Name, err)
+		}
+		encodedArgs = append(encodedArgs, b)
+	} else {
+		for i, a := range params.Arguments {
+			b, err := encodeArg(i, a)
+			if err != nil {
+				return nil, fmt.Errorf("encode function %s arg %d: %w", params.Name, i, err)
+			}
+			encodedArgs = append(encodedArgs, b)
+		}
+	}
+
+	retType := cty.DynamicPseudoType
+	if uf != nil {
+		retType = uf.ReturnType
+	}
+
+	if inst.ProtocolVersion == 6 {
+		args6 := make([]*tfplugin6.DynamicValue, len(encodedArgs))
+		for i, b := range encodedArgs {
+			args6[i] = &tfplugin6.DynamicValue{Msgpack: b}
+		}
+		resp, err := inst.v6.CallFunction(ctx, &tfplugin6.CallFunction_Request{
+			Name:      params.Name,
+			Arguments: args6,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("v6 CallFunction %q: %w", params.Name, err)
+		}
+		if resp.Error != nil && resp.Error.Text != "" {
+			return &ProviderCallFunctionResult{Error: resp.Error.Text}, nil
+		}
+		val, err := decodeDynamicV6(resp.Result, retType)
+		if err != nil {
+			return nil, fmt.Errorf("decode v6 CallFunction %q result: %w", params.Name, err)
+		}
+		return &ProviderCallFunctionResult{Result: val}, nil
+	}
+
+	args5 := make([]*tfplugin5.DynamicValue, len(encodedArgs))
+	for i, b := range encodedArgs {
+		args5[i] = &tfplugin5.DynamicValue{Msgpack: b}
+	}
+	resp, err := inst.v5.CallFunction(ctx, &tfplugin5.CallFunction_Request{
+		Name:      params.Name,
+		Arguments: args5,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("v5 CallFunction %q: %w", params.Name, err)
+	}
+	if resp.Error != nil && resp.Error.Text != "" {
+		return &ProviderCallFunctionResult{Error: resp.Error.Text}, nil
+	}
+	val, err := decodeDynamicV5(resp.Result, retType)
+	if err != nil {
+		return nil, fmt.Errorf("decode v5 CallFunction %q result: %w", params.Name, err)
+	}
+	return &ProviderCallFunctionResult{Result: val}, nil
+}
+
+// --- ephemeral.open & ephemeral.close ---
+
+type EphemeralOpenParams struct {
+	ProviderKey string `json:"provider_key"`
+	TypeName    string `json:"type_name"`
+	Config      any    `json:"config"`
+}
+
+type EphemeralOpenResult struct {
+	Result      any          `json:"result"`
+	Private     string       `json:"private,omitempty"`
+	Diagnostics []Diagnostic `json:"diagnostics,omitempty"`
+}
+
+func (p *ProviderPool) EphemeralOpen(ctx context.Context, params EphemeralOpenParams) (*EphemeralOpenResult, error) {
+	inst, err := p.acquire(ctx, params.ProviderKey)
+	if err != nil {
+		return nil, err
+	}
+	defer inst.inFlight.Add(-1)
+
+	schema, ok := inst.ephemeralSchemas[params.TypeName]
+	if !ok {
+		return nil, fmt.Errorf("unknown ephemeral resource %q in provider %q", params.TypeName, params.ProviderKey)
+	}
+	cfgBytes, err := EncodeBlockMsgPack(params.Config, schema)
+	if err != nil {
+		return nil, fmt.Errorf("encode ephemeral config: %w", err)
+	}
+
+	if inst.ProtocolVersion == 6 {
+		resp, err := inst.v6.OpenEphemeralResource(ctx, &tfplugin6.OpenEphemeralResource_Request{
+			TypeName: params.TypeName,
+			Config:   &tfplugin6.DynamicValue{Msgpack: cfgBytes},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("v6 OpenEphemeralResource: %w", err)
+		}
+		resVal, err := decodeDynamicV6(resp.Result, schema.Type)
+		if err != nil {
+			return nil, fmt.Errorf("decode ephemeral result: %w", err)
+		}
+		return &EphemeralOpenResult{
+			Result:      resVal,
+			Private:     encodeBase64(resp.Private),
+			Diagnostics: convertDiagsV6(resp.Diagnostics),
+		}, nil
+	}
+
+	resp, err := inst.v5.OpenEphemeralResource(ctx, &tfplugin5.OpenEphemeralResource_Request{
+		TypeName: params.TypeName,
+		Config:   &tfplugin5.DynamicValue{Msgpack: cfgBytes},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("v5 OpenEphemeralResource: %w", err)
+	}
+	resVal, err := decodeDynamicV5(resp.Result, schema.Type)
+	if err != nil {
+		return nil, fmt.Errorf("decode ephemeral result: %w", err)
+	}
+	return &EphemeralOpenResult{
+		Result:      resVal,
+		Private:     encodeBase64(resp.Private),
+		Diagnostics: convertDiagsV5(resp.Diagnostics),
+	}, nil
+}
+
+type EphemeralCloseParams struct {
+	ProviderKey string `json:"provider_key"`
+	TypeName    string `json:"type_name"`
+	Private     string `json:"private,omitempty"`
+}
+
+type EphemeralCloseResult struct {
+	Diagnostics []Diagnostic `json:"diagnostics,omitempty"`
+}
+
+func (p *ProviderPool) EphemeralClose(ctx context.Context, params EphemeralCloseParams) (*EphemeralCloseResult, error) {
+	inst, err := p.acquire(ctx, params.ProviderKey)
+	if err != nil {
+		return nil, err
+	}
+	defer inst.inFlight.Add(-1)
+
+	privBytes, err := decodeBase64(params.Private)
+	if err != nil {
+		return nil, fmt.Errorf("decode ephemeral private: %w", err)
+	}
+
+	if inst.ProtocolVersion == 6 {
+		resp, err := inst.v6.CloseEphemeralResource(ctx, &tfplugin6.CloseEphemeralResource_Request{
+			TypeName: params.TypeName,
+			Private:  privBytes,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("v6 CloseEphemeralResource: %w", err)
+		}
+		return &EphemeralCloseResult{Diagnostics: convertDiagsV6(resp.Diagnostics)}, nil
+	}
+
+	resp, err := inst.v5.CloseEphemeralResource(ctx, &tfplugin5.CloseEphemeralResource_Request{
+		TypeName: params.TypeName,
+		Private:  privBytes,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("v5 CloseEphemeralResource: %w", err)
+	}
+	return &EphemeralCloseResult{Diagnostics: convertDiagsV5(resp.Diagnostics)}, nil
 }
 
 // --- provider.close ---
