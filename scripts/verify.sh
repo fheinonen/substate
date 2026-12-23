@@ -80,9 +80,10 @@ check_aws_guardrails() {
     failures=$((failures + 1))
   fi
 
-  # 3. Every live AWS script must register `trap ... EXIT` so billable resources cannot leak.
+  # 3. Every live cloud test script (AWS & Azure) must register `trap ... EXIT` so billable resources cannot leak.
   local script
-  for script in "${ROOT_DIR}"/scripts/aws-*.sh; do
+  for script in "${ROOT_DIR}"/scripts/aws-*.sh "${ROOT_DIR}"/scripts/azure-*.sh; do
+    [[ -e "${script}" ]] || continue
     if ! grep -qE 'trap[[:space:]].*EXIT' "${script}"; then
       echo "ERROR: ${script} is missing a 'trap cleanup EXIT' handler (AGENTS.md rule 4)." >&2
       failures=$((failures + 1))

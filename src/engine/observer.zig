@@ -139,11 +139,11 @@ pub const ReadSingleflight = struct {
 };
 
 pub const IngestOptions = struct {
-    /// IAM principal ARN/ID prefixes to ignore when ingesting CloudTrail events
-    /// (e.g. `arn:aws:iam::111122223333:role/substate-deployer` or
-    /// `arn:aws:sts::111122223333:assumed-role/substate-deployer/`).
-    /// Checked against `detail.userIdentity.arn`, `detail.userIdentity.principalId`,
-    /// and `detail.userIdentity.sessionContext.sessionIssuer.arn`.
+    /// Cloud principal prefixes to ignore when ingesting change events:
+    /// - AWS CloudTrail: IAM ARN/ID prefixes (e.g. `arn:aws:iam::111122223333:role/substate-deployer`,
+    ///   checked against `detail.userIdentity.arn`, `principalId`, and `sessionContext.sessionIssuer.arn`).
+    /// - Azure Event Grid / Activity Log: Entra ID Application ID (`appid`), Object ID (`objectidentifier` /
+    ///   `oid` / `authorization.evidence.principalId`), UPN, or `caller` (matched case-insensitively).
     ignore_principals: []const []const u8 = &.{},
 };
 
@@ -470,6 +470,566 @@ fn collectIdentifierStrings(a: Allocator, val: std.json.Value, out: *std.ArrayLi
             for (arr.items) |item| try collectIdentifierStrings(a, item, out);
         },
         else => {},
+    }
+}
+
+// ==================== Multi-Cloud & Azure Event Grid / Activity Log Ingestion ====================
+
+fn startsWithAsciiIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+fn endsWithAsciiIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
+}
+
+fn matchesAnyPrefixIgnoreCase(candidate: []const u8, prefixes: []const []const u8) bool {
+    for (prefixes) |raw_pref| {
+        const pref = std.mem.trim(u8, raw_pref, " \t\r\n");
+        if (pref.len == 0) continue;
+        if (startsWithAsciiIgnoreCase(candidate, pref)) return true;
+    }
+    return false;
+}
+
+fn indexOfAsciiIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0 or haystack.len < needle.len) return null;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+/// Checks if `needle` appears as an exact JSON string literal inside `haystack` (ASCII case-insensitive),
+/// bounded immediately by `"` (or `\"` inside nested escaped JSON). Prevents ARM prefix collisions
+/// (e.g., `/subscriptions/.../resourceGroups/rg` will NOT match child resources inside `rg`,
+/// and `.../storageAccounts/app` will NOT match `.../storageAccounts/app2`).
+fn containsQuotedAsciiIgnoreCase(haystack: []const u8, raw_needle: []const u8) bool {
+    const needle = std.mem.trimEnd(u8, raw_needle, "/");
+    if (needle.len == 0 or haystack.len < needle.len + 2) return false;
+    var i: usize = 1;
+    while (i + needle.len < haystack.len) : (i += 1) {
+        if (haystack[i - 1] != '"') continue;
+        const after = i + needle.len;
+        const end_bounded = haystack[after] == '"' or
+            (haystack[after] == '\\' and after + 1 < haystack.len and haystack[after + 1] == '"');
+        if (!end_bounded) continue;
+        if (std.ascii.eqlIgnoreCase(haystack[i..after], needle)) return true;
+    }
+    return false;
+}
+
+fn getJsonStringOrValueField(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .string => |s| if (s.len > 0) s else null,
+        .object => |sub| blk: {
+            const inner = sub.get("value") orelse break :blk null;
+            break :blk switch (inner) {
+                .string => |s| if (s.len > 0) s else null,
+                else => null,
+            };
+        },
+        else => null,
+    };
+}
+
+fn checkAzureClaimsIgnored(claims: std.json.ObjectMap, ignore_principals: []const []const u8) bool {
+    const claim_keys = [_][]const u8{
+        "appid",
+        "http://schemas.microsoft.com/identity/claims/objectidentifier",
+        "oid",
+        "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn",
+        "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name",
+        "upn",
+        "unique_name",
+        "name",
+    };
+    for (claim_keys) |ck| {
+        if (claims.get(ck)) |v| {
+            if (v == .string and matchesAnyPrefixIgnoreCase(v.string, ignore_principals)) return true;
+        }
+    }
+    return false;
+}
+
+fn checkAzureAuthIgnored(auth: std.json.ObjectMap, ignore_principals: []const []const u8) bool {
+    if (auth.get("evidence")) |ev_val| {
+        if (ev_val == .object) {
+            if (ev_val.object.get("principalId")) |pid| {
+                if (pid == .string and matchesAnyPrefixIgnoreCase(pid.string, ignore_principals)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn isIgnoredAzurePrincipal(root: std.json.ObjectMap, ignore_principals: []const []const u8) bool {
+    if (ignore_principals.len == 0) return false;
+
+    if (root.get("caller")) |v| {
+        if (v == .string and matchesAnyPrefixIgnoreCase(v.string, ignore_principals)) return true;
+    }
+    if (root.get("claims")) |cv| {
+        if (cv == .object and checkAzureClaimsIgnored(cv.object, ignore_principals)) return true;
+    }
+    if (root.get("authorization")) |av| {
+        if (av == .object and checkAzureAuthIgnored(av.object, ignore_principals)) return true;
+    }
+    if (root.get("identity")) |idv| {
+        if (idv == .object) {
+            if (idv.object.get("claims")) |cv| {
+                if (cv == .object and checkAzureClaimsIgnored(cv.object, ignore_principals)) return true;
+            }
+            if (idv.object.get("authorization")) |av| {
+                if (av == .object and checkAzureAuthIgnored(av.object, ignore_principals)) return true;
+            }
+        }
+    }
+    if (root.get("data")) |dv| {
+        if (dv == .object) {
+            if (dv.object.get("claims")) |cv| {
+                if (cv == .object and checkAzureClaimsIgnored(cv.object, ignore_principals)) return true;
+            }
+            if (dv.object.get("authorization")) |av| {
+                if (av == .object and checkAzureAuthIgnored(av.object, ignore_principals)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn isReadOnlyAzureOperation(op: []const u8) bool {
+    if (endsWithAsciiIgnoreCase(op, "/read")) return true;
+    if (endsWithAsciiIgnoreCase(op, "/action")) {
+        const before_action = op[0 .. op.len - "/action".len];
+        const verb = if (std.mem.lastIndexOfScalar(u8, before_action, '/')) |idx|
+            before_action[idx + 1 ..]
+        else
+            before_action;
+        const ro_prefixes = [_][]const u8{
+            "list",
+            "get",
+            "validate",
+            "check",
+            "preview",
+            "export",
+            "whatif",
+            "query",
+            "search",
+            "read",
+            "fetch",
+            "describe",
+            "lookup",
+        };
+        for (ro_prefixes) |pfx| {
+            if (startsWithAsciiIgnoreCase(verb, pfx)) return true;
+        }
+    }
+    return false;
+}
+
+fn isMutatingSucceededAzureEvent(root: std.json.ObjectMap) bool {
+    const data_obj: ?std.json.ObjectMap = if (root.get("data")) |dv|
+        if (dv == .object) dv.object else null
+    else
+        null;
+
+    // 1. Event Grid / CloudEvents eventType check: only Resource*Success represents completed mutations.
+    const ev_type: ?[]const u8 = if (root.get("eventType")) |v|
+        if (v == .string) v.string else null
+    else if (root.get("type")) |v|
+        if (v == .string) v.string else null
+    else
+        null;
+
+    if (ev_type) |et| {
+        if (startsWithAsciiIgnoreCase(et, "Microsoft.Resources.Resource")) {
+            const is_success = std.ascii.eqlIgnoreCase(et, "Microsoft.Resources.ResourceWriteSuccess") or
+                std.ascii.eqlIgnoreCase(et, "Microsoft.Resources.ResourceDeleteSuccess") or
+                std.ascii.eqlIgnoreCase(et, "Microsoft.Resources.ResourceActionSuccess");
+            if (!is_success) return false;
+        }
+    }
+
+    // 2. Status check: ignore Started / Accepted / Failed / Canceled events.
+    const status_str: ?[]const u8 = (if (data_obj) |d| getJsonStringOrValueField(d, "status") else null) orelse
+        getJsonStringOrValueField(root, "status") orelse
+        getJsonStringOrValueField(root, "resultType");
+    if (status_str) |st| {
+        if (!std.ascii.eqlIgnoreCase(st, "Succeeded") and !std.ascii.eqlIgnoreCase(st, "Success")) {
+            return false;
+        }
+    }
+
+    // 3. HTTP method check: ignore GET / HEAD calls.
+    const http_obj: ?std.json.ObjectMap = (if (data_obj) |d|
+        if (d.get("httpRequest")) |hv| (if (hv == .object) hv.object else null) else null
+    else
+        null) orelse (if (root.get("httpRequest")) |hv|
+        if (hv == .object) hv.object else null
+    else
+        null);
+    if (http_obj) |ho| {
+        if (ho.get("method")) |mv| {
+            if (mv == .string) {
+                if (std.ascii.eqlIgnoreCase(mv.string, "GET") or std.ascii.eqlIgnoreCase(mv.string, "HEAD")) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    // 4. Operation / authorization action check: filter `/read` and read-only `list*`/`get*`/`validate*` actions.
+    const op_name: ?[]const u8 = (if (data_obj) |d| getJsonStringOrValueField(d, "operationName") else null) orelse
+        getJsonStringOrValueField(root, "operationName");
+    if (op_name) |op| {
+        if (isReadOnlyAzureOperation(op)) return false;
+    }
+
+    const auth_action: ?[]const u8 = blk: {
+        if (data_obj) |d| {
+            if (d.get("authorization")) |av| {
+                if (av == .object) {
+                    if (getJsonStringOrValueField(av.object, "action")) |act| break :blk act;
+                }
+            }
+        }
+        if (root.get("authorization")) |av| {
+            if (av == .object) {
+                if (getJsonStringOrValueField(av.object, "action")) |act| break :blk act;
+            }
+        }
+        break :blk null;
+    };
+    if (auth_action) |act| {
+        if (isReadOnlyAzureOperation(act)) return false;
+    }
+
+    return true;
+}
+
+fn extractAzureEventTimestamp(root: std.json.ObjectMap) ?i64 {
+    const ts_keys = [_][]const u8{ "eventTime", "time", "eventTimestamp", "submissionTimestamp" };
+    for (ts_keys) |k| {
+        if (root.get(k)) |v| {
+            if (v == .string) {
+                if (parseRfc3339Unix(v.string)) |ts| return ts;
+            }
+        }
+    }
+    return null;
+}
+
+fn extractAzureSubscriptionIdFromUri(uri: []const u8) ?[]const u8 {
+    const pfx = "/subscriptions/";
+    if (!startsWithAsciiIgnoreCase(uri, pfx)) return null;
+    const rest = uri[pfx.len..];
+    const end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+    if (end == 0) return null;
+    return rest[0..end];
+}
+
+/// If `uri` is a sub-resource under a top-level Azure ARM provider resource
+/// (e.g. `.../providers/Microsoft.Network/networkSecurityGroups/nsg1/securityRules/allow-ssh`),
+/// returns the parent provider resource URI (`.../networkSecurityGroups/nsg1`).
+/// Never walks above a provider resource (never returns a resource group or subscription scope).
+fn extractAzureParentProviderResourceUri(raw_uri: []const u8) ?[]const u8 {
+    const uri = std.mem.trimEnd(u8, raw_uri, "/");
+    const prov_marker = "/providers/";
+    const prov_idx = indexOfAsciiIgnoreCase(uri, prov_marker) orelse return null;
+    var pos = prov_idx + prov_marker.len;
+    // Skip 3 segments: <Namespace>/<ResourceType>/<ResourceName>
+    var seg: usize = 0;
+    while (seg < 3) : (seg += 1) {
+        const next_slash = std.mem.indexOfScalarPos(u8, uri, pos, '/');
+        if (seg < 2) {
+            pos = (next_slash orelse return null) + 1;
+        } else {
+            const end_idx = next_slash orelse return null; // already top-level resource
+            if (end_idx + 1 >= uri.len) return null;
+            return uri[0..end_idx];
+        }
+    }
+    return null;
+}
+
+fn isAzureEventObject(root: std.json.ObjectMap) bool {
+    if (root.get("records")) |rv| {
+        if (rv == .array) return true;
+    }
+    if (root.get("eventType")) |v| {
+        if (v == .string and startsWithAsciiIgnoreCase(v.string, "Microsoft.")) return true;
+    }
+    if (root.get("specversion") != null) {
+        if (root.get("type")) |v| {
+            if (v == .string and startsWithAsciiIgnoreCase(v.string, "Microsoft.")) return true;
+        }
+    }
+    if (root.get("resourceId")) |v| {
+        if (v == .string and startsWithAsciiIgnoreCase(v.string, "/subscriptions/")) return true;
+    }
+    if (root.get("eventTimestamp") != null) return true;
+    if (root.get("data")) |dv| {
+        if (dv == .object) {
+            if (dv.object.get("resourceUri") != null or dv.object.get("subscriptionId") != null) return true;
+        }
+    }
+    return false;
+}
+
+fn ingestSingleAzureEventObject(
+    alloc: Allocator,
+    a: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    root: std.json.ObjectMap,
+    opts: IngestOptions,
+) !usize {
+    if (isIgnoredAzurePrincipal(root, opts.ignore_principals)) return 0;
+    if (!isMutatingSucceededAzureEvent(root)) return 0;
+
+    const data_obj: ?std.json.ObjectMap = if (root.get("data")) |dv|
+        if (dv == .object) dv.object else null
+    else
+        null;
+
+    // Collect canonical ARM target resource URIs (excluding actor claims / identity).
+    var primary_uris: std.ArrayList([]const u8) = .empty;
+    if (data_obj) |d| {
+        if (d.get("resourceUri")) |v| {
+            if (v == .string and v.string.len >= 4) try primary_uris.append(a, std.mem.trimEnd(u8, v.string, "/"));
+        }
+    }
+    if (root.get("resourceId")) |v| {
+        if (v == .string and v.string.len >= 4) try primary_uris.append(a, std.mem.trimEnd(u8, v.string, "/"));
+    }
+    if (root.get("subject")) |v| {
+        if (v == .string and startsWithAsciiIgnoreCase(v.string, "/subscriptions/")) {
+            try primary_uris.append(a, std.mem.trimEnd(u8, v.string, "/"));
+        }
+    }
+    // Fallback to authorization.scope ONLY if no explicit resourceUri/resourceId/subject was present.
+    if (primary_uris.items.len == 0) {
+        if (data_obj) |d| {
+            if (d.get("authorization")) |av| {
+                if (av == .object) {
+                    if (av.object.get("scope")) |sv| {
+                        if (sv == .string and startsWithAsciiIgnoreCase(sv.string, "/subscriptions/")) {
+                            try primary_uris.append(a, std.mem.trimEnd(u8, sv.string, "/"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (primary_uris.items.len == 0) return 0;
+
+    // Normalize Azure tag writes (`<target-arm-id>/providers/Microsoft.Resources/tags/default`)
+    // directly to the target ARM resource URI.
+    const tags_suffix = "/providers/Microsoft.Resources/tags/default";
+    const initial_len = primary_uris.items.len;
+    for (primary_uris.items[0..initial_len]) |uri| {
+        if (endsWithAsciiIgnoreCase(uri, tags_suffix)) {
+            const target = uri[0 .. uri.len - tags_suffix.len];
+            if (target.len >= 4) try primary_uris.append(a, target);
+        }
+    }
+
+    // Collect top-level parent provider resource URIs for fallback (e.g. inline NSG securityRules or VNet subnets).
+    var parent_uris: std.ArrayList([]const u8) = .empty;
+    for (primary_uris.items) |uri| {
+        if (extractAzureParentProviderResourceUri(uri)) |parent| {
+            try parent_uris.append(a, parent);
+        }
+    }
+
+    const event_time = extractAzureEventTimestamp(root);
+
+    const event_sub: ?[]const u8 = (if (data_obj) |d|
+        if (d.get("subscriptionId")) |sv| (if (sv == .string and sv.string.len > 0) sv.string else null) else null
+    else
+        null) orelse (if (root.get("subscriptionId")) |sv|
+        if (sv == .string and sv.string.len > 0) sv.string else null
+    else
+        null) orelse extractAzureSubscriptionIdFromUri(primary_uris.items[0]);
+
+    const now = executor.nowUnixSeconds(io);
+
+    // Prefer indexed lookup by subscription ID; if that yields no match (e.g., mixed estate where
+    // some nodes use default account_id `"111122223333"` or different UUID casing), fall back to
+    // scanning all nodes while still enforcing full `/subscriptions/<id>/...` URI isolation.
+    if (event_sub) |sub| {
+        const sub_nodes = try store.listNodesByAccount(alloc, sub);
+        defer {
+            for (sub_nodes) |*n| n.deinit(alloc);
+            alloc.free(sub_nodes);
+        }
+        var marked = try markMatchingAzureNodes(store, sub_nodes, sub, event_time, now, opts, primary_uris.items);
+        if (marked == 0 and parent_uris.items.len > 0) {
+            marked = try markMatchingAzureNodes(store, sub_nodes, sub, event_time, now, opts, parent_uris.items);
+        }
+        if (marked > 0) return marked;
+    }
+
+    const all_nodes = try store.listNodes(alloc);
+    defer {
+        for (all_nodes) |*n| n.deinit(alloc);
+        alloc.free(all_nodes);
+    }
+
+    var marked = try markMatchingAzureNodes(store, all_nodes, event_sub, event_time, now, opts, primary_uris.items);
+    if (marked == 0 and parent_uris.items.len > 0) {
+        marked = try markMatchingAzureNodes(store, all_nodes, event_sub, event_time, now, opts, parent_uris.items);
+    }
+    return marked;
+}
+
+fn markMatchingAzureNodes(
+    store: gs.GraphStore,
+    nodes: []const gs.NodeRecord,
+    event_sub: ?[]const u8,
+    event_time: ?i64,
+    now: i64,
+    opts: IngestOptions,
+    uris: []const []const u8,
+) !usize {
+    var marked: usize = 0;
+    for (nodes) |node| {
+        if (event_sub) |sub| {
+            if (node.account_id.len > 0 and
+                !std.mem.eql(u8, node.account_id, "111122223333") and
+                !std.ascii.eqlIgnoreCase(node.account_id, sub)) continue;
+        }
+        if (node.status == .IN_FLIGHT) continue;
+        const live = node.live_state_json orelse continue;
+
+        if (event_time) |et| {
+            if (node.status == .CLEAN and node.last_observed_at > 0) {
+                const is_stale_echo = if (opts.ignore_principals.len > 0)
+                    et < node.last_observed_at
+                else
+                    et <= node.last_observed_at;
+                if (is_stale_echo) continue;
+            }
+        }
+
+        var matched = false;
+        for (uris) |needle| {
+            if (containsQuotedAsciiIgnoreCase(live, needle)) {
+                matched = true;
+                break;
+            }
+        }
+        if (matched) {
+            try store.markNodeStatus(node.node_id, .DRIFTED, now);
+            marked += 1;
+        }
+    }
+    return marked;
+}
+
+/// Ingests an Azure Event Grid, CloudEvents v1.0, or Azure Monitor Activity Log JSON payload
+/// (single event object, array of events, or `{"records": [...]}` Diagnostic Settings batch)
+/// and marks matching tracked resource nodes `DRIFTED`.
+pub fn ingestAzureEvent(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    event_json: []const u8,
+) !usize {
+    return ingestAzureEventWithOptions(alloc, io, store, event_json, .{});
+}
+
+/// Ingests an Azure Event Grid, CloudEvents v1.0, or Azure Monitor Activity Log JSON payload
+/// with full self-echo suppression (`ignore_principals` + timestamp causality), read-only &
+/// failure filtering, case-insensitive quoted ARM URI matching, tag normalization, and
+/// sub-resource parent fallback.
+pub fn ingestAzureEventWithOptions(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    event_json: []const u8,
+    opts: IngestOptions,
+) !usize {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = std.json.parseFromSlice(std.json.Value, a, event_json, .{}) catch {
+        return error.InvalidEventJson;
+    };
+
+    switch (parsed.value) {
+        .object => |root| {
+            if (root.get("records")) |rv| {
+                if (rv != .array) return error.InvalidEventJson;
+                var total: usize = 0;
+                for (rv.array.items) |item| {
+                    const obj = switch (item) {
+                        .object => |o| o,
+                        else => return error.InvalidEventJson,
+                    };
+                    total += try ingestSingleAzureEventObject(alloc, a, io, store, obj, opts);
+                }
+                return total;
+            }
+            return try ingestSingleAzureEventObject(alloc, a, io, store, root, opts);
+        },
+        .array => |arr| {
+            var total: usize = 0;
+            for (arr.items) |item| {
+                const obj = switch (item) {
+                    .object => |o| o,
+                    else => return error.InvalidEventJson,
+                };
+                total += try ingestSingleAzureEventObject(alloc, a, io, store, obj, opts);
+            }
+            return total;
+        },
+        else => return error.InvalidEventJson,
+    }
+}
+
+/// Auto-detects AWS CloudTrail/EventBridge vs Azure Event Grid / CloudEvents / Activity Log JSON
+/// and marks matching tracked nodes `DRIFTED`.
+pub fn ingestEvent(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    event_json: []const u8,
+) !usize {
+    return ingestEventWithOptions(alloc, io, store, event_json, .{});
+}
+
+/// Auto-detecting multi-cloud event ingestion with self-echo suppression (`ignore_principals` + causality).
+pub fn ingestEventWithOptions(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    event_json: []const u8,
+    opts: IngestOptions,
+) !usize {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = std.json.parseFromSlice(std.json.Value, a, event_json, .{}) catch {
+        return error.InvalidEventJson;
+    };
+
+    switch (parsed.value) {
+        .array => return ingestAzureEventWithOptions(alloc, io, store, event_json, opts),
+        .object => |obj| {
+            if (isAzureEventObject(obj)) {
+                return ingestAzureEventWithOptions(alloc, io, store, event_json, opts);
+            }
+            return ingestCloudTrailEventWithOptions(alloc, io, store, event_json, opts);
+        },
+        else => return error.InvalidEventJson,
     }
 }
 
@@ -957,7 +1517,7 @@ pub fn pollSqsQueueOnce(
     };
 }
 
-fn runAwsCaptureStdout(alloc: Allocator, io: Io, argv: []const []const u8) ![]u8 {
+fn runCliCaptureStdout(alloc: Allocator, io: Io, argv: []const []const u8, cli_err: anyerror) ![]u8 {
     var child = try std.process.spawn(io, .{
         .argv = argv,
         .stdin = .ignore,
@@ -985,10 +1545,285 @@ fn runAwsCaptureStdout(alloc: Allocator, io: Io, argv: []const []const u8) ![]u8
     waited = true;
     const term = try child.wait(io);
     switch (term) {
-        .exited => |code| if (code != 0) return error.AwsCliFailed,
-        else => return error.AwsCliFailed,
+        .exited => |code| if (code != 0) return cli_err,
+        else => return cli_err,
     }
     return try out.toOwnedSlice(alloc);
+}
+
+fn runAwsCaptureStdout(alloc: Allocator, io: Io, argv: []const []const u8) ![]u8 {
+    return runCliCaptureStdout(alloc, io, argv, error.AwsCliFailed);
+}
+
+// ==================== Option B (Azure): Event Grid -> Azure Storage Queue Consumer ====================
+
+pub const AzureQueuePollOptions = struct {
+    storage_account: []const u8 = "",
+    queue_name: []const u8,
+    /// Storage data-plane auth mode when no connection string or SAS token is provided:
+    /// `"login"` (passwordless Entra ID / Managed Identity, default) or `"key"`.
+    auth_mode: []const u8 = "login",
+    connection_string: ?[]const u8 = null,
+    sas_token: ?[]const u8 = null,
+    max_messages: u8 = 16, // Azure Storage Queue supports 1..32 per receive
+    visibility_timeout_sec: u32 = 60,
+    ignore_principals: []const []const u8 = &.{},
+};
+
+pub const AzureQueuePollSummary = struct {
+    messages_received: usize = 0,
+    nodes_marked_drifted: usize = 0,
+    messages_deleted: usize = 0,
+    ingest_errors: usize = 0,
+};
+
+pub const AzureQueueMessageReceipt = struct {
+    id: []const u8,
+    pop_receipt: []const u8,
+};
+
+pub const AzureQueueParseOutcome = struct {
+    messages_received: usize,
+    nodes_marked_drifted: usize,
+    ingest_errors: usize = 0,
+    receipts: []AzureQueueMessageReceipt,
+
+    pub fn deinit(self: *AzureQueueParseOutcome, alloc: Allocator) void {
+        for (self.receipts) |r| {
+            alloc.free(r.id);
+            alloc.free(r.pop_receipt);
+        }
+        alloc.free(self.receipts);
+    }
+};
+
+fn decodeAzureQueueMessageContent(a: Allocator, raw_content: []const u8) ![]const u8 {
+    const trimmed = std.mem.trim(u8, raw_content, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidEventJson;
+    if (trimmed[0] == '{' or trimmed[0] == '[') return trimmed;
+
+    // Event Grid delivers Storage Queue payloads as Base64-encoded UTF-8 JSON by default.
+    var compact: std.ArrayList(u8) = .empty;
+    for (trimmed) |ch| {
+        if (ch != ' ' and ch != '\t' and ch != '\r' and ch != '\n') {
+            try compact.append(a, ch);
+        }
+    }
+    const b64 = compact.items;
+    const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return error.InvalidEventJson;
+    const decoded = try a.alloc(u8, dec_len);
+    std.base64.standard.Decoder.decode(decoded, b64) catch return error.InvalidEventJson;
+    return decoded;
+}
+
+/// Parses an `az storage message get --output json` response, auto-decoding Base64 or raw JSON
+/// Event Grid / CloudEvents / Activity Log payloads, and returns receipts only for cleanly
+/// ingested messages.
+pub fn processAzureQueuePayload(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    queue_json: []const u8,
+) !AzureQueueParseOutcome {
+    return processAzureQueuePayloadWithOptions(alloc, io, store, queue_json, .{});
+}
+
+/// Parses an `az storage message get --output json` response with Azure self-echo suppression
+/// (`eventTime` causality and `opts.ignore_principals`). Message receipts are returned ONLY for
+/// cleanly ingested messages (including legitimately filtered self-echoes / read-only / failed
+/// ARM events); messages that fail Base64 decoding, JSON parsing, or store writes are left
+/// undeleted so the queue's visibility timeout retries them.
+pub fn processAzureQueuePayloadWithOptions(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    queue_json: []const u8,
+    opts: IngestOptions,
+) !AzureQueueParseOutcome {
+    const trimmed = std.mem.trim(u8, queue_json, " \r\n\t");
+    if (trimmed.len == 0) {
+        return .{
+            .messages_received = 0,
+            .nodes_marked_drifted = 0,
+            .ingest_errors = 0,
+            .receipts = try alloc.alloc(AzureQueueMessageReceipt, 0),
+        };
+    }
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = std.json.parseFromSlice(std.json.Value, a, trimmed, .{}) catch {
+        return error.InvalidAzureQueueJson;
+    };
+    const msgs = switch (parsed.value) {
+        .array => |arr| arr.items,
+        else => return error.InvalidAzureQueueJson,
+    };
+
+    var receipts: std.ArrayList(AzureQueueMessageReceipt) = .empty;
+    errdefer {
+        for (receipts.items) |r| {
+            alloc.free(r.id);
+            alloc.free(r.pop_receipt);
+        }
+        receipts.deinit(alloc);
+    }
+
+    var received: usize = 0;
+    var marked: usize = 0;
+    var ingest_errors: usize = 0;
+
+    for (msgs) |msg_val| {
+        if (msg_val != .object) continue;
+        received += 1;
+
+        const content_raw: ?[]const u8 = if (msg_val.object.get("content")) |cv|
+            if (cv == .string and cv.string.len > 0) cv.string else null
+        else
+            null;
+
+        if (content_raw == null) {
+            ingest_errors += 1;
+            std.log.warn("Azure Storage Queue message missing valid content; leaving in queue for retry", .{});
+            continue;
+        }
+
+        const decoded_json = decodeAzureQueueMessageContent(a, content_raw.?) catch |err| {
+            ingest_errors += 1;
+            std.log.warn("Azure Storage Queue message decode failed ({s}); leaving in queue for retry", .{@errorName(err)});
+            continue;
+        };
+
+        const msg_marked = ingestAzureEventWithOptions(alloc, io, store, decoded_json, opts) catch |err| {
+            ingest_errors += 1;
+            std.log.warn("Azure Storage Queue message ingest failed ({s}); leaving in queue for retry", .{@errorName(err)});
+            continue;
+        };
+        marked += msg_marked;
+
+        const msg_id: ?[]const u8 = if (msg_val.object.get("id")) |v|
+            if (v == .string and v.string.len > 0) v.string else null
+        else
+            null;
+        const pop_receipt: ?[]const u8 = if (msg_val.object.get("popReceipt")) |v|
+            if (v == .string and v.string.len > 0) v.string else null
+        else
+            null;
+
+        if (msg_id != null and pop_receipt != null) {
+            const id_dup = try alloc.dupe(u8, msg_id.?);
+            errdefer alloc.free(id_dup);
+            const pr_dup = try alloc.dupe(u8, pop_receipt.?);
+            errdefer alloc.free(pr_dup);
+            try receipts.append(alloc, .{ .id = id_dup, .pop_receipt = pr_dup });
+        }
+    }
+
+    return .{
+        .messages_received = received,
+        .nodes_marked_drifted = marked,
+        .ingest_errors = ingest_errors,
+        .receipts = try receipts.toOwnedSlice(alloc),
+    };
+}
+
+fn appendAzureStorageAuthArgs(
+    alloc: Allocator,
+    argv: *std.ArrayList([]const u8),
+    opts: AzureQueuePollOptions,
+) !void {
+    if (opts.connection_string) |cs| {
+        if (cs.len > 0) {
+            try argv.appendSlice(alloc, &.{ "--connection-string", cs });
+            return;
+        }
+    }
+    if (opts.storage_account.len == 0) return error.MissingAzureStorageAccount;
+    try argv.appendSlice(alloc, &.{ "--account-name", opts.storage_account });
+    if (opts.sas_token) |sas| {
+        if (sas.len > 0) {
+            try argv.appendSlice(alloc, &.{ "--sas-token", sas });
+            return;
+        }
+    }
+    try argv.appendSlice(alloc, &.{ "--auth-mode", opts.auth_mode });
+}
+
+/// Polls an Azure Storage Queue (`az storage message get`, up to 32 messages), marks matching
+/// GraphStore nodes `DRIFTED`, and deletes cleanly processed messages via `az storage message delete`
+/// (leaving errored messages in the queue until visibility timeout expires for retry).
+pub fn pollAzureQueueOnce(
+    alloc: Allocator,
+    io: Io,
+    store: gs.GraphStore,
+    opts: AzureQueuePollOptions,
+) !AzureQueuePollSummary {
+    const max_str = try std.fmt.allocPrint(alloc, "{d}", .{@min(@max(opts.max_messages, 1), 32)});
+    defer alloc.free(max_str);
+    const vis_str = try std.fmt.allocPrint(alloc, "{d}", .{@min(@max(opts.visibility_timeout_sec, 1), 604800)});
+    defer alloc.free(vis_str);
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(alloc);
+    try argv.appendSlice(alloc, &.{
+        "az",
+        "storage",
+        "message",
+        "get",
+        "--queue-name",
+        opts.queue_name,
+        "--num-messages",
+        max_str,
+        "--visibility-timeout",
+        vis_str,
+        "--only-show-errors",
+        "--output",
+        "json",
+    });
+    try appendAzureStorageAuthArgs(alloc, &argv, opts);
+
+    const recv_out = try runCliCaptureStdout(alloc, io, argv.items, error.AzureCliFailed);
+    defer alloc.free(recv_out);
+
+    var outcome = try processAzureQueuePayloadWithOptions(alloc, io, store, recv_out, .{
+        .ignore_principals = opts.ignore_principals,
+    });
+    defer outcome.deinit(alloc);
+
+    var deleted: usize = 0;
+    for (outcome.receipts) |rcpt| {
+        var del_argv: std.ArrayList([]const u8) = .empty;
+        defer del_argv.deinit(alloc);
+        try del_argv.appendSlice(alloc, &.{
+            "az",
+            "storage",
+            "message",
+            "delete",
+            "--queue-name",
+            opts.queue_name,
+            "--id",
+            rcpt.id,
+            "--pop-receipt",
+            rcpt.pop_receipt,
+            "--only-show-errors",
+            "--output",
+            "none",
+        });
+        try appendAzureStorageAuthArgs(alloc, &del_argv, opts);
+
+        const del_out = try runCliCaptureStdout(alloc, io, del_argv.items, error.AzureCliFailed);
+        alloc.free(del_out);
+        deleted += 1;
+    }
+
+    return .{
+        .messages_received = outcome.messages_received,
+        .nodes_marked_drifted = outcome.nodes_marked_drifted,
+        .messages_deleted = deleted,
+        .ingest_errors = outcome.ingest_errors,
+    };
 }
 
 test "CloudTrail EventBridge event marks matching node DRIFTED" {
@@ -1436,5 +2271,419 @@ test "CloudTrail ingest filters readOnly, excludes userIdentity, matches resourc
         var k = (try store.getNode(alloc, "kms/data-key")).?;
         defer k.deinit(alloc);
         try std.testing.expectEqual(gs.NodeStatus.DRIFTED, k.status);
+    }
+}
+
+test "Azure Event Grid matches case-insensitive ARM URIs without Resource Group or prefix collisions" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const sub = "00000000-0000-0000-0000-000000000000";
+    try store.upsertNode(.{
+        .node_id = "azure/rg/prod",
+        .account_id = sub,
+        .region = "swedencentral",
+        .provider_key = "azurerm:prod",
+        .type_name = "azurerm_resource_group",
+        .live_state_json = "{\"id\":\"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-prod\",\"name\":\"rg-prod\"}",
+        .status = .CLEAN,
+    });
+    try store.upsertNode(.{
+        .node_id = "azure/sa/app",
+        .account_id = sub,
+        .region = "swedencentral",
+        .provider_key = "azurerm:prod",
+        .type_name = "azurerm_storage_account",
+        .live_state_json = "{\"id\":\"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-prod/providers/Microsoft.Storage/storageAccounts/stapp\",\"name\":\"stapp\"}",
+        .status = .CLEAN,
+    });
+    try store.upsertNode(.{
+        .node_id = "azure/sa/app2",
+        .account_id = sub,
+        .region = "swedencentral",
+        .provider_key = "azurerm:prod",
+        .type_name = "azurerm_storage_account",
+        .live_state_json = "{\"id\":\"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-prod/providers/Microsoft.Storage/storageAccounts/stapp2\",\"name\":\"stapp2\"}",
+        .status = .CLEAN,
+    });
+
+    // 1. Editing the Resource Group itself (lowercase `resourcegroups`) must mark ONLY azure/rg/prod,
+    //    NOT child storage accounts inside rg-prod!
+    const rg_ev =
+        \\{
+        \\  "id": "eg-1",
+        \\  "topic": "/subscriptions/00000000-0000-0000-0000-000000000000",
+        \\  "subject": "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/rg-prod",
+        \\  "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        \\  "eventTime": "2026-12-20T18:10:00.1234567Z",
+        \\  "data": {
+        \\    "resourceUri": "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/rg-prod",
+        \\    "operationName": "Microsoft.Resources/subscriptions/resourceGroups/write",
+        \\    "status": "Succeeded",
+        \\    "subscriptionId": "00000000-0000-0000-0000-000000000000"
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 1), try ingestEvent(alloc, io, store, rg_ev));
+    {
+        var rg = (try store.getNode(alloc, "azure/rg/prod")).?;
+        defer rg.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, rg.status);
+        var sa1 = (try store.getNode(alloc, "azure/sa/app")).?;
+        defer sa1.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.CLEAN, sa1.status);
+        var sa2 = (try store.getNode(alloc, "azure/sa/app2")).?;
+        defer sa2.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.CLEAN, sa2.status);
+    }
+
+    // 2. Editing `stapp` (with mixed casing) marks ONLY azure/sa/app, NOT `stapp2`!
+    const sa_ev =
+        \\{
+        \\  "id": "eg-2",
+        \\  "topic": "/subscriptions/00000000-0000-0000-0000-000000000000",
+        \\  "subject": "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/RG-PROD/providers/microsoft.storage/storageaccounts/stapp",
+        \\  "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        \\  "eventTime": "2026-12-20T18:11:00Z",
+        \\  "data": {
+        \\    "resourceUri": "/subscriptions/00000000-0000-0000-0000-000000000000/resourcegroups/RG-PROD/providers/microsoft.storage/storageaccounts/stapp",
+        \\    "operationName": "Microsoft.Storage/storageAccounts/write",
+        \\    "status": "Succeeded",
+        \\    "subscriptionId": "00000000-0000-0000-0000-000000000000"
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 1), try ingestAzureEvent(alloc, io, store, sa_ev));
+    {
+        var sa1 = (try store.getNode(alloc, "azure/sa/app")).?;
+        defer sa1.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, sa1.status);
+        var sa2 = (try store.getNode(alloc, "azure/sa/app2")).?;
+        defer sa2.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.CLEAN, sa2.status);
+    }
+}
+
+test "Azure tag normalization, sub-resource parent fallback, CloudEvents v1.0, and Activity Log records" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    // Intentionally store with default account_id to verify graceful fallback when `--account` was omitted.
+    try store.upsertNode(.{
+        .node_id = "azure/nsg/web",
+        .account_id = "111122223333",
+        .region = "swedencentral",
+        .provider_key = "azurerm:default",
+        .type_name = "azurerm_network_security_group",
+        .live_state_json = "{\"id\":\"/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-net/providers/Microsoft.Network/networkSecurityGroups/nsg-web\"}",
+        .status = .CLEAN,
+    });
+    try store.upsertNode(.{
+        .node_id = "azure/nsg/app",
+        .account_id = "11111111-2222-3333-4444-555555555555",
+        .region = "swedencentral",
+        .provider_key = "azurerm:default",
+        .type_name = "azurerm_network_security_group",
+        .live_state_json = "{\"id\":\"/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-net/providers/Microsoft.Network/networkSecurityGroups/nsg-app\"}",
+        .status = .CLEAN,
+    });
+    try store.upsertNode(.{
+        .node_id = "azure/nsg/app-rule-https",
+        .account_id = "11111111-2222-3333-4444-555555555555",
+        .region = "swedencentral",
+        .provider_key = "azurerm:default",
+        .type_name = "azurerm_network_security_rule",
+        .live_state_json = "{\"id\":\"/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-net/providers/Microsoft.Network/networkSecurityGroups/nsg-app/securityRules/allow-https\"}",
+        .status = .CLEAN,
+    });
+    try store.upsertNode(.{
+        .node_id = "azure/kv/secrets",
+        .account_id = "11111111-2222-3333-4444-555555555555",
+        .region = "swedencentral",
+        .provider_key = "azurerm:default",
+        .type_name = "azurerm_key_vault",
+        .live_state_json = "{\"id\":\"/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-sec/providers/Microsoft.KeyVault/vaults/kv-prod\"}",
+        .status = .CLEAN,
+    });
+
+    // 1. Out-of-band inline security rule added on nsg-web (no standalone rule node) -> falls back to parent nsg-web!
+    const cloudevent_inline_rule =
+        \\[{
+        \\  "specversion": "1.0",
+        \\  "type": "Microsoft.Resources.ResourceWriteSuccess",
+        \\  "source": "/subscriptions/11111111-2222-3333-4444-555555555555",
+        \\  "subject": "/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-net/providers/Microsoft.Network/networkSecurityGroups/nsg-web/securityRules/rogue-ssh",
+        \\  "time": "2026-12-20T18:20:00Z",
+        \\  "id": "ce-1",
+        \\  "data": {
+        \\    "resourceUri": "/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-net/providers/Microsoft.Network/networkSecurityGroups/nsg-web/securityRules/rogue-ssh",
+        \\    "operationName": "Microsoft.Network/networkSecurityGroups/securityRules/write",
+        \\    "status": "Succeeded",
+        \\    "subscriptionId": "11111111-2222-3333-4444-555555555555"
+        \\  }
+        \\}]
+    ;
+    try std.testing.expectEqual(@as(usize, 1), try ingestEvent(alloc, io, store, cloudevent_inline_rule));
+    {
+        var nsg = (try store.getNode(alloc, "azure/nsg/web")).?;
+        defer nsg.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, nsg.status);
+    }
+
+    // 2. Mutation on tracked standalone child rule `allow-https` marks ONLY the child rule, NOT parent nsg-app!
+    const child_rule_ev =
+        \\{
+        \\  "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        \\  "eventTime": "2026-12-20T18:21:00Z",
+        \\  "data": {
+        \\    "resourceUri": "/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-net/providers/Microsoft.Network/networkSecurityGroups/nsg-app/securityRules/allow-https",
+        \\    "operationName": "Microsoft.Network/networkSecurityGroups/securityRules/write",
+        \\    "status": "Succeeded",
+        \\    "subscriptionId": "11111111-2222-3333-4444-555555555555"
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 1), try ingestAzureEvent(alloc, io, store, child_rule_ev));
+    {
+        var rule = (try store.getNode(alloc, "azure/nsg/app-rule-https")).?;
+        defer rule.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, rule.status);
+        var parent = (try store.getNode(alloc, "azure/nsg/app")).?;
+        defer parent.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.CLEAN, parent.status);
+    }
+
+    // 3. Azure Activity Log Diagnostic Settings `{"records": [...]}` tag write on Key Vault
+    //    (`/providers/Microsoft.Resources/tags/default` normalized to Key Vault ARM ID).
+    const activity_log_records =
+        \\{
+        \\  "records": [
+        \\    {
+        \\      "time": "2026-12-20T18:22:00Z",
+        \\      "resourceId": "/subscriptions/11111111-2222-3333-4444-555555555555/resourceGroups/rg-sec/providers/Microsoft.KeyVault/vaults/kv-prod/providers/Microsoft.Resources/tags/default",
+        \\      "operationName": { "value": "Microsoft.Resources/tags/write", "localizedValue": "Write Tags" },
+        \\      "resultType": "Success",
+        \\      "caller": "operator@example.com"
+        \\    }
+        \\  ]
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 1), try ingestEvent(alloc, io, store, activity_log_records));
+    {
+        var kv = (try store.getNode(alloc, "azure/kv/secrets")).?;
+        defer kv.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, kv.status);
+    }
+}
+
+test "Azure ingest filters failures, read-only actions, deployer principals, and enforces causality" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const ts = parseRfc3339Unix("2026-12-20T18:00:10Z").?;
+    try store.upsertNode(.{
+        .node_id = "azure/sa/prod",
+        .account_id = "00000000-0000-0000-0000-000000000000",
+        .region = "swedencentral",
+        .provider_key = "azurerm:prod",
+        .type_name = "azurerm_storage_account",
+        .live_state_json = "{\"id\":\"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-prod/providers/Microsoft.Storage/storageAccounts/stprod01\"}",
+        .status = .CLEAN,
+        .last_observed_at = ts,
+    });
+
+    const ignore = [_][]const u8{"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"};
+
+    // 1. Failed Event Grid event -> ignored!
+    const failed_ev =
+        \\{
+        \\  "eventType": "Microsoft.Resources.ResourceWriteFailure",
+        \\  "eventTime": "2026-12-20T18:05:00Z",
+        \\  "data": {
+        \\    "resourceUri": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-prod/providers/Microsoft.Storage/storageAccounts/stprod01",
+        \\    "operationName": "Microsoft.Storage/storageAccounts/write",
+        \\    "status": "Failed",
+        \\    "subscriptionId": "00000000-0000-0000-0000-000000000000"
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 0), try ingestAzureEventWithOptions(alloc, io, store, failed_ev, .{
+        .ignore_principals = &ignore,
+    }));
+
+    // 2. Read-only `listKeys/action` ResourceActionSuccess -> ignored!
+    const list_keys_ev =
+        \\{
+        \\  "eventType": "Microsoft.Resources.ResourceActionSuccess",
+        \\  "eventTime": "2026-12-20T18:05:00Z",
+        \\  "data": {
+        \\    "resourceUri": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-prod/providers/Microsoft.Storage/storageAccounts/stprod01",
+        \\    "operationName": "Microsoft.Storage/storageAccounts/listKeys/action",
+        \\    "status": "Succeeded",
+        \\    "subscriptionId": "00000000-0000-0000-0000-000000000000"
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 0), try ingestAzureEventWithOptions(alloc, io, store, list_keys_ev, .{
+        .ignore_principals = &ignore,
+    }));
+
+    // 3. Deployer Service Principal (case-insensitive appid match) -> ignored!
+    const sp_echo =
+        \\{
+        \\  "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        \\  "eventTime": "2026-12-20T18:05:00Z",
+        \\  "data": {
+        \\    "resourceUri": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-prod/providers/Microsoft.Storage/storageAccounts/stprod01",
+        \\    "operationName": "Microsoft.Storage/storageAccounts/write",
+        \\    "status": "Succeeded",
+        \\    "subscriptionId": "00000000-0000-0000-0000-000000000000",
+        \\    "claims": { "appid": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE" }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 0), try ingestAzureEventWithOptions(alloc, io, store, sp_echo, .{
+        .ignore_principals = &ignore,
+    }));
+
+    // 4. Stale echo (eventTime < last_observed_at) -> ignored!
+    const stale_echo =
+        \\{
+        \\  "eventType": "Microsoft.Resources.ResourceWriteSuccess",
+        \\  "eventTime": "2026-12-20T18:00:09Z",
+        \\  "data": {
+        \\    "resourceUri": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-prod/providers/Microsoft.Storage/storageAccounts/stprod01",
+        \\    "operationName": "Microsoft.Storage/storageAccounts/write",
+        \\    "status": "Succeeded",
+        \\    "subscriptionId": "00000000-0000-0000-0000-000000000000",
+        \\    "claims": { "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn": "human@example.com" }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 0), try ingestAzureEventWithOptions(alloc, io, store, stale_echo, .{
+        .ignore_principals = &ignore,
+    }));
+
+    // 5. Same-second human mutating action (`regenerateKey/action`) with `ignore_principals` set -> caught!
+    const human_action =
+        \\{
+        \\  "eventType": "Microsoft.Resources.ResourceActionSuccess",
+        \\  "eventTime": "2026-12-20T18:00:10Z",
+        \\  "data": {
+        \\    "resourceUri": "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-prod/providers/Microsoft.Storage/storageAccounts/stprod01",
+        \\    "operationName": "Microsoft.Storage/storageAccounts/regenerateKey/action",
+        \\    "status": "Succeeded",
+        \\    "subscriptionId": "00000000-0000-0000-0000-000000000000",
+        \\    "claims": { "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/upn": "human@example.com" }
+        \\  }
+        \\}
+    ;
+    try std.testing.expectEqual(@as(usize, 1), try ingestAzureEventWithOptions(alloc, io, store, human_action, .{
+        .ignore_principals = &ignore,
+    }));
+    {
+        var n = (try store.getNode(alloc, "azure/sa/prod")).?;
+        defer n.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, n.status);
+    }
+}
+
+test "Azure Storage Queue batch decodes Base64 Event Grid + raw JSON and preserves failed messages for retry" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    const sub = "00000000-0000-0000-0000-000000000000";
+    try store.upsertNode(.{
+        .node_id = "azure/sa/b64",
+        .account_id = sub,
+        .region = "swedencentral",
+        .provider_key = "azurerm:prod",
+        .type_name = "azurerm_storage_account",
+        .live_state_json = "{\"id\":\"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-q/providers/Microsoft.Storage/storageAccounts/stb64\"}",
+        .status = .CLEAN,
+    });
+    try store.upsertNode(.{
+        .node_id = "azure/sa/raw",
+        .account_id = sub,
+        .region = "swedencentral",
+        .provider_key = "azurerm:prod",
+        .type_name = "azurerm_storage_account",
+        .live_state_json = "{\"id\":\"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-q/providers/Microsoft.Storage/storageAccounts/straw\"}",
+        .status = .CLEAN,
+    });
+
+    const b64_event =
+        \\{"eventType":"Microsoft.Resources.ResourceWriteSuccess","eventTime":"2026-12-20T18:30:00Z","data":{"resourceUri":"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-q/providers/Microsoft.Storage/storageAccounts/stb64","operationName":"Microsoft.Storage/storageAccounts/write","status":"Succeeded","subscriptionId":"00000000-0000-0000-0000-000000000000"}}
+    ;
+    const enc_len = std.base64.standard.Encoder.calcSize(b64_event.len);
+    const b64_buf = try alloc.alloc(u8, enc_len);
+    defer alloc.free(b64_buf);
+    const b64_str = std.base64.standard.Encoder.encode(b64_buf, b64_event);
+
+    const queue_payload = try std.fmt.allocPrint(alloc,
+        \\[
+        \\  {{
+        \\    "id": "msg-corrupt-b64",
+        \\    "popReceipt": "pr-corrupt-keep",
+        \\    "content": "!!!not-base64-or-json!!!"
+        \\  }},
+        \\  {{
+        \\    "id": "msg-empty",
+        \\    "popReceipt": "pr-empty-keep",
+        \\    "content": ""
+        \\  }},
+        \\  {{
+        \\    "id": "msg-b64-good",
+        \\    "popReceipt": "pr-b64-delete",
+        \\    "content": "{s}"
+        \\  }},
+        \\  {{
+        \\    "id": "msg-raw-good",
+        \\    "popReceipt": "pr-raw-delete",
+        \\    "content": "{{\"eventType\":\"Microsoft.Resources.ResourceDeleteSuccess\",\"eventTime\":\"2026-12-20T18:31:00Z\",\"data\":{{\"resourceUri\":\"/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/rg-q/providers/Microsoft.Storage/storageAccounts/straw\",\"operationName\":\"Microsoft.Storage/storageAccounts/delete\",\"status\":\"Succeeded\",\"subscriptionId\":\"00000000-0000-0000-0000-000000000000\"}}}}"
+        \\  }}
+        \\]
+    , .{b64_str});
+    defer alloc.free(queue_payload);
+
+    var outcome = try processAzureQueuePayload(alloc, io, store, queue_payload);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 4), outcome.messages_received);
+    try std.testing.expectEqual(@as(usize, 2), outcome.nodes_marked_drifted);
+    try std.testing.expectEqual(@as(usize, 2), outcome.ingest_errors);
+    try std.testing.expectEqual(@as(usize, 2), outcome.receipts.len);
+    try std.testing.expectEqualStrings("msg-b64-good", outcome.receipts[0].id);
+    try std.testing.expectEqualStrings("pr-b64-delete", outcome.receipts[0].pop_receipt);
+    try std.testing.expectEqualStrings("msg-raw-good", outcome.receipts[1].id);
+    try std.testing.expectEqualStrings("pr-raw-delete", outcome.receipts[1].pop_receipt);
+
+    {
+        var n1 = (try store.getNode(alloc, "azure/sa/b64")).?;
+        defer n1.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, n1.status);
+        var n2 = (try store.getNode(alloc, "azure/sa/raw")).?;
+        defer n2.deinit(alloc);
+        try std.testing.expectEqual(gs.NodeStatus.DRIFTED, n2.status);
     }
 }

@@ -21,7 +21,7 @@ const usage_text =
     \\  observe-health                 Check observer health (exits 0=healthy, 1=unhealthy; ECS Fargate CMD healthCheck)
     \\  observe-pause                  Break-glass pause auto-reconciliation (--ttl <sec>, --prefix <str>, --reason <text>)
     \\  observe-resume                 Resume auto-reconciliation (clears --prefix pause or all active pauses)
-    \\  ingest-event <event.json>      Mark nodes DRIFTED from an EventBridge/CloudTrail JSON event
+    \\  ingest-event <event.json>      Mark nodes DRIFTED from an AWS CloudTrail/EventBridge or Azure Event Grid/Activity Log JSON event
     \\  provider fetch [ns/type] [ver] Fetch & verify provider binary from OpenTofu Registry
     \\  schema export-pkl <bin>        Generate strongly-typed Pkl classes from provider schema
     \\  migrate --from A --to B        Copy nodes/edges/WAL/idempotency from A to B and verify SHA-256 parity
@@ -40,10 +40,10 @@ const usage_text =
     \\  --refresh-mode <mode>          Plan refresh policy: auto (default: full refresh unless observer active), always, cached
     \\  --data-refresh <mode>          Data source policy: impure (default: re-read external/http/local), all, cached
     \\  --max-age <sec>                Per-node staleness ceiling in seconds (default: 3600 = 1h; 0 = disable)
-    \\  --account <id>                 AWS account ID for import-tfstate / export-tfstate filter
+    \\  --account <id>                 Cloud account / Azure subscription ID for import-tfstate / export-tfstate filter
     \\  --region <region>              Default AWS region (default: eu-north-1)
     \\  --prefix <str>                 Node ID prefix for import-tfstate / export-tfstate / observe-pause / observe-resume
-    \\  --max-accounts <n>             Blast-radius guardrail: max AWS accounts per apply (0 = unlimited)
+    \\  --max-accounts <n>             Blast-radius guardrail: max cloud accounts per apply (0 = unlimited)
     \\  --max-mutations <n>            Blast-radius guardrail: max total mutations per run (0 = unlimited)
     \\  --max-deletes <n>              Blast-radius guardrail: max DELETE mutations (0 = forbid all deletes)
     \\  --max-replaces <n>             Blast-radius guardrail: max REPLACE mutations (0 = forbid all replaces)
@@ -71,8 +71,12 @@ const usage_text =
     \\  --once                         Run one observer sweep and exit
     \\  --daemon                       Run continuous observer loop
     \\  --interval <sec>               Observer poll interval in seconds (default: 30)
-    \\  --sqs-queue-url <url>          SQS queue URL for Option B EventBridge CloudTrail events
-    \\  --ignore-principal <prefix>    Ignore CloudTrail events from IAM ARN/prefix (repeatable; or $SUBSTATE_IGNORE_PRINCIPALS)
+    \\  --sqs-queue-url <url>          SQS queue URL for Option B AWS EventBridge CloudTrail events
+    \\  --azure-storage-account <name> Azure Storage account name for Event Grid queue (or $SUBSTATE_AZURE_STORAGE_ACCOUNT)
+    \\  --azure-queue-name <name>      Azure Storage Queue name for Event Grid ARM events (or $SUBSTATE_AZURE_QUEUE_NAME)
+    \\  --azure-auth-mode <login|key>  Azure Storage Queue auth mode (default: login; or $AZURE_STORAGE_CONNECTION_STRING)
+    \\  --azure-visibility-timeout <s> Azure Storage Queue message visibility timeout in seconds (default: 60)
+    \\  --ignore-principal <prefix>    Ignore events from AWS IAM ARN or Azure Entra appid/OID/UPN (repeatable; or $SUBSTATE_IGNORE_PRINCIPALS)
     \\  --reconcile                    Mode 1 self-healing: auto-remediate DRIFTED nodes back to stored desired config (UPDATE-only)
     \\  --reconcile-allow-create       Also recreate out-of-band deleted resources during `--reconcile`
     \\  --reconcile-prefix <str>       Restrict `--reconcile` to node ID prefix (repeatable)
@@ -83,7 +87,7 @@ const usage_text =
     \\  --ttl <sec>                    Auto-expiring pause TTL in seconds for `observe-pause` (default: 3600)
     \\  --reason <text>                Reason/ticket annotation for `observe-pause`
     \\  --aws-profile <name>           AWS CLI profile for SQS polling (default: $AWS_PROFILE)
-    \\  --wait-sec <0..20>             SQS long-poll wait time in seconds (default: 20)
+    \\  --wait-sec <0..20>             SQS long-poll wait / Azure empty-queue poll pause in seconds (default: 20)
     \\  --drifted-only                 Only refresh DRIFTED/RECONCILE_NEEDED nodes during observe sweep
     \\  --resources <r1,r2,...>        Comma-separated resource types for `schema export-pkl`
     \\  --core-import <path>           Import path to Core.pkl for `schema export-pkl` (default: ../substate/Core.pkl)
@@ -151,6 +155,12 @@ const CliConfig = struct {
     once: bool = true,
     interval_sec: i64 = 30,
     sqs_queue_url: ?[]const u8 = null,
+    azure_storage_account: ?[]const u8 = null,
+    azure_queue_name: ?[]const u8 = null,
+    azure_auth_mode: []const u8 = "login",
+    azure_connection_string: ?[]const u8 = null,
+    azure_sas_token: ?[]const u8 = null,
+    azure_visibility_timeout_sec: u32 = 60,
     aws_profile: ?[]const u8 = null,
     wait_sec: u8 = 20,
     drifted_only: bool = false,
@@ -211,6 +221,27 @@ fn runCli(init: std.process.Init) !void {
         if (v.len > 0) cfg.metrics_out = v;
     }
     if (init.environ_map.get("SUBSTATE_SQS_QUEUE_URL")) |v| cfg.sqs_queue_url = v;
+    if (init.environ_map.get("AZURE_STORAGE_ACCOUNT")) |v| {
+        if (v.len > 0) cfg.azure_storage_account = v;
+    }
+    if (init.environ_map.get("SUBSTATE_AZURE_STORAGE_ACCOUNT")) |v| {
+        if (v.len > 0) cfg.azure_storage_account = v;
+    }
+    if (init.environ_map.get("SUBSTATE_AZURE_QUEUE_NAME")) |v| {
+        if (v.len > 0) cfg.azure_queue_name = v;
+    }
+    if (init.environ_map.get("AZURE_STORAGE_AUTH_MODE")) |v| {
+        if (v.len > 0) cfg.azure_auth_mode = v;
+    }
+    if (init.environ_map.get("SUBSTATE_AZURE_AUTH_MODE")) |v| {
+        if (v.len > 0) cfg.azure_auth_mode = v;
+    }
+    if (init.environ_map.get("AZURE_STORAGE_CONNECTION_STRING")) |v| {
+        if (v.len > 0) cfg.azure_connection_string = v;
+    }
+    if (init.environ_map.get("AZURE_STORAGE_SAS_TOKEN")) |v| {
+        if (v.len > 0) cfg.azure_sas_token = v;
+    }
     if (init.environ_map.get("SUBSTATE_IGNORE_PRINCIPALS")) |v| {
         var it = std.mem.splitScalar(u8, v, ',');
         while (it.next()) |tok| {
@@ -368,6 +399,18 @@ fn runCli(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--sqs-queue-url") and i + 1 < args.len) {
             i += 1;
             cfg.sqs_queue_url = args[i];
+        } else if (std.mem.eql(u8, arg, "--azure-storage-account") and i + 1 < args.len) {
+            i += 1;
+            cfg.azure_storage_account = args[i];
+        } else if (std.mem.eql(u8, arg, "--azure-queue-name") and i + 1 < args.len) {
+            i += 1;
+            cfg.azure_queue_name = args[i];
+        } else if (std.mem.eql(u8, arg, "--azure-auth-mode") and i + 1 < args.len) {
+            i += 1;
+            cfg.azure_auth_mode = args[i];
+        } else if (std.mem.eql(u8, arg, "--azure-visibility-timeout") and i + 1 < args.len) {
+            i += 1;
+            cfg.azure_visibility_timeout_sec = try std.fmt.parseInt(u32, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--ignore-principal") and i + 1 < args.len) {
             i += 1;
             try cfg.ignore_principals.append(alloc, args[i]);
@@ -660,7 +703,7 @@ fn runCli(init: std.process.Init) !void {
     if (std.mem.eql(u8, cmd, "ingest-event")) {
         if (cfg.positionals.items.len == 0) return error.MissingArgument;
         const ev_bytes = try Io.Dir.cwd().readFileAlloc(io, cfg.positionals.items[0], alloc, .limited(16 * 1024 * 1024));
-        const marked = try substate.observer.ingestCloudTrailEventWithOptions(alloc, io, store, ev_bytes, .{
+        const marked = try substate.observer.ingestEventWithOptions(alloc, io, store, ev_bytes, .{
             .ignore_principals = cfg.ignore_principals.items,
         });
         try out.print("Marked {d} node(s) DRIFTED from event.\n", .{marked});
@@ -696,14 +739,20 @@ fn runCli(init: std.process.Init) !void {
     }
 
     if (std.mem.eql(u8, cmd, "observe")) {
+        if (cfg.azure_queue_name != null and cfg.azure_storage_account == null and cfg.azure_connection_string == null) {
+            try out.print("Error: --azure-queue-name requires --azure-storage-account (or $AZURE_STORAGE_CONNECTION_STRING).\n", .{});
+            return error.MissingAzureStorageAccount;
+        }
+
         const obs_id = cfg.observer_id orelse cfg.run_id orelse "substate-observe";
         const heartbeat_ttl_sec = @max(cfg.interval_sec * 3, 180);
         const start_sec = substate.executor.nowUnixSeconds(io);
+        const event_queue_enabled = (cfg.sqs_queue_url != null) or (cfg.azure_queue_name != null);
 
         var health_state = substate.health.HealthState.init(
             io,
             obs_id,
-            cfg.sqs_queue_url != null,
+            event_queue_enabled,
             heartbeat_ttl_sec,
             start_sec,
         );
@@ -727,6 +776,10 @@ fn runCli(init: std.process.Init) !void {
 
         while (!substate.executor.shutdown_requested.load(.acquire)) {
             const sweep_start_ns = Io.Clock.real.now(io).nanoseconds;
+            var queue_ingest_errors: usize = 0;
+            var queue_ingest_err_label: []const u8 = "";
+            var azure_msgs_received: usize = 0;
+
             if (cfg.sqs_queue_url) |queue_url| {
                 const sqs_res = substate.observer.pollSqsQueueOnce(alloc, io, store, .{
                     .queue_url = queue_url,
@@ -769,33 +822,79 @@ fn runCli(init: std.process.Init) !void {
                 });
                 try out.flush();
                 if (sqs_res.ingest_errors > 0) {
+                    queue_ingest_errors += sqs_res.ingest_errors;
+                    queue_ingest_err_label = "SqsMessageIngestError";
+                }
+            }
+
+            if (cfg.azure_queue_name) |az_queue| {
+                const az_res = substate.observer.pollAzureQueueOnce(alloc, io, store, .{
+                    .storage_account = cfg.azure_storage_account orelse "",
+                    .queue_name = az_queue,
+                    .auth_mode = cfg.azure_auth_mode,
+                    .connection_string = cfg.azure_connection_string,
+                    .sas_token = cfg.azure_sas_token,
+                    .visibility_timeout_sec = cfg.azure_visibility_timeout_sec,
+                    .ignore_principals = cfg.ignore_principals.items,
+                }) catch |err| {
                     const err_now = substate.executor.nowUnixSeconds(io);
-                    health_state.recordFailure(err_now, "SqsMessageIngestError");
+                    health_state.recordFailure(err_now, @errorName(err));
                     if (cfg.health_file) |hpath| {
                         health_state.writeHealthFile(alloc, io, hpath, err_now) catch {};
                     }
-                    store.recordObserverHeartbeat(obs_id, "error", true, 0, 0, 0) catch {};
+                    store.recordObserverHeartbeat(obs_id, "error", true, 0, 0, 0) catch |hb_err| {
+                        std.log.err("failed to invalidate observer heartbeat ({s}) after Azure Queue error: {s}", .{ obs_id, @errorName(hb_err) });
+                    };
+                    if (cfg.metrics_out) |mpath| {
+                        const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - sweep_start_ns, 1_000_000));
+                        substate.metrics.writeMetrics(alloc, io, mpath, .{
+                            .timestamp = err_now,
+                            .command = "observe",
+                            .run_id = obs_id,
+                            .outcome = "error",
+                            .error_name = @errorName(err),
+                            .duration_ms = dur_ms,
+                        }) catch {};
+                    }
+                    try out.print("Observe Azure Queue error: {s} (health=unhealthy)\n", .{@errorName(err)});
+                    try out.flush();
+                    if (cfg.once) return err;
+                    const backoff_sec = @max(@min(cfg.interval_sec, 10), 1);
+                    Io.sleep(io, Io.Duration.fromSeconds(backoff_sec), .awake) catch break;
+                    continue;
+                };
+                azure_msgs_received = az_res.messages_received;
+                try out.print("Azure Queue poll: received={d} marked_drifted={d} deleted={d} errors={d}\n", .{
+                    az_res.messages_received,
+                    az_res.nodes_marked_drifted,
+                    az_res.messages_deleted,
+                    az_res.ingest_errors,
+                });
+                try out.flush();
+                if (az_res.ingest_errors > 0) {
+                    queue_ingest_errors += az_res.ingest_errors;
+                    queue_ingest_err_label = "AzureQueueMessageIngestError";
                 }
             }
 
             const now_sec = substate.executor.nowUnixSeconds(io);
             const run_drifted_only = cfg.drifted_only or
-                (cfg.sqs_queue_url != null and !cfg.once and (now_sec - last_full_sweep_sec) < cfg.interval_sec);
+                (event_queue_enabled and !cfg.once and (now_sec - last_full_sweep_sec) < cfg.interval_sec);
             if (!run_drifted_only) last_full_sweep_sec = now_sec;
 
             const sweep = substate.observer.runObserveSweep(alloc, io, store, &providers, .{
                 .drifted_only = run_drifted_only,
                 .singleflight = &singleflight,
                 .observer_id = obs_id,
-                .heartbeat_ttl_sec = heartbeat_ttl_sec,
-                .sqs_enabled = cfg.sqs_queue_url != null,
+                .heartbeat_ttl_sec = if (queue_ingest_errors > 0) 0 else heartbeat_ttl_sec,
+                .sqs_enabled = event_queue_enabled,
             }) catch |err| {
                 const err_now = substate.executor.nowUnixSeconds(io);
                 health_state.recordFailure(err_now, @errorName(err));
                 if (cfg.health_file) |hpath| {
                     health_state.writeHealthFile(alloc, io, hpath, err_now) catch {};
                 }
-                store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch |hb_err| {
+                store.recordObserverHeartbeat(obs_id, "error", event_queue_enabled, 0, 0, 0) catch |hb_err| {
                     std.log.err("failed to invalidate observer heartbeat ({s}) after sweep error: {s}", .{ obs_id, @errorName(hb_err) });
                 };
                 if (cfg.metrics_out) |mpath| {
@@ -820,6 +919,11 @@ fn runCli(init: std.process.Init) !void {
             const done_now = substate.executor.nowUnixSeconds(io);
             if (sweep.errors > 0) {
                 health_state.recordPartialObserveErrors(done_now, sweep.polled, sweep.drifted, sweep.errors);
+            } else if (queue_ingest_errors > 0) {
+                health_state.recordFailure(done_now, queue_ingest_err_label);
+                store.recordObserverHeartbeat(obs_id, "error", event_queue_enabled, 0, 0, 0) catch |hb_err| {
+                    std.log.err("failed to invalidate observer heartbeat ({s}) after queue ingest errors: {s}", .{ obs_id, @errorName(hb_err) });
+                };
             } else {
                 health_state.recordSuccess(done_now, sweep.polled, sweep.drifted);
             }
@@ -829,12 +933,13 @@ fn runCli(init: std.process.Init) !void {
 
             if (cfg.metrics_out) |mpath| {
                 const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - sweep_start_ns, 1_000_000));
+                const had_cycle_err = sweep.errors > 0 or queue_ingest_errors > 0;
                 substate.metrics.writeMetrics(alloc, io, mpath, .{
                     .timestamp = done_now,
                     .command = "observe",
                     .run_id = obs_id,
-                    .outcome = if (sweep.errors > 0) "error" else "success",
-                    .error_name = if (sweep.errors > 0) "ObserveResourceReadErrors" else "",
+                    .outcome = if (had_cycle_err) "error" else "success",
+                    .error_name = if (sweep.errors > 0) "ObserveResourceReadErrors" else if (queue_ingest_errors > 0) queue_ingest_err_label else "",
                     .duration_ms = dur_ms,
                     .nodes_total = sweep.polled,
                     .drifted = sweep.drifted,
@@ -881,7 +986,7 @@ fn runCli(init: std.process.Init) !void {
                     if (cfg.health_file) |hpath| {
                         health_state.writeHealthFile(alloc, io, hpath, rec_err_now) catch {};
                     }
-                    store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch |hb_err| {
+                    store.recordObserverHeartbeat(obs_id, "error", event_queue_enabled, 0, 0, 0) catch |hb_err| {
                         std.log.err("failed to invalidate observer heartbeat ({s}) after reconcile error: {s}", .{ obs_id, @errorName(hb_err) });
                     };
                     try out.print("Observe reconcile error: {s} (health=unhealthy)\n", .{@errorName(err)});
@@ -897,7 +1002,7 @@ fn runCli(init: std.process.Init) !void {
                     }
                     if (rec.errors > 0) {
                         reconcile_had_errors = true;
-                        store.recordObserverHeartbeat(obs_id, "error", cfg.sqs_queue_url != null, 0, 0, 0) catch |hb_err| {
+                        store.recordObserverHeartbeat(obs_id, "error", event_queue_enabled, 0, 0, 0) catch |hb_err| {
                             std.log.err("failed to invalidate observer heartbeat ({s}) after partial reconcile errors: {s}", .{ obs_id, @errorName(hb_err) });
                         };
                     }
@@ -920,12 +1025,22 @@ fn runCli(init: std.process.Init) !void {
 
             try out.flush();
             if (cfg.once) {
-                if (sweep.errors > 0 or reconcile_had_errors) return error.ObserverUnhealthy;
+                if (sweep.errors > 0 or reconcile_had_errors or queue_ingest_errors > 0) return error.ObserverUnhealthy;
                 break;
             }
             if (substate.executor.shutdown_requested.load(.acquire)) break;
             if (cfg.sqs_queue_url == null) {
-                Io.sleep(io, Io.Duration.fromSeconds(cfg.interval_sec), .awake) catch break;
+                if (cfg.azure_queue_name != null) {
+                    // Azure Storage Queue `message get` returns immediately (no server-side long poll).
+                    // Drain immediately on bursts; pause `--wait-sec` (bounded by `--interval`) when empty.
+                    if (azure_msgs_received == 0) {
+                        const wait_i64: i64 = @intCast(cfg.wait_sec);
+                        const sleep_sec = @max(@min(wait_i64, cfg.interval_sec), 1);
+                        Io.sleep(io, Io.Duration.fromSeconds(sleep_sec), .awake) catch break;
+                    }
+                } else {
+                    Io.sleep(io, Io.Duration.fromSeconds(cfg.interval_sec), .awake) catch break;
+                }
             }
         }
 
@@ -935,7 +1050,7 @@ fn runCli(init: std.process.Init) !void {
             if (cfg.health_file) |hpath| {
                 health_state.writeHealthFile(alloc, io, hpath, drain_now) catch {};
             }
-            store.recordObserverHeartbeat(obs_id, "draining", cfg.sqs_queue_url != null, 0, 0, 0) catch |hb_err| {
+            store.recordObserverHeartbeat(obs_id, "draining", event_queue_enabled, 0, 0, 0) catch |hb_err| {
                 std.log.err("failed to mark observer heartbeat draining ({s}): {s}", .{ obs_id, @errorName(hb_err) });
             };
         }

@@ -20,7 +20,7 @@ Keep your existing `.tf` modules and OpenTofu Registry providers (`tfprotov5` & 
 
 1. **Subgraph leases, not file locks** — Resources and dependency edges live in SQLite3 or PostgreSQL. Applies lock only dirty nodes and their transitive dependents via a recursive CTE, so disjoint teams and regions apply in parallel with zero lock waits.
 2. **Dirty-only plans** — Clean, unchanged nodes are evaluated locally in milliseconds; provider RPCs run only for changed, drifted, or stale nodes (with an optional warm `tfshim --listen` daemon to eliminate provider cold starts).
-3. **Continuous drift observation with fail-safe plans** — `substate observe` tracks out-of-band changes via AWS's free default EventBridge bus → SQS plus prioritized sweeps (with opt-in in-place `--reconcile`). If the observer stops or errors, `substate plan` immediately fails safe back to full live refresh.
+3. **Continuous drift observation with fail-safe plans** — `substate observe` tracks out-of-band changes via AWS's free default EventBridge bus → SQS or Azure Event Grid → Storage Queue plus prioritized sweeps (with opt-in in-place `--reconcile`). If the observer stops or errors, `substate plan` immediately fails safe back to full live refresh.
 4. **Crash-safe WAL & reversible adoption** — Per-node Write-Ahead Log intents and monotonic fencing tokens survive `SIGKILL` and reject zombie writers. Start read-only with `--shadow` and export a valid `.tfstate` v4 anytime via `export-tfstate`.
 
 ---
@@ -131,13 +131,22 @@ zig-out/bin/substate apply ./infra \
 ### 2. Enable continuous drift observation (unlocks fast-path plans)
 
 ```bash
-# Consume AWS default EventBridge (readOnly=false) -> SQS + prioritized sweeps
-# (add --reconcile for guardrailed UPDATE-only self-healing; see ARCHITECTURE.md for ECS Fargate setup)
+# AWS: consume default EventBridge (readOnly=false) -> SQS + prioritized sweeps
+# (add --reconcile for guardrailed UPDATE-only self-healing; see ARCHITECTURE.md for ECS Fargate & pipeline setup)
 zig-out/bin/substate observe ./infra \
   --daemon \
   --db substate.db \
   --sqs-queue-url https://sqs.eu-north-1.amazonaws.com/111122223333/substate-drift \
   --ignore-principal arn:aws:iam::111122223333:role/substate-ci-deployer \
+  --health-file /tmp/substate-observe-health.json
+
+# Azure: consume Event Grid (ResourceWrite/Delete/ActionSuccess) -> Storage Queue (Entra ID --azure-auth-mode login)
+zig-out/bin/substate observe ./azure-infra \
+  --daemon \
+  --db substate.db \
+  --azure-storage-account stsubstateobs0000 \
+  --azure-queue-name substate-observe-events \
+  --ignore-principal "<ci-service-principal-appid-or-oid>" \
   --health-file /tmp/substate-observe-health.json
 ```
 

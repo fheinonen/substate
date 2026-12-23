@@ -231,7 +231,10 @@ sequenceDiagram
 
 Drift detection is decoupled from CI plans so plans stay fast without blinding operators to out-of-band console changes:
 
-1. **Event-Driven Dirty Marking (Option B)**: Each AWS account's free default EventBridge bus routes mutating CloudTrail API calls (`readOnly = false`) to an SQS queue (zero extra CloudTrail trails, zero CloudTrail Data Events, zero AWS Config). `substate observe` long-polls SQS (`WaitTimeSeconds = 20`), suppresses self-echoes from `substate`'s own applies via both `detail.eventTime <= node.last_observed_at` causality filtering and optional `--ignore-principal` / `$SUBSTATE_IGNORE_PRINCIPALS` IAM ARN prefix filtering (while still deleting filtered SQS messages), matches remaining resource IDs/ARNs against tracked nodes, and marks them `DRIFTED`.
+1. **Event-Driven Dirty Marking (Option B — AWS & Azure)**:
+   - **AWS**: Each account's free default EventBridge bus routes mutating CloudTrail API calls (`readOnly = false`) to an SQS queue (zero extra CloudTrail trails, zero CloudTrail Data Events, zero AWS Config). `substate observe --sqs-queue-url ...` long-polls SQS (`WaitTimeSeconds = 20`), suppresses self-echoes via `detail.eventTime <= node.last_observed_at` causality filtering and `--ignore-principal` IAM ARN prefixes, matches remaining resource IDs/ARNs against tracked nodes, and marks them `DRIFTED`.
+   - **Azure**: Each subscription's Event Grid system topic routes mutating ARM control-plane events (`Microsoft.Resources.ResourceWriteSuccess`, `ResourceDeleteSuccess`, `ResourceActionSuccess`) to an Azure Storage Queue (`examples/observe-pipeline-azure.json`, with Blob dead-lettering). `substate observe --azure-storage-account ... --azure-queue-name ...` polls Storage Queue via passwordless Entra ID (`--azure-auth-mode login`, or `$AZURE_STORAGE_CONNECTION_STRING` / `$AZURE_STORAGE_SAS_TOKEN`), auto-decodes Base64 or raw JSON (supporting Event Grid Schema, CloudEvents v1.0, and Activity Log / Diagnostic Settings `records`), filters failures and read-only actions (`listKeys/action`, `/read`, `GET`), suppresses self-echoes via Entra ID `appid`/`objectidentifier`/`principalId`/UPN (`--ignore-principal`) and timestamp causality, and performs boundary-exact case-insensitive ARM URI matching (including `/providers/Microsoft.Resources/tags/default` tag normalization and sub-resource parent fallback). Failed messages remain undeleted for visibility-timeout retry.
+   - `substate ingest-event <event.json>` auto-detects AWS CloudTrail/EventBridge and Azure Event Grid / CloudEvents / Activity Log payloads.
 2. **Prioritized Background Sweeps**: Polls `DRIFTED` / `RECONCILE_NEEDED` nodes first, then oldest `last_observed_at`, under a low-rate adaptive scheduler.
 3. **Coalescing & Safety**:
    - `ReadSingleflight` coalesces concurrent reads targeting the same `node_id` into a single `resource.read` RPC (propagating read errors to coalesced waiters).
@@ -320,12 +323,12 @@ Use the built-in `substate observe-health` command directly as your ECS containe
 - **Break-glass incident pause**: freeze auto-remediation across all Fargate replicas during an incident with an auto-expiring TTL (`substate observe-pause --db postgres://... --ttl 7200 --prefix prod/net/ --reason "INC-1234"`), and resume early anytime with `substate observe-resume`.
 - **Optional HTTP endpoint (`--health-listen 0.0.0.0:8080`)**: exposes `/healthz` and `/readyz` (`200` / `503` JSON), `/livez`, and `/metrics` (Prometheus text) when needed for ALB target groups or Prometheus/CloudWatch Agent scraping.
 
-### Option B Drift Pipeline Setup (EventBridge → SQS + Local Event Ingestion)
+### Option B Drift Pipeline Setup (AWS EventBridge → SQS & Azure Event Grid → Storage Queue)
 
 See [`AGENTS.md`](AGENTS.md) for mandatory AWS cost & safety guardrails (zero extra CloudTrail trails, zero CloudTrail Data Events/Insights, zero AWS Config).
 
 ```bash
-# Provision the EventBridge (readOnly=false) -> SQS (WaitTimeSeconds=20) template
+# --- AWS: EventBridge (readOnly=false) -> SQS (WaitTimeSeconds=20) ---
 # (edit placeholder account/region/names in examples/observe-pipeline.json first)
 zig-out/bin/substate apply examples/observe-pipeline.json --db unified.db
 
@@ -338,8 +341,23 @@ zig-out/bin/substate observe ./infra \
   --drifted-only \
   --once
 
-# Or ingest a single EventBridge/CloudTrail event JSON file locally
+# --- Azure: Event Grid (ResourceWrite/Delete/ActionSuccess) -> Storage Queue (~$0) ---
+# (edit placeholder subscription_id/names in examples/observe-pipeline-azure.json first)
+zig-out/bin/substate apply examples/observe-pipeline-azure.json --db unified.db
+
+# Run one-shot Storage Queue poll + drifted-only refresh (passwordless Entra ID via --azure-auth-mode login)
+zig-out/bin/substate observe ./azure-infra \
+  --db unified.db \
+  --azure-storage-account stsubstateobs0000 \
+  --azure-queue-name substate-observe-events \
+  --azure-auth-mode login \
+  --ignore-principal "<ci-service-principal-appid-or-oid>" \
+  --drifted-only \
+  --once
+
+# --- Local event ingestion (auto-detects AWS CloudTrail & Azure Event Grid / CloudEvents / Activity Log) ---
 zig-out/bin/substate ingest-event cloudtrail-event.json --db unified.db
+zig-out/bin/substate ingest-event azure-eventgrid.json --db unified.db
 zig-out/bin/substate observe ./infra --db unified.db --once
 ```
 
@@ -376,20 +394,21 @@ All eight verification gates run automatically in `zig build test` (`src/tests/v
 7. **Idempotency & Canary Circuit Breaker Gate**: Proves exact cached replay (`replayed=true`), rejects altered IR under same key (`IdempotencyKeyConflict`), blocks empty-IR fleet wipe (`CatastrophicDeleteRatioExceeded`), and trips `CircuitBreakerTripped` on Wave 0 (`dev`) failure leaving `prod` 100% untouched.
 8. **Chaos Monkey Self-Healing Gate**: Injects `60%` transient RPC failures (converging 100% cleanly via exponential backoff + full jitter) and `100%` post-WAL crash (recovering cleanly via `reconcileInFlight` under the same idempotency key with zero duplicates).
 
-### Local Zero-Cost & Live AWS E2E Scripts
+### Local Zero-Cost & Live Cloud E2E Scripts
 
 See [`docs/VERIFY_MAP.md`](docs/VERIFY_MAP.md) for the full subsystem verification map (`./scripts/verify.sh fast`, `store-parity`, `hcl-conformance`).
 
 ```bash
-# Local zero-cost E2E suites ($0.00, no AWS credentials):
+# Local zero-cost E2E suites ($0.00, no cloud credentials):
 ./scripts/postgres-e2e.sh          # PostgreSQL 16 (TLS + SCRAM-SHA-256) + warm daemon + RBAC + Zombie Writer
 ./scripts/resilience-e2e.sh        # Idempotency, staged rollouts, shrinking-graph guardrail, Chaos retries, migrate
 ./scripts/aws-emulator-e2e.sh      # 27 resources across 13 AWS services + 6 non-tag drifts + ForceNew REPLACE
 
-# Live AWS E2E scripts (all resolve STS/profile dynamically and register trap cleanup EXIT):
+# Live cloud E2E scripts (all resolve account/subscription dynamically and register trap cleanup EXIT):
 AWS_PROFILE=<your-profile> ./scripts/aws-sandbox-e2e.sh                  # Create -> refresh -> update -> destroy vertical slice
 AWS_PROFILE=<your-profile> ./scripts/aws-observe-e2e.sh                  # Option B SQS + EventBridge pattern check
 AWS_PROFILE=<your-profile> ./scripts/aws-cloudtrail-observe-e2e.sh       # Native CloudTrail -> EventBridge -> SQS auto-delivery
+AZURE_LOCATION=swedencentral ./scripts/azure-observe-e2e.sh              # Native Azure Event Grid -> Storage Queue auto-delivery
 AWS_PROFILE=<your-profile> ./scripts/aws-multi-account-e2e.sh            # 2-account STS AssumeRole + cross-account EventBridge
 AWS_PROFILE=<your-profile> ./scripts/aws-tfstate-shadow-e2e.sh           # Real OpenTofu .tfstate v4 import & --shadow parity
 AWS_PROFILE=<your-profile> ./scripts/aws-spot-compute-e2e.sh             # Cheapest Spot nano EC2 + 1 GiB gp3 EBS lifecycle & drift
@@ -421,7 +440,7 @@ substate/
 │   │   ├── executor.zig           # Fenced WAL executor, CBD post-replace destroy, FORGET, heartbeat
 │   │   ├── scheduler.zig          # Adaptive per-(account, service) token-bucket scheduler
 │   │   ├── resilience.zig         # Idempotency fingerprints, staged rollout waves, Chaos Monkey
-│   │   ├── observer.zig           # CloudTrail/SQS drift consumer, sweeps, ReadSingleflight
+│   │   ├── observer.zig           # AWS CloudTrail/SQS & Azure Event Grid/Storage Queue consumer, sweeps, ReadSingleflight
 │   │   ├── reconciler.zig         # Mode 1 continuous drift self-healing, FlapTracker, break-glass pauses
 │   │   ├── health.zig             # Observer health state, CLI observe-health checks, optional HTTP /healthz & /metrics
 │   │   └── metrics.zig            # External-first SLI exporter (O_APPEND .jsonl & atomic .prom)
