@@ -65,15 +65,17 @@ flowchart LR
     AWS -. "CloudTrail Events ($0 bus)" .-> Observer
 ```
 
-### Technology Choices & Why
+### Technology Choices & Implementation Details
 
-| Layer | Choice | Rationale |
+| Layer | Target / Choice | Implementation & Rationale |
 |---|---|---|
-| **Core Engine** | **Zig 0.17.1** (`std.Io`) | Fast startup, predictable memory with zero GC pauses, native C interop (`zig translate-c`) for SQLite3 and PostgreSQL `libpq`, explicit error handling, and small static-friendly binaries. |
-| **Provider Bridge & HCL2 Compiler (`tfshim`)** | **Go 1.26** + `terraform-plugin-go v0.31.0` + `hcl/v2` + `go-cty` | Reuses the official Go gRPC provider protocol stack (`tfprotov5` and `tfprotov6`), `go-plugin` mTLS handshakes, `cty`/MessagePack serialization, and official `hashicorp/hcl/v2` + `go-cty` stdlib for zero-dependency native `.tf` compilation without reimplementing HashiCorp's Go libraries in Zig. |
-| **Providers** | **Any OpenTofu Registry Provider** (`tfprotov5` & `tfprotov6`) | Zero Terraform/OpenTofu CLI dependency at runtime. `ProviderManager` lazily resolves `required_providers` semver constraints (`~>`, `>=`, exact, latest) and SHA256-verifies binaries from `registry.opentofu.org` on demand across AWS, GCP, Azure, Cloudflare, Kubernetes, GitHub, `random`, `local`, or mixed DAGs. For AWS v6+, per-resource `region` keeps one process per account. |
-| **State Storage** | **SQLite3** → **PostgreSQL (`libpq`)** | One narrow `GraphStore` VTable abstracts both backends. Local dev and single-runner CI run zero-ops SQLite3; multi-team production runs boring single-primary PostgreSQL with native `libpq` TLS (`sslmode=verify-full`), `SCRAM-SHA-256`, and bounded pooling. |
-| **Authoring** | **Native HCL2 → In-Memory Graph IR v1** | Keeps the Zig core clean and schema-free. Engineers edit ordinary single- or multi-provider `.tf` directories compiled natively by `tfshim --compile-hcl` (~50 ms for 504 multi-module resources) with zero provider coupling — or optionally author in Pkl, CUE, TypeScript, or Python. |
+| **Core Engine** | **Zig `0.17.1`** (`x86_64-linux`, `std.Io`) | Uses `std.Io` and `main(init: std.process.Init)` for fast startup, predictable memory with zero GC pauses, explicit error handling, and small binaries. SQLite3 C amalgamation (`vendor/sqlite/`) and PostgreSQL `libpq` are bound via `b.addTranslateC` as regular Zig modules (`@import("sqlite3")`, `@import("libpq")`) with zero `@cImport`. |
+| **Provider Bridge & HCL2 Compiler (`tfshim`)** | **Go `1.26+`** + `terraform-plugin-go v0.31.0` + `hcl/v2` + `go-cty` | Multiplexed JSON-RPC 2.0 server (`tfshim/main.go`, `pool.go`, `codec.go`, `hcl_compile.go`) over stdio **or** a warm `0600` Unix-socket daemon (`tfshim --listen <sock>` with LRU-bounded `SUBSTATE_MAX_OPEN_PROVIDERS`). Reuses the official Go gRPC provider stack (`tfprotov5` & `tfprotov6`), schema-guided JSON ↔ cty/MessagePack encoding (including schema-free single/list block coercion), `$unknown` sentinels, `Private` bytes, optional `Identity` payloads, and a built-in native Go HCL2 → Graph IR compiler (`tfshim --compile-hcl`, zero `tofu`/Python dependency). |
+| **Providers** | **Any OpenTofu Registry Provider** (`tfprotov5` & `tfprotov6`) | Zero Terraform/OpenTofu CLI dependency at runtime. `ProviderManager` lazily resolves `required_providers` semver constraints (`~>`, `>=`, exact, latest) and SHA-256-verifies binaries from `registry.opentofu.org` on demand across AWS, GCP, Azure, Cloudflare, Kubernetes, GitHub, `random`, `local`, or mixed DAGs. For `hashicorp/aws v6.75.0+`, exploits v6 per-resource `region` to keep one provider process per AWS account. |
+| **State Storage (`GraphStore`)** | **SQLite3** → **PostgreSQL (`libpq`)** | One narrow `GraphStore` VTable (`src/store/graph_store.zig`) abstracts both backends (`src/store/sqlite.zig` WAL mode and `src/store/postgres.zig` via official C `libpq` with native TLS `sslmode=verify-full`/mTLS, `SCRAM-SHA-256`, bounded `pool_max`, server clock-skew calibration, `SERIALIZABLE` recursive CTE subgraph leases, and monotonic fencing tokens). Auto-selected via `--db postgres://...`. |
+| **Authoring Frontends** | **Native HCL2 · Pkl · Graph IR v1 JSON** | Keeps the Zig core clean and schema-free. Engineers point `substate` directly at existing single- or multi-provider `.tf` directories (`tfshim --compile-hcl` compiles 504 multi-module resources across 7 regions × 3 envs in **~50 ms** with zero provider coupling), `.pkl` files, or raw Graph IR v1 JSON (`src/ir/graph_ir.zig` with `$ref`, `$concat`, and `$unknown` propagation). |
+
+See also [`docs/benchmarks.md`](docs/benchmarks.md) for measured and modeled performance data, [`docs/VERIFY_MAP.md`](docs/VERIFY_MAP.md) for subsystem verification commands, and [`spec/WAL_LEASE_STATECHART.md`](spec/WAL_LEASE_STATECHART.md) / [`spec/SubstateWalLease.tla`](spec/SubstateWalLease.tla) for the formal WAL/lease specification.
 
 ---
 
@@ -245,7 +247,161 @@ Drift detection is decoupled from CI plans so plans stay fast without blinding o
 
 ---
 
-## 7. Codebase Map
+## 7. Production Hardening, Resilience Primitives & Operations
+
+### Failure Resilience Primitives
+
+Built specifically for the failure modes that break IaC control planes in production:
+
+| Capability | What It Prevents | Flags / Commands |
+|---|---|---|
+| **Idempotency Keys** | Duplicate cloud mutations or silent parameter drift when CI runners retry timed-out/killed jobs (`idempotency_keys` table + SHA-256 fingerprint + cached replay; rejects altered IR with `IdempotencyKeyConflict`). | `--idempotency-key <key>`, `--idempotency-ttl <sec>` |
+| **Staged Rollouts & Canary Circuit Breaker** | Bad shared-module pushes blasting all regions/envs simultaneously (`dev→staging→prod`, region-by-region, account-by-account, or canary slice; trips `CircuitBreakerTripped` on Wave 0 failure before touching prod). | `--rollout <all\|canary\|by-region\|by-account\|by-env>`, `--canary-count <n>` |
+| **Shrinking-Graph Guardrail** | Broken/empty IR generators (`nodes: []`) wiping out a tracked fleet (`CatastrophicDeleteRatioExceeded`). | `--max-delete-ratio <0..100>` |
+| **Chaos Monkey & Backoff Retries** | Silent rot in WAL crash recovery and transient provider/network throttling errors (exponential backoff + full jitter + deterministic PRNG fault injection). | `--chaos-seed <u64>`, `--chaos-rpc-fail-rate <pct>`, `--chaos-crash-rate <pct>`, `--chaos-latency-ms <ms>`, `--max-retries <n>` |
+| **Single-Primary Postgres Hygiene & One-Shot Migration** | Lock pile-ups (`SET lock_timeout='5s'; SET statement_timeout='30s'`), poisoned idle connections (`PQTRANS_IDLE` guard), full-table observer scans (composite indexes), and risky SQLite → Postgres cutovers (`substate migrate` copies nodes, edges, WAL intents, and idempotency keys with bit-for-bit SHA-256 parity). | `substate migrate --from substate.db --to postgres://...`, `substate migrate verify` |
+| **External-First SLI Metrics & Rollback Escape Hatch** | Blind error budgets in CI (append-only `O_APPEND` JSONL or atomic-rename Prometheus `.prom` export) and vendor lock-in (lossless `.tfstate` v4 export back to Terraform / OpenTofu). | `--metrics-out <path>`, `substate export-tfstate --out rollback.tfstate` |
+| **Observer Health Checks (Fargate / K8s / Monitoring)** | Silent drift-observer failures (expired creds, broken SQS/DB, failed `resource.read`, or hung daemon). Immediately invalidates DB heartbeat (`substate plan` fails safe to live refresh) and flips `substate observe-health` (exit code `1`) + optional `/healthz` (`503`). | `substate observe --daemon --health-file /tmp/health.json [--health-listen 0.0.0.0:8080]`, `substate observe-health` |
+| **Mode 1 Continuous Drift Self-Healing** | Out-of-band security/config drift lingering between CI runs. Opt-in `--reconcile` auto-heals drifted resources back to stored `desired_config_json` under subgraph leases (**in-place `UPDATE` only** by default; skips active CI leases, blocks `REPLACE`/`CREATE`, quarantines flapping nodes, supports DB-backed TTL break-glass pause). | `substate observe --daemon --reconcile [--reconcile-type ...]`, `substate observe-pause --ttl 7200`, `substate observe-resume` |
+
+### Warm `tfshim` Daemon, Guardrails & PostgreSQL Workflow
+
+Eliminate provider cold starts, guard against observer lag / TOCTOU drift / cross-team mutations, and run multi-runner teams against shared PostgreSQL:
+
+```bash
+# 1. Start a bounded warm tfshim Unix-socket daemon (reuses warm provider processes across runs)
+SUBSTATE_MAX_OPEN_PROVIDERS=4 zig-out/bin/tfshim --listen /tmp/substate-tfshim.sock &
+export SUBSTATE_TFSHIM_SOCKET=/tmp/substate-tfshim.sock
+
+# 2. Plan with staleness fail-safe (--max-age), RBAC prefix scoping, blast-radius limits,
+#    and deterministic SHA-256 plan receipt (--plan-out) against PostgreSQL:
+zig-out/bin/substate plan ./infra \
+  --db "postgres://substate:pass@127.0.0.1:5432/substate?sslmode=verify-full&pool_max=8" \
+  --max-age 3600 \
+  --allow-prefix "eu-north-1/prod/team01/" \
+  --max-mutations 10 --max-deletes 0 --max-replaces 0 \
+  --plan-out approved.plan.json
+
+# 3. Apply strictly verifying the approved SHA-256 plan receipt (aborts with PlanDigestMismatch on drift/edit):
+zig-out/bin/substate apply ./infra \
+  --db "postgres://substate:pass@127.0.0.1:5432/substate?sslmode=verify-full&pool_max=8" \
+  --plan-in approved.plan.json \
+  --allow-prefix "eu-north-1/prod/team01/"
+```
+
+### Running `substate observe` on Amazon ECS Fargate
+
+Use the built-in `substate observe-health` command directly as your ECS container `healthCheck` (no open port or `curl` required, works in minimal/distroless containers):
+
+```json
+{
+  "command": [
+    "substate", "observe", "--daemon",
+    "--db", "postgres://user:pass@rds-host:5432/substate?sslmode=verify-full",
+    "--sqs-queue-url", "https://sqs.eu-north-1.amazonaws.com/111122223333/substate-drift",
+    "--ignore-principal", "arn:aws:iam::111122223333:role/substate-ci-deployer",
+    "--reconcile",
+    "--reconcile-type", "aws_security_group,aws_s3_bucket_public_access_block,aws_iam_role_policy",
+    "--observer-id", "fargate-observer-eu-north-1",
+    "--health-file", "/tmp/substate-observe-health.json"
+  ],
+  "healthCheck": {
+    "command": ["CMD", "substate", "observe-health", "--health-file", "/tmp/substate-observe-health.json"],
+    "interval": 30,
+    "timeout": 5,
+    "retries": 3,
+    "startPeriod": 60
+  }
+}
+```
+
+- **Local file check (`--health-file`)**: checks the atomic JSON status snapshot AND enforces wall-clock staleness (`now - last_success_at <= max_stale_sec`), catching hung/deadlocked daemons with zero extra DB connections per probe.
+- **Direct DB check (`substate observe-health --db postgres://...`)**: checks `observer_heartbeats` directly from any monitoring script, Lambda, or laptop (exits `0` when active & healthy, `1` when missing, expired, erroring, draining, or DB unreachable).
+- **Break-glass incident pause**: freeze auto-remediation across all Fargate replicas during an incident with an auto-expiring TTL (`substate observe-pause --db postgres://... --ttl 7200 --prefix prod/net/ --reason "INC-1234"`), and resume early anytime with `substate observe-resume`.
+- **Optional HTTP endpoint (`--health-listen 0.0.0.0:8080`)**: exposes `/healthz` and `/readyz` (`200` / `503` JSON), `/livez`, and `/metrics` (Prometheus text) when needed for ALB target groups or Prometheus/CloudWatch Agent scraping.
+
+### Option B Drift Pipeline Setup (EventBridge → SQS + Local Event Ingestion)
+
+See [`AGENTS.md`](AGENTS.md) for mandatory AWS cost & safety guardrails (zero extra CloudTrail trails, zero CloudTrail Data Events/Insights, zero AWS Config).
+
+```bash
+# Provision the EventBridge (readOnly=false) -> SQS (WaitTimeSeconds=20) template
+# (edit placeholder account/region/names in examples/observe-pipeline.json first)
+zig-out/bin/substate apply examples/observe-pipeline.json --db unified.db
+
+# Run one-shot SQS long-poll + drifted-only refresh (or --daemon for continuous mode)
+zig-out/bin/substate observe ./infra \
+  --db unified.db \
+  --sqs-queue-url https://sqs.eu-north-1.amazonaws.com/111122223333/substate-observe-events \
+  --region eu-north-1 \
+  --wait-sec 20 \
+  --drifted-only \
+  --once
+
+# Or ingest a single EventBridge/CloudTrail event JSON file locally
+zig-out/bin/substate ingest-event cloudtrail-event.json --db unified.db
+zig-out/bin/substate observe ./infra --db unified.db --once
+```
+
+### Optional: Pkl Authoring Layer & Offline Schema Codegen
+
+Pkl is **strictly optional** — `substate` compiles HCL2 natively or consumes Graph IR v1 JSON directly, so teams can stay on HCL, generate IR from TypeScript/Python/CUE, or optionally adopt [Pkl](https://pkl-lang.org/) (`pkl/substate/Core.pkl`, `pkl/substate/Stack.pkl`) with offline provider schema codegen:
+
+```bash
+# Export strongly-typed Pkl classes directly from hashicorp/aws v6.75.0 (offline, zero credentials)
+PROVIDER_BIN=$(zig-out/bin/substate provider fetch hashicorp/aws 6.75.0)
+zig-out/bin/substate schema export-pkl "$PROVIDER_BIN" \
+  --resources aws_vpc,aws_subnet,aws_security_group,aws_ecs_cluster,aws_sqs_queue \
+  --out pkl/aws/Generated.pkl
+
+# Compile reusable Pkl modules (VpcNetwork + AppService) directly to Graph IR v1 JSON
+SUBSTATE_AWS_PROVIDER_BIN="$PROVIDER_BIN" pkl eval examples/pkl/landing-zone.pkl > landing-zone.ir.json
+
+# End-to-end Pkl + schema codegen + compile-time guardrails + AWS Emulator test ($0.00):
+./scripts/pkl-aws-emulator-e2e.sh
+```
+
+---
+
+## 8. Verification Gates & E2E Test Suites
+
+All eight verification gates run automatically in `zig build test` (`src/tests/verification_gates.zig`), alongside the stateful WAL/lease property fuzzer (`src/tests/prop_wal_lease.zig`, mirroring `spec/SubstateWalLease.tla`), Go `tfshim` `-race` tests, and optional live PostgreSQL integration via `zig build test -Dpg-url=postgres://...`:
+
+1. **Chaos Kill Test**: Sends `SIGKILL` to `substate` mid-apply on a 10-resource VPC dependency chain and kills `tfshim` between cloud apply and DB commit; verifies automatic `IN_FLIGHT` reconciliation and zero duplicate/orphaned resources.
+2. **Zombie Writer Test**: Expires Runner A's lease mid-apply, lets Runner B acquire the subgraph and commit, then confirms Runner A's stale commit is rejected by the monotonic fencing token (tested on both SQLite and live PostgreSQL 16).
+3. **Zero-Diff Parity Test**: Imports 204 live resources from fragmented `.tfstate` files across both Protocol v5 and Protocol v6 providers, asserts zero unintended diffs in `--shadow` mode, and catches an injected AWS Console tag mutation.
+4. **Throttle Resilience Test**: Fans out 50 concurrent operations across 10 accounts with one `(account, service)` bucket throttled and asserts unrelated accounts complete without stalling.
+5. **Complex Drift & Cascading Replace Gate**: Deletes a tracked resource out-of-band (verifying `observe` → `CREATE` recreation), then evolves the IR with a cascading `ForceNew` `REPLACE` (`aws_subnet` → `aws_route_table_association`), in-place `UPDATE`, and surgical IR removal (`DELETE`) in a single apply.
+6. **Production Hardening & Warm Unix Daemon Gate**: Launches a real `tfshim --listen <sock>` daemon reused across sequential clients, verifies `--max-age` staleness fail-safe auto-refresh on backdated nodes, enforces `max_mutations`/`max_deletes`/`allowed_prefixes` RBAC boundaries, and verifies SHA-256 plan receipts (`writePlanReceipt`/`verifyPlanReceipt`) reject TOCTOU drift with `PlanDigestMismatch`.
+7. **Idempotency & Canary Circuit Breaker Gate**: Proves exact cached replay (`replayed=true`), rejects altered IR under same key (`IdempotencyKeyConflict`), blocks empty-IR fleet wipe (`CatastrophicDeleteRatioExceeded`), and trips `CircuitBreakerTripped` on Wave 0 (`dev`) failure leaving `prod` 100% untouched.
+8. **Chaos Monkey Self-Healing Gate**: Injects `60%` transient RPC failures (converging 100% cleanly via exponential backoff + full jitter) and `100%` post-WAL crash (recovering cleanly via `reconcileInFlight` under the same idempotency key with zero duplicates).
+
+### Local Zero-Cost & Live AWS E2E Scripts
+
+See [`docs/VERIFY_MAP.md`](docs/VERIFY_MAP.md) for the full subsystem verification map (`./scripts/verify.sh fast`, `store-parity`, `hcl-conformance`).
+
+```bash
+# Local zero-cost E2E suites ($0.00, no AWS credentials):
+./scripts/postgres-e2e.sh          # PostgreSQL 16 (TLS + SCRAM-SHA-256) + warm daemon + RBAC + Zombie Writer
+./scripts/resilience-e2e.sh        # Idempotency, staged rollouts, shrinking-graph guardrail, Chaos retries, migrate
+./scripts/aws-emulator-e2e.sh      # 27 resources across 13 AWS services + 6 non-tag drifts + ForceNew REPLACE
+
+# Live AWS E2E scripts (all resolve STS/profile dynamically and register trap cleanup EXIT):
+AWS_PROFILE=<your-profile> ./scripts/aws-sandbox-e2e.sh                  # Create -> refresh -> update -> destroy vertical slice
+AWS_PROFILE=<your-profile> ./scripts/aws-observe-e2e.sh                  # Option B SQS + EventBridge pattern check
+AWS_PROFILE=<your-profile> ./scripts/aws-cloudtrail-observe-e2e.sh       # Native CloudTrail -> EventBridge -> SQS auto-delivery
+AWS_PROFILE=<your-profile> ./scripts/aws-multi-account-e2e.sh            # 2-account STS AssumeRole + cross-account EventBridge
+AWS_PROFILE=<your-profile> ./scripts/aws-tfstate-shadow-e2e.sh           # Real OpenTofu .tfstate v4 import & --shadow parity
+AWS_PROFILE=<your-profile> ./scripts/aws-spot-compute-e2e.sh             # Cheapest Spot nano EC2 + 1 GiB gp3 EBS lifecycle & drift
+AWS_PROFILE=<your-profile> ./scripts/aws-dsql-e2e.sh                     # Amazon Aurora DSQL (Plugin Framework, Free Tier) lifecycle & drift
+AWS_PROFILE=<your-profile> ./scripts/aws-always-free-stack-e2e.sh        # 14-resource 8-service Always-Free stack
+AWS_PROFILE=<your-profile> ./scripts/aws-complex-drift-evolution-e2e.sh  # 6 structural/security/delete drifts + cascading REPLACE
+AWS_PROFILE=<your-profile> ./scripts/aws-cloudfront-e2e.sh               # CloudFront + OAC + S3 nested-block test (major changes only; ~6-12m)
+```
+
+---
+
+## 9. Codebase Map
 
 ```text
 substate/
