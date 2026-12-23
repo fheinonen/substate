@@ -19,6 +19,7 @@ import (
 	"github.com/zclconf/go-cty/cty"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 )
 
@@ -75,6 +76,7 @@ type ProviderInstance struct {
 	binaryPath      string
 	schemaOnly      bool
 	client          *plugin.Client
+	conn            *grpc.ClientConn
 	v5              tfplugin5.ProviderClient
 	v6              tfplugin6.ProviderClient
 
@@ -95,6 +97,12 @@ func (inst *ProviderInstance) isAlive() bool {
 		return false
 	}
 	if inst.client != nil && inst.client.Exited() {
+		return false
+	}
+	// plugin.Client.Kill() closes the gRPC ClientConn immediately, then waits for
+	// the plugin process to exit. Exited() stays false during that window, but
+	// new RPCs fail with Canceled / "client connection is closing".
+	if inst.conn != nil && inst.conn.GetState() == connectivity.Shutdown {
 		return false
 	}
 	return true
@@ -245,12 +253,18 @@ func (p *ProviderPool) Open(ctx context.Context, params OpenParams) (res *OpenRe
 		return nil, fmt.Errorf("failed to dispense provider plugin: %w", err)
 	}
 
+	var conn *grpc.ClientConn
+	if grpcClient, ok := rpcClient.(*plugin.GRPCClient); ok {
+		conn = grpcClient.Conn
+	}
+
 	inst := &ProviderInstance{
 		Key:              params.ProviderKey,
 		ProtocolVersion:  client.NegotiatedVersion(),
 		binaryPath:       params.BinaryPath,
 		schemaOnly:       params.SchemaOnly,
 		client:           client,
+		conn:             conn,
 		resourceSchemas:  make(map[string]*UnifiedSchema),
 		dataSchemas:      make(map[string]*UnifiedSchema),
 		ephemeralSchemas: make(map[string]*UnifiedSchema),

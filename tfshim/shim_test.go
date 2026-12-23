@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/go-plugin"
 	"github.com/zclconf/go-cty/cty"
+	"google.golang.org/grpc/connectivity"
 )
 
 func TestCodecUnknownSentinelRoundTrip(t *testing.T) {
@@ -500,6 +502,78 @@ func TestProviderPoolConcurrentOpenAndDeadRespawn(t *testing.T) {
 	case <-stopped:
 	case <-time.After(3 * time.Second):
 		t.Fatalf("stopInstance did not complete after inFlight drained")
+	}
+}
+
+func TestProviderPoolRespawnAfterClientConnShutdown(t *testing.T) {
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "testprovider")
+	cmd := exec.Command("go", "build", "-o", bin, "./cmd/testprovider")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build testprovider: %v\n%s", err, string(out))
+	}
+
+	pool := NewProviderPool()
+	defer pool.CloseAll(context.Background())
+
+	ctx := context.Background()
+	params := OpenParams{
+		ProviderKey: "aws:conn-shutdown",
+		BinaryPath:  bin,
+		Args:        []string{"-protocol=6"},
+		Config:      map[string]any{"region": "eu-north-1"},
+	}
+	if _, err := pool.Open(ctx, params); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	pool.mu.RLock()
+	inst1 := pool.instances["aws:conn-shutdown"]
+	pool.mu.RUnlock()
+	if inst1 == nil || inst1.client == nil {
+		t.Fatalf("expected live provider instance after Open")
+	}
+
+	proto, err := inst1.client.Client()
+	if err != nil {
+		t.Fatalf("plugin Client: %v", err)
+	}
+	grpcClient, ok := proto.(*plugin.GRPCClient)
+	if !ok || grpcClient.Conn == nil {
+		t.Fatalf("expected gRPC plugin client, got %T", proto)
+	}
+
+	// plugin.Client.Kill() closes the gRPC ClientConn immediately, then waits up
+	// to 2s for the process to exit. During that window Exited() is still false,
+	// but new RPCs fail with Canceled / "client connection is closing".
+	if err := grpcClient.Conn.Close(); err != nil {
+		t.Fatalf("close client conn: %v", err)
+	}
+	if grpcClient.Conn.GetState() != connectivity.Shutdown {
+		t.Fatalf("expected ClientConn Shutdown after Close, got %s", grpcClient.Conn.GetState())
+	}
+	if inst1.isAlive() {
+		t.Fatalf("expected pool to treat a Shutdown ClientConn as not alive (exited=%v)", inst1.client.Exited())
+	}
+
+	planRes, err := pool.ResourcePlan(ctx, ResourcePlanParams{
+		ProviderKey: "aws:conn-shutdown",
+		TypeName:    "aws_s3_bucket",
+		PriorState:  nil,
+		Config:      map[string]any{"bucket": "respawn-after-shutdown", "region": "eu-north-1"},
+	})
+	if err != nil {
+		t.Fatalf("ResourcePlan after ClientConn shutdown failed: %v", err)
+	}
+	if planRes == nil || planRes.PlannedState == nil {
+		t.Fatalf("expected non-nil planned state after ClientConn shutdown respawn")
+	}
+
+	pool.mu.RLock()
+	inst2 := pool.instances["aws:conn-shutdown"]
+	pool.mu.RUnlock()
+	if inst2 == nil || inst2 == inst1 || !inst2.isAlive() {
+		t.Fatalf("expected fresh live ProviderInstance after ClientConn shutdown")
 	}
 }
 
