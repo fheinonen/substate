@@ -83,7 +83,7 @@ done
 [[ -S "$SOCK_PATH" ]]
 
 # Clear tables after Zig integration test before CLI workflow.
-docker exec "$CONTAINER_NAME" psql -U substate -d substate -c "TRUNCATE nodes, edges, wal_intents, leases, idempotency_keys, observer_heartbeats, reconcile_pauses;" >/dev/null
+docker exec "$CONTAINER_NAME" psql -U substate -d substate -c "TRUNCATE nodes, edges, wal_intents, leases, idempotency_keys, observer_heartbeats, reconcile_pauses, node_external_ids;" >/dev/null
 
 SUBSTATE="${REPO_ROOT}/zig-out/bin/substate"
 TESTPROV="${REPO_ROOT}/zig-out/bin/testprovider"

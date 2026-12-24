@@ -238,6 +238,26 @@ func (h *Handler) anyManagedInCache(ctx context.Context, accountID string, needl
 	return false, nil
 }
 
+func iamRoleToAssumedRolePrefix(pref string) string {
+	const iamMarker = ":iam::"
+	const roleMarker = ":role/"
+	iamIdx := strings.Index(pref, iamMarker)
+	if iamIdx < 0 {
+		return ""
+	}
+	afterIAM := pref[iamIdx+len(iamMarker):]
+	roleIdx := strings.Index(afterIAM, roleMarker)
+	if roleIdx <= 0 {
+		return ""
+	}
+	acct := afterIAM[:roleIdx]
+	roleName := afterIAM[roleIdx+len(roleMarker):]
+	if roleName == "" {
+		return ""
+	}
+	return pref[:iamIdx] + ":sts::" + acct + ":assumed-role/" + roleName
+}
+
 func isIgnoredPrincipal(root map[string]any, ignore []string) bool {
 	if len(ignore) == 0 {
 		return false
@@ -263,7 +283,13 @@ func isIgnoredPrincipal(root map[string]any, ignore []string) bool {
 	}
 	for _, a := range arns {
 		for _, pref := range ignore {
-			if pref != "" && strings.HasPrefix(a, pref) {
+			if pref == "" {
+				continue
+			}
+			if strings.HasPrefix(a, pref) {
+				return true
+			}
+			if stsPref := iamRoleToAssumedRolePrefix(pref); stsPref != "" && strings.HasPrefix(a, stsPref) {
 				return true
 			}
 		}
@@ -385,6 +411,8 @@ func NewPostgresStore(ctx context.Context, dsn string, maxConns int32) (*Postgre
 	if err != nil {
 		return nil, fmt.Errorf("parse postgres dsn: %w", err)
 	}
+	// Strip substate's custom `pool_max` DSN parameter before pgx sends RuntimeParams to Postgres.
+	delete(cfg.ConnConfig.RuntimeParams, "pool_max")
 	if maxConns <= 0 {
 		maxConns = 2
 	}
