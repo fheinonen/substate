@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-lambda-go/events"
+	"github.com/aws/aws-lambda-go/lambda"
 )
 
 type memStore struct {
@@ -145,7 +147,10 @@ func TestLambdaSQSHandlerPartialBatchAndFastReject(t *testing.T) {
 		},
 	}
 
-	resp := h.HandleSQSEvent(context.Background(), sqsEv)
+	resp, err := h.HandleSQSEvent(context.Background(), sqsEv)
+	if err != nil {
+		t.Fatalf("unexpected error from HandleSQSEvent: %v", err)
+	}
 
 	if len(resp.BatchItemFailures) != 2 {
 		t.Fatalf("expected 2 BatchItemFailures (corrupt + dberr), got %d: %#v", len(resp.BatchItemFailures), resp.BatchItemFailures)
@@ -173,5 +178,35 @@ func TestLambdaSQSHandlerPartialBatchAndFastReject(t *testing.T) {
 	}
 	if st.heartbeats < 1 || st.lastMode != "lambda-sqs" {
 		t.Fatalf("expected lambda-sqs heartbeat recorded, got count=%d mode=%q", st.heartbeats, st.lastMode)
+	}
+}
+
+func TestAWSLambdaGoRuntimeSignatureCompatibility(t *testing.T) {
+	st := newMemStore()
+	h := NewHandler(st, Config{
+		ObserverID:       "lambda-sig-check",
+		IgnorePrincipals: []string{"arn:aws:iam::111122223333:role/substate-ci-deployer"},
+	})
+	rawPayload, err := json.Marshal(events.SQSEvent{
+		Records: []events.SQSMessage{
+			{MessageId: "sig-corrupt", Body: "{bad-json"},
+			{MessageId: "sig-readonly", Body: `{"source":"aws.s3","account":"111122223333","detail":{"readOnly":true,"eventName":"GetBucketTagging"}}`},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	lh := lambda.NewHandler(h.HandleSQSEvent)
+	out, err := lh.Invoke(context.Background(), rawPayload)
+	if err != nil {
+		t.Fatalf("aws-lambda-go Invoke rejected handler signature or returned error: %v", err)
+	}
+	var resp events.SQSEventResponse
+	if err := json.Unmarshal(out, &resp); err != nil {
+		t.Fatalf("unmarshal SQSEventResponse %q: %v", string(out), err)
+	}
+	if len(resp.BatchItemFailures) != 1 || resp.BatchItemFailures[0].ItemIdentifier != "sig-corrupt" {
+		t.Fatalf("expected only sig-corrupt in BatchItemFailures, got %#v", resp.BatchItemFailures)
 	}
 }

@@ -87,7 +87,10 @@ func main() {
 		if err := json.Unmarshal(raw, &ev); err != nil {
 			log.Fatalf("parse SQSEvent JSON: %v", err)
 		}
-		resp := h.HandleSQSEvent(context.Background(), ev)
+		resp, err := h.HandleSQSEvent(context.Background(), ev)
+		if err != nil {
+			log.Fatalf("handle SQSEvent: %v", err)
+		}
 		enc, _ := json.MarshalIndent(resp, "", "  ")
 		_, _ = os.Stdout.Write(append(enc, '\n'))
 		return

@@ -71,12 +71,12 @@ func NewHandler(store Store, cfg Config) *Handler {
 
 // HandleSQSEvent processes an SQS batch and returns partial batch failures so SQS
 // retries / DLQs only failed records while deleting all cleanly handled messages.
-func (h *Handler) HandleSQSEvent(ctx context.Context, sqsEvent events.SQSEvent) events.SQSEventResponse {
+func (h *Handler) HandleSQSEvent(ctx context.Context, sqsEvent events.SQSEvent) (events.SQSEventResponse, error) {
 	resp := events.SQSEventResponse{
 		BatchItemFailures: make([]events.SQSBatchItemFailure, 0),
 	}
 	if len(sqsEvent.Records) == 0 {
-		return resp
+		return resp, nil
 	}
 
 	nowSec := h.nowFn().Unix()
@@ -105,7 +105,7 @@ func (h *Handler) HandleSQSEvent(ctx context.Context, sqsEvent events.SQSEvent) 
 			log.Printf("WARN failed to refresh observer_heartbeats: %v", err)
 		}
 	}
-	return resp
+	return resp, nil
 }
 
 func (h *Handler) processRecord(ctx context.Context, body string, nowSec int64) (bool, error) {
