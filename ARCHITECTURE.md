@@ -125,7 +125,7 @@ Key mechanics:
 
 ## 3. Unified `GraphStore` Schema & Concurrency Model
 
-Both SQLite (`src/store/sqlite.zig`) and PostgreSQL (`src/store/postgres.zig`) share the exact same 6-table relational schema behind `GraphStore` (`src/store/graph_store.zig`):
+Both SQLite (`src/store/sqlite.zig`) and PostgreSQL (`src/store/postgres.zig`) share the exact same 8-table relational schema behind `GraphStore` (`src/store/graph_store.zig`):
 
 | Table | Primary Key | Purpose |
 |---|---|---|
@@ -134,7 +134,9 @@ Both SQLite (`src/store/sqlite.zig`) and PostgreSQL (`src/store/postgres.zig`) s
 | `wal_intents` | `intent_id` | Crash-recovery Write-Ahead Log written *before* every `resource.apply` (`CREATE`, `UPDATE`, `DELETE`) with `planned_state_json`, `started_at`, and `completed_at`. |
 | `leases` | `node_id` | Active per-node locks (`run_id`, `fencing_token`, `expires_at`). |
 | `idempotency_keys` | `idempotency_key` | Stripe-style retry safety (`request_fingerprint` SHA-256, `status`, `run_id`, `response_json`, `expires_at`). |
-| `observer_heartbeats` | `observer_id` | Live `substate observe` liveness heartbeats (`mode`, `sqs_enabled`, `last_heartbeat_at`, `last_sweep_at`, `expires_at`) gating the local fast-path safely. |
+| `observer_heartbeats` | `observer_id` | Live `substate observe` / `observe-lambda` liveness heartbeats (`mode`, `sqs_enabled`, `last_heartbeat_at`, `last_sweep_at`, `expires_at`) gating the local fast-path safely. |
+| `reconcile_pauses` | `prefix` | Auto-expiring break-glass pauses for Mode 1 self-healing (`substate observe-pause` / `observe-resume`). |
+| `node_external_ids` | `(account_id, external_id, node_id)` | Indexed reverse lookup mapping cloud resource IDs/ARNs/URLs to `node_id` for $O(\log N)$ CloudTrail drift matching without scanning `live_state_json`. |
 
 ### How Subgraph Locking Works (Zero Contention Across Disjoint Teams)
 
@@ -232,7 +234,7 @@ sequenceDiagram
 Drift detection is decoupled from CI plans so plans stay fast without blinding operators to out-of-band console changes:
 
 1. **Event-Driven Dirty Marking (Option B — AWS & Azure)**:
-   - **AWS**: Each account's free default EventBridge bus routes mutating CloudTrail API calls (`readOnly = false`) to an SQS queue (zero extra CloudTrail trails, zero CloudTrail Data Events, zero AWS Config). `substate observe --sqs-queue-url ...` long-polls SQS (`WaitTimeSeconds = 20`), suppresses self-echoes via `detail.eventTime <= node.last_observed_at` causality filtering and `--ignore-principal` IAM ARN prefixes, matches remaining resource IDs/ARNs against tracked nodes, and marks them `DRIFTED`.
+   - **AWS (Daemon or Serverless Lambda)**: Each account's free default EventBridge bus routes mutating CloudTrail API calls (`readOnly = false`, filtered to managed `eventSource`s and excluding CI deployer roles via `substate observe-pattern`) to an SQS queue + DLQ (zero extra CloudTrail trails, zero CloudTrail Data Events, zero AWS Config). Events can be consumed either by `substate observe --sqs-queue-url ...` (long-polling SQS) or by the decoupled **ARM64 `observe-lambda/`** serverless function (128 MB, `ReportBatchItemFailures`, warm RAM fast-reject cache, indexed `node_external_ids` lookup, and a 15-minute synthetic canary event refreshing `observer_heartbeats` — zero AWS write permissions, zero idle cost).
    - **Azure**: Each subscription's Event Grid system topic routes mutating ARM control-plane events (`Microsoft.Resources.ResourceWriteSuccess`, `ResourceDeleteSuccess`, `ResourceActionSuccess`) to an Azure Storage Queue (`examples/observe-pipeline-azure.json`, with Blob dead-lettering). `substate observe --azure-storage-account ... --azure-queue-name ...` polls Storage Queue via passwordless Entra ID (`--azure-auth-mode login`, or `$AZURE_STORAGE_CONNECTION_STRING` / `$AZURE_STORAGE_SAS_TOKEN`), auto-decodes Base64 or raw JSON (supporting Event Grid Schema, CloudEvents v1.0, and Activity Log / Diagnostic Settings `records`), filters failures and read-only actions (`listKeys/action`, `/read`, `GET`), suppresses self-echoes via Entra ID `appid`/`objectidentifier`/`principalId`/UPN (`--ignore-principal`) and timestamp causality, and performs boundary-exact case-insensitive ARM URI matching (including `/providers/Microsoft.Resources/tags/default` tag normalization and sub-resource parent fallback). Failed messages remain undeleted for visibility-timeout retry.
    - `substate ingest-event <event.json>` auto-detects AWS CloudTrail/EventBridge and Azure Event Grid / CloudEvents / Activity Log payloads.
 2. **Prioritized Background Sweeps**: Polls `DRIFTED` / `RECONCILE_NEEDED` nodes first, then oldest `last_observed_at`, under a low-rate adaptive scheduler.
@@ -241,11 +243,11 @@ Drift detection is decoupled from CI plans so plans stay fast without blinding o
    - Benign provider read normalizations are filtered by confirming with `resource.plan` against `desired_config_json`.
    - Observer DB updates strictly ignore `IN_FLIGHT` nodes (`WHERE status != 'IN_FLIGHT'`) so background sweeps can never clobber an active apply.
 4. **Health Checks & Immediate Fail-Safe (`src/engine/health.zig`)**:
-   - On any SQS poll error, sweep error, per-node `resource.read` error (`sweep.errors > 0`), or reconcile apply error, `substate observe` immediately invalidates its `observer_heartbeats` row (`expires_at = 0`, `mode = "error"`), causing `substate plan` to fail safe back to full live refresh immediately rather than waiting for TTL expiry.
+   - On any SQS poll error, SQS message ingest error, sweep error, per-node `resource.read` error (`sweep.errors > 0`), or reconcile apply error, `substate observe` immediately invalidates its `observer_heartbeats` row (`expires_at = 0`, `mode = "error"`), causing `substate plan` to fail safe back to full live refresh immediately rather than waiting for TTL expiry.
    - `substate observe-health` checks either the atomic JSON file (`--health-file`, with live wall-clock staleness enforcement) or the `GraphStore` `observer_heartbeats` table (`--db`), exiting `0` when healthy and `1` when unhealthy — designed for Amazon ECS Fargate `CMD` container health checks (`["CMD", "substate", "observe-health", ...]`) and Kubernetes `exec` probes without opening a port or requiring `curl`.
    - Optional `--health-listen <addr:port>` adds a zero-dependency HTTP server exposing `/healthz`, `/readyz` (`200`/`503` JSON), `/livez`, and `/metrics` (Prometheus text).
 5. **Mode 1 Continuous Drift Self-Healing (`src/engine/reconciler.zig`)**:
-   - Opt-in via `substate observe --reconcile`: reconciles `DRIFTED` resources back to their stored `desired_config_json` using per-node subgraph leases and crash-safe WAL intents.
+   - Opt-in via `substate observe --reconcile` (runnable separately from Lambda as a scheduled CI job or ECS task with `--drifted-only --reconcile --once`): reconciles `DRIFTED` resources back to their stored `desired_config_json` using per-node subgraph leases and crash-safe WAL intents.
    - **Production Guardrails**: in-place `UPDATE` only by default (blocks `REPLACE` and out-of-band `CREATE` unless `--reconcile-allow-create`), scopeable by `--reconcile-prefix` / `--reconcile-type` / `--reconcile-max-per-sweep`, gracefully skips actively leased CI nodes (`SubgraphLocked`), enforces a per-node sliding-window `FlapTracker` circuit breaker (quarantines flapping nodes and surfaces `reconcile_quarantined` / `reconcile_blocked` metrics), and respects DB-backed auto-expiring break-glass pauses (`reconcile_pauses` via `substate observe-pause` / `observe-resume`).
 
 ---
@@ -429,7 +431,7 @@ substate/
 │   ├── main.zig                   # CLI entrypoint, two-phase HCL compile, signal handlers, dispatch
 │   ├── ir/graph_ir.zig            # Graph IR v1 parser, $ref/$hcl_expr edges, ignore_changes, $unknown
 │   ├── store/
-│   │   ├── graph_store.zig        # Backend-agnostic GraphStore VTable (incl. moveNode / forgetNode)
+│   │   ├── graph_store.zig        # Backend-agnostic GraphStore VTable (incl. node_external_ids index)
 │   │   ├── sqlite.zig             # SQLite3 WAL backend (recursive CTE locks, batched queries)
 │   │   ├── postgres.zig           # PostgreSQL C libpq backend (TLS, pooled conns, SERIALIZABLE CTE)
 │   │   └── migrate.zig            # One-shot store migration + bit-for-bit SHA-256 parity verifier
@@ -440,7 +442,7 @@ substate/
 │   │   ├── executor.zig           # Fenced WAL executor, CBD post-replace destroy, FORGET, heartbeat
 │   │   ├── scheduler.zig          # Adaptive per-(account, service) token-bucket scheduler
 │   │   ├── resilience.zig         # Idempotency fingerprints, staged rollout waves, Chaos Monkey
-│   │   ├── observer.zig           # AWS CloudTrail/SQS & Azure Event Grid/Storage Queue consumer, sweeps, ReadSingleflight
+│   │   ├── observer.zig           # AWS CloudTrail/SQS & Azure Event Grid/Storage Queue consumer, observe-pattern, sweeps, ReadSingleflight
 │   │   ├── reconciler.zig         # Mode 1 continuous drift self-healing, FlapTracker, break-glass pauses
 │   │   ├── health.zig             # Observer health state, CLI observe-health checks, optional HTTP /healthz & /metrics
 │   │   └── metrics.zig            # External-first SLI exporter (O_APPEND .jsonl & atomic .prom)
@@ -448,18 +450,21 @@ substate/
 │   ├── importer/tfstate.zig       # Terraform v4 import-tfstate & export-tfstate rollback bridge
 │   ├── registry/opentofu.zig      # OpenTofu Registry provider downloader + SHA-256 verifier
 │   └── tests/verification_gates.zig # Automated chaos, zombie-writer, parity, HCL Tier 1-3 & SIGKILL gates
+├── observe-lambda/                # Serverless ARM64 Go Lambda: SQS -> indexed Postgres DRIFTED marker + canary
+├── examples/observe-lambda/       # Deployable HCL stack: EventBridge + 15m canary + SQS/DLQ + ESM + Lambda
 ├── tfshim/
 │   ├── main.go                    # JSON-RPC stdio / --listen Unix-socket server & --compile-hcl CLI
 │   ├── pool.go                    # LRU ProviderPool, v5/v6 gRPC clients, functions & ephemeral RPCs
 │   ├── codec.go                   # Schema-guided JSON <-> cty/MessagePack codec ($unknown, blocks)
 │   ├── hcl_compile.go             # Native schema-free HCL2 -> Graph IR v1 compiler
 │   ├── hcl_extras.go              # Lockfile, overrides, variable constraints/validation, lifecycle/refactor
-│   ├── hcl_funcs.go               # OpenTofu HCL stdlib (templatefile, yaml, fileset, hashes, cidr, etc.)
+│   ├── hcl_funcs.go               # OpenTofu/Terraform HCL stdlib (100% built-in function parity)
 │   ├── hcl_modules.go             # Built-in remote module fetcher (OpenTofu Registry, Git, //subdir)
 │   ├── hcl_eval.go                # Deferred $hcl_expr capture & runtime hcl.eval + provider::* calls
 │   ├── schema_pkl.go              # Offline provider schema -> typed Pkl class generator
 │   └── cmd/testprovider/main.go   # Dual-protocol v5/v6 mock provider (resources, data, ephemeral, funcs)
 └── scripts/
+    ├── iac-conformance.sh         # Differential OpenTofu & Terraform conformance suite
     ├── tofu-to-ir.py              # Read-only HCL/module compiler -> Graph IR v1 JSON (opt-in fallback)
     ├── postgres-e2e.sh            # Live PostgreSQL 16 TLS verify-full + CLI E2E suite
     └── resilience-e2e.sh          # Idempotency, rollout, Chaos Monkey, migrate & rollback E2E

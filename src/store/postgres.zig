@@ -83,6 +83,13 @@ const schema_sql: [:0]const u8 =
     \\    expires_at BIGINT NOT NULL
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_reconcile_pauses_exp ON reconcile_pauses(expires_at);
+    \\CREATE TABLE IF NOT EXISTS node_external_ids (
+    \\    account_id TEXT NOT NULL,
+    \\    external_id TEXT NOT NULL,
+    \\    node_id TEXT NOT NULL,
+    \\    PRIMARY KEY (account_id, external_id, node_id)
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_node_ext_ids_node ON node_external_ids(node_id);
     \\ALTER TABLE nodes ADD COLUMN IF NOT EXISTS provider_version TEXT;
 ;
 
@@ -612,6 +619,7 @@ pub const PostgresStore = struct {
         .listActiveReconcilePauses = listActiveReconcilePausesImpl,
         .moveNode = moveNodeImpl,
         .forgetNode = forgetNodeImpl,
+        .findNodeIdsByExternalIds = findNodeIdsByExternalIdsImpl,
     };
 
     fn deinitImpl(ptr: *anyopaque) void {
@@ -638,6 +646,53 @@ pub const PostgresStore = struct {
         }
         try out.append(alloc, '}');
         return try out.toOwnedSlice(alloc);
+    }
+
+    fn syncExternalIdsOn(
+        alloc: Allocator,
+        pc: *PooledConn,
+        node_id: []const u8,
+        account_id_opt: ?[]const u8,
+        live_state_json: ?[]const u8,
+    ) gs.StoreError!void {
+        {
+            const p = [_]?[]const u8{node_id};
+            var rdel = pc.queryParams("DELETE FROM node_external_ids WHERE node_id = $1", &p) catch return error.DatabaseError;
+            defer rdel.deinit();
+            if (!rdel.isOk()) return error.DatabaseError;
+        }
+        const live = live_state_json orelse return;
+        const ext_ids = try gs.extractExternalIds(alloc, live);
+        defer {
+            for (ext_ids) |s| alloc.free(s);
+            alloc.free(ext_ids);
+        }
+        if (ext_ids.len == 0) return;
+
+        const arr_lit = try buildPgTextArrayLiteral(alloc, ext_ids);
+        defer alloc.free(arr_lit);
+
+        if (account_id_opt) |acc| {
+            const p = [_]?[]const u8{ acc, arr_lit, node_id };
+            var rins = pc.queryParams(
+                "INSERT INTO node_external_ids (account_id, external_id, node_id) " ++
+                    "SELECT $1, u.eid, $3 FROM UNNEST($2::text[]) AS u(eid) " ++
+                    "ON CONFLICT DO NOTHING",
+                &p,
+            ) catch return error.DatabaseError;
+            defer rins.deinit();
+            if (!rins.isOk()) return error.DatabaseError;
+        } else {
+            const p = [_]?[]const u8{ node_id, arr_lit };
+            var rins = pc.queryParams(
+                "INSERT INTO node_external_ids (account_id, external_id, node_id) " ++
+                    "SELECT n.account_id, u.eid, n.node_id FROM nodes n, UNNEST($2::text[]) AS u(eid) " ++
+                    "WHERE n.node_id = $1 ON CONFLICT DO NOTHING",
+                &p,
+            ) catch return error.DatabaseError;
+            defer rins.deinit();
+            if (!rins.isOk()) return error.DatabaseError;
+        }
     }
 
     fn rowToNode(alloc: Allocator, res: *const PgResult, row: usize, offset: usize) gs.StoreError!gs.NodeRecord {
@@ -707,7 +762,7 @@ pub const PostgresStore = struct {
         \\  provider_version = COALESCE(EXCLUDED.provider_version, nodes.provider_version)
     ;
 
-    fn execUpsertNodeOn(pc: *PooledConn, node: gs.NodeRecord, allow_retry: bool) gs.StoreError!void {
+    fn execUpsertNodeOn(alloc: Allocator, pc: *PooledConn, node: gs.NodeRecord, allow_retry: bool) gs.StoreError!void {
         var b1: [32]u8 = undefined;
         var b2: [32]u8 = undefined;
         var b3: [32]u8 = undefined;
@@ -733,13 +788,16 @@ pub const PostgresStore = struct {
             pc.queryParams(upsert_node_sql, &params)) catch return error.DatabaseError;
         defer res.deinit();
         if (!res.isOk()) return error.DatabaseError;
+        if (node.live_state_json != null) {
+            try syncExternalIdsOn(alloc, pc, node.node_id, node.account_id, node.live_state_json);
+        }
     }
 
     fn upsertNodeImpl(ptr: *anyopaque, node: gs.NodeRecord) gs.StoreError!void {
         const self: *PostgresStore = @ptrCast(@alignCast(ptr));
         var pc = self.acquirePooled() catch return error.DatabaseError;
         defer pc.release();
-        return execUpsertNodeOn(&pc, node, true);
+        return execUpsertNodeOn(self.alloc, &pc, node, true);
     }
 
     fn upsertNodesBatchImpl(ptr: *anyopaque, nodes: []const gs.NodeRecord) gs.StoreError!void {
@@ -753,7 +811,7 @@ pub const PostgresStore = struct {
         if (!rbeg.isOk()) return error.DatabaseError;
         errdefer pc.rollbackQuiet();
 
-        for (nodes) |n| try execUpsertNodeOn(&pc, n, false);
+        for (nodes) |n| try execUpsertNodeOn(self.alloc, &pc, n, false);
 
         var rcom = pc.execSimple("COMMIT") catch return error.DatabaseError;
         defer rcom.deinit();
@@ -1327,6 +1385,8 @@ pub const PostgresStore = struct {
             if (!rwal.isOk()) return error.DatabaseError;
         }
 
+        try syncExternalIdsOn(self.alloc, &pc, node_id, null, new_state_json);
+
         var rcom = pc.execSimple("COMMIT") catch return error.DatabaseError;
         defer rcom.deinit();
         if (!rcom.isOk()) return error.DatabaseError;
@@ -1508,6 +1568,11 @@ pub const PostgresStore = struct {
                 }
             }
 
+            syncExternalIdsOn(self.alloc, &pc, node_id, null, live_state_json) catch |err| {
+                pc.rollbackQuiet();
+                return err;
+            };
+
             var rcom = pc.execSimple("COMMIT") catch {
                 pc.rollbackQuiet();
                 return error.DatabaseError;
@@ -1563,6 +1628,9 @@ pub const PostgresStore = struct {
         ) catch return error.DatabaseError;
         defer res.deinit();
         if (!res.isOk()) return error.DatabaseError;
+        if (res.rowsAffected() > 0) {
+            try syncExternalIdsOn(self.alloc, &pc, node_id, null, live_state_json);
+        }
     }
 
     fn beginIdempotencyKeyImpl(
@@ -1988,6 +2056,13 @@ pub const PostgresStore = struct {
             &p_both,
         );
         try pc.queryChecked("DELETE FROM leases WHERE node_id = $1", &p_from);
+        try pc.queryChecked(
+            "INSERT INTO node_external_ids(account_id, external_id, node_id) " ++
+                "SELECT account_id, external_id, $2 FROM node_external_ids WHERE node_id = $1 " ++
+                "ON CONFLICT DO NOTHING",
+            &p_both,
+        );
+        try pc.queryChecked("DELETE FROM node_external_ids WHERE node_id = $1", &p_from);
         try pc.execChecked("COMMIT");
         return true;
     }
@@ -2021,6 +2096,11 @@ pub const PostgresStore = struct {
             if (!r2.isOk()) return error.DatabaseError;
         }
         {
+            var r_ext = pc.queryParams("DELETE FROM node_external_ids WHERE node_id = $1", &p) catch return error.DatabaseError;
+            defer r_ext.deinit();
+            if (!r_ext.isOk()) return error.DatabaseError;
+        }
+        {
             var r3 = pc.queryParams("DELETE FROM nodes WHERE node_id = $1", &p) catch return error.DatabaseError;
             defer r3.deinit();
             if (!r3.isOk()) return error.DatabaseError;
@@ -2030,6 +2110,50 @@ pub const PostgresStore = struct {
             defer c.deinit();
             if (!c.isOk()) return error.DatabaseError;
         }
+    }
+
+    fn findNodeIdsByExternalIdsImpl(
+        ptr: *anyopaque,
+        alloc: Allocator,
+        account_id: ?[]const u8,
+        external_ids: []const []const u8,
+    ) gs.StoreError![][]const u8 {
+        if (external_ids.len == 0) return try alloc.alloc([]const u8, 0);
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        var pc = self.acquirePooled() catch return error.DatabaseError;
+        defer pc.release();
+
+        const arr_lit = try buildPgTextArrayLiteral(self.alloc, external_ids);
+        defer self.alloc.free(arr_lit);
+
+        var res = if (account_id) |acc| blk: {
+            const p = [_]?[]const u8{ acc, arr_lit };
+            break :blk pc.queryParamsRetry(
+                "SELECT DISTINCT node_id FROM node_external_ids WHERE account_id = $1 AND external_id = ANY($2::text[]) ORDER BY node_id",
+                &p,
+            ) catch return error.DatabaseError;
+        } else blk: {
+            const p = [_]?[]const u8{arr_lit};
+            break :blk pc.queryParamsRetry(
+                "SELECT DISTINCT node_id FROM node_external_ids WHERE external_id = ANY($1::text[]) ORDER BY node_id",
+                &p,
+            ) catch return error.DatabaseError;
+        };
+        defer res.deinit();
+        if (!res.isOk()) return error.DatabaseError;
+
+        const n = res.numRows();
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (out.items) |s| alloc.free(s);
+            out.deinit(alloc);
+        }
+        for (0..n) |i| {
+            if (res.getOpt(i, 0)) |nid| {
+                try out.append(alloc, try alloc.dupe(u8, nid));
+            }
+        }
+        return try out.toOwnedSlice(alloc);
     }
 
     fn listWalIntentsImpl(ptr: *anyopaque, alloc: Allocator) gs.StoreError![]gs.WalIntentRecord {

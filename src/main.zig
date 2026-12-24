@@ -21,6 +21,7 @@ const usage_text =
     \\  observe-health                 Check observer health (exits 0=healthy, 1=unhealthy; ECS Fargate CMD healthCheck)
     \\  observe-pause                  Break-glass pause auto-reconciliation (--ttl <sec>, --prefix <str>, --reason <text>)
     \\  observe-resume                 Resume auto-reconciliation (clears --prefix pause or all active pauses)
+    \\  observe-pattern                Generate minimal EventBridge event_pattern or Lambda ESM FilterCriteria from GraphStore
     \\  ingest-event <event.json>      Mark nodes DRIFTED from an AWS CloudTrail/EventBridge or Azure Event Grid/Activity Log JSON event
     \\  provider fetch [ns/type] [ver] Fetch & verify provider binary from OpenTofu Registry
     \\  schema export-pkl <bin>        Generate strongly-typed Pkl classes from provider schema
@@ -86,6 +87,9 @@ const usage_text =
     \\  --reconcile-cooldown <sec>     Minimum cooldown between auto-fixes on the same node (default: 60)
     \\  --ttl <sec>                    Auto-expiring pause TTL in seconds for `observe-pause` (default: 3600)
     \\  --reason <text>                Reason/ticket annotation for `observe-pause`
+    \\  --region-scope <mode>          Scope for `observe-pattern`: all|regional|global (us-east-1 global services)
+    \\  --esm-filter                   Emit Lambda SQS Event Source Mapping FilterCriteria JSON in `observe-pattern`
+    \\  --no-canary                    Omit synthetic canary heartbeat pass-through in `observe-pattern --esm-filter`
     \\  --aws-profile <name>           AWS CLI profile for SQS polling (default: $AWS_PROFILE)
     \\  --wait-sec <0..20>             SQS long-poll wait / Azure empty-queue poll pause in seconds (default: 20)
     \\  --drifted-only                 Only refresh DRIFTED/RECONCILE_NEEDED nodes during observe sweep
@@ -183,6 +187,9 @@ const CliConfig = struct {
     hcl_var_files: std.ArrayList([]const u8) = .empty,
     provider_maps: std.ArrayList([]const u8) = .empty,
     positionals: std.ArrayList([]const u8) = .empty,
+    pattern_scope: substate.observer.EventPatternScope = .all,
+    esm_filter: bool = false,
+    include_canary: bool = true,
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -443,6 +450,13 @@ fn runCli(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--reason") and i + 1 < args.len) {
             i += 1;
             cfg.pause_reason = args[i];
+        } else if (std.mem.eql(u8, arg, "--region-scope") and i + 1 < args.len) {
+            i += 1;
+            cfg.pattern_scope = substate.observer.EventPatternScope.fromString(args[i]) orelse return error.InvalidRegionScope;
+        } else if (std.mem.eql(u8, arg, "--esm-filter")) {
+            cfg.esm_filter = true;
+        } else if (std.mem.eql(u8, arg, "--no-canary")) {
+            cfg.include_canary = false;
         } else if (std.mem.eql(u8, arg, "--aws-profile") and i + 1 < args.len) {
             i += 1;
             cfg.aws_profile = args[i];
@@ -657,6 +671,23 @@ fn runCli(init: std.process.Init) !void {
             try out.print("Resumed auto-reconciliation for prefix='{s}'\n", .{pref});
         } else {
             try out.writeAll("Resumed auto-reconciliation (cleared all active pauses).\n");
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "observe-pattern")) {
+        const pattern_json = try substate.observer.generateObservePatternJson(alloc, store, .{
+            .scope = cfg.pattern_scope,
+            .ignore_principals = cfg.ignore_principals.items,
+            .esm_filter = cfg.esm_filter,
+            .include_canary = cfg.include_canary,
+        });
+        defer alloc.free(pattern_json);
+        if (cfg.out_path) |opath| {
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = opath, .data = pattern_json });
+            try out.print("Wrote observe pattern to {s} ({d} bytes)\n", .{ opath, pattern_json.len });
+        } else {
+            try out.print("{s}\n", .{pattern_json});
         }
         return;
     }

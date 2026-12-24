@@ -333,10 +333,16 @@ pub fn ingestCloudTrailEventWithOptions(
     }
     if (needles.items.len == 0) return 0;
 
-    const nodes = if (event_account) |acc|
-        try store.listNodesByAccount(alloc, acc)
-    else
-        try store.listNodes(alloc);
+    // O(log N) indexed lookup against `node_external_ids` — avoids loading or scanning
+    // `live_state_json` for unmanaged resources or unrelated nodes in large accounts.
+    const matched_ids = try store.findNodeIdsByExternalIds(alloc, event_account, needles.items);
+    defer {
+        for (matched_ids) |id| alloc.free(id);
+        alloc.free(matched_ids);
+    }
+    if (matched_ids.len == 0) return 0;
+
+    const nodes = try store.getNodesByIds(alloc, matched_ids);
     defer {
         for (nodes) |*n| n.deinit(alloc);
         alloc.free(nodes);
@@ -350,7 +356,7 @@ pub fn ingestCloudTrailEventWithOptions(
             if (!std.mem.eql(u8, node.account_id, acc)) continue;
         }
         if (node.status == .IN_FLIGHT) continue;
-        const live = node.live_state_json orelse continue;
+        if (node.live_state_json == null) continue;
 
         // Causality filter: suppress delayed CloudTrail echoes from `substate apply`.
         // When `ignore_principals` is configured, deployer calls are already filtered by IAM ARN,
@@ -366,17 +372,8 @@ pub fn ingestCloudTrailEventWithOptions(
             }
         }
 
-        var matched = false;
-        for (needles.items) |needle| {
-            if (std.mem.indexOf(u8, live, needle) != null) {
-                matched = true;
-                break;
-            }
-        }
-        if (matched) {
-            try store.markNodeStatus(node.node_id, .DRIFTED, now);
-            marked += 1;
-        }
+        try store.markNodeStatus(node.node_id, .DRIFTED, now);
+        marked += 1;
     }
     return marked;
 }
@@ -2686,4 +2683,314 @@ test "Azure Storage Queue batch decodes Base64 Event Grid + raw JSON and preserv
         defer n2.deinit(alloc);
         try std.testing.expectEqual(gs.NodeStatus.DRIFTED, n2.status);
     }
+}
+
+// ==================== EventBridge & Lambda ESM Filter Generator ====================
+
+pub const EventPatternScope = enum {
+    all,
+    regional,
+    global,
+
+    pub fn fromString(s: []const u8) ?EventPatternScope {
+        if (std.mem.eql(u8, s, "all")) return .all;
+        if (std.mem.eql(u8, s, "regional")) return .regional;
+        if (std.mem.eql(u8, s, "global")) return .global;
+        return null;
+    }
+};
+
+pub const ObservePatternOptions = struct {
+    scope: EventPatternScope = .all,
+    ignore_principals: []const []const u8 = &.{},
+    esm_filter: bool = false,
+    include_canary: bool = true,
+};
+
+/// Maps a Terraform/OpenTofu AWS resource type (e.g. `aws_vpc`, `aws_s3_bucket`, `aws_db_cluster`)
+/// to its CloudTrail `detail.eventSource` (e.g. `ec2.amazonaws.com`, `s3.amazonaws.com`, `rds.amazonaws.com`).
+/// Returns null for non-AWS resource types.
+pub fn awsTypeToEventSource(alloc: Allocator, type_name: []const u8) Allocator.Error!?[]u8 {
+    if (!std.mem.startsWith(u8, type_name, "aws_")) return null;
+    const rest = type_name[4..];
+
+    // Special Terraform resource prefixes whose CloudTrail eventSource differs from the first token.
+    const ec2_prefixes = [_][]const u8{
+        "vpc",                 "subnet",         "security_group",         "instance",
+        "route",               "ec2_",           "ebs_",                   "eip",
+        "internet_gateway",    "nat_gateway",    "network_",               "launch_template",
+        "key_pair",            "ami",            "placement_group",        "flow_log",
+        "egress_only_",        "vpn_",           "customer_gateway",       "dx_",
+        "default_vpc",         "default_subnet", "default_security_group", "default_route_table",
+        "default_network_acl",
+    };
+    for (ec2_prefixes) |p| {
+        if (std.mem.startsWith(u8, rest, p) and !std.mem.startsWith(u8, rest, "route53")) {
+            return try alloc.dupe(u8, "ec2.amazonaws.com");
+        }
+    }
+
+    if (std.mem.startsWith(u8, rest, "db_") or std.mem.startsWith(u8, rest, "rds_") or
+        std.mem.startsWith(u8, rest, "docdb_") or std.mem.startsWith(u8, rest, "neptune_"))
+    {
+        return try alloc.dupe(u8, "rds.amazonaws.com");
+    }
+    if (std.mem.startsWith(u8, rest, "cloudwatch_event_") or std.mem.startsWith(u8, rest, "scheduler_")) {
+        return try alloc.dupe(u8, "events.amazonaws.com");
+    }
+    if (std.mem.startsWith(u8, rest, "cloudwatch_log_")) {
+        return try alloc.dupe(u8, "logs.amazonaws.com");
+    }
+    if (std.mem.startsWith(u8, rest, "cloudwatch_")) {
+        return try alloc.dupe(u8, "monitoring.amazonaws.com");
+    }
+    if (std.mem.startsWith(u8, rest, "api_gateway_") or std.mem.startsWith(u8, rest, "apigatewayv2_")) {
+        return try alloc.dupe(u8, "apigateway.amazonaws.com");
+    }
+    if (std.mem.startsWith(u8, rest, "lb") or std.mem.startsWith(u8, rest, "alb")) {
+        return try alloc.dupe(u8, "elasticloadbalancing.amazonaws.com");
+    }
+    if (std.mem.startsWith(u8, rest, "efs_")) {
+        return try alloc.dupe(u8, "elasticfilesystem.amazonaws.com");
+    }
+    if (std.mem.startsWith(u8, rest, "sfn_")) {
+        return try alloc.dupe(u8, "states.amazonaws.com");
+    }
+
+    const sep = std.mem.indexOfScalar(u8, rest, '_') orelse rest.len;
+    const svc = rest[0..sep];
+    if (svc.len == 0) return null;
+    return try std.fmt.allocPrint(alloc, "{s}.amazonaws.com", .{svc});
+}
+
+/// Returns true for AWS control-plane services whose CloudTrail management events emit in `us-east-1`.
+pub fn isGlobalEventSource(event_source: []const u8) bool {
+    const globals = [_][]const u8{
+        "iam.amazonaws.com",
+        "cloudfront.amazonaws.com",
+        "route53.amazonaws.com",
+        "organizations.amazonaws.com",
+        "sts.amazonaws.com",
+        "globalaccelerator.amazonaws.com",
+        "support.amazonaws.com",
+        "budgets.amazonaws.com",
+    };
+    for (globals) |g| {
+        if (std.mem.eql(u8, event_source, g)) return true;
+    }
+    return false;
+}
+
+/// Converts an IAM role ARN prefix (`arn:aws:iam::<acct>:role/<name>`) into the corresponding
+/// STS assumed-role prefix (`arn:aws:sts::<acct>:assumed-role/<name>`) used in CloudTrail `userIdentity.arn`.
+fn iamRoleToAssumedRolePrefix(alloc: Allocator, prefix: []const u8) Allocator.Error!?[]u8 {
+    const iam_marker = ":iam::";
+    const role_marker = ":role/";
+    const iam_idx = std.mem.indexOf(u8, prefix, iam_marker) orelse return null;
+    const after_iam = prefix[iam_idx + iam_marker.len ..];
+    const role_idx = std.mem.indexOf(u8, after_iam, role_marker) orelse return null;
+    const partition_prefix = prefix[0..iam_idx];
+    const acct = after_iam[0..role_idx];
+    const role_name = after_iam[role_idx + role_marker.len ..];
+    if (acct.len == 0 or role_name.len == 0) return null;
+    return try std.fmt.allocPrint(alloc, "{s}:sts::{s}:assumed-role/{s}", .{ partition_prefix, acct, role_name });
+}
+
+fn writeEventDetailFilterJson(
+    alloc: Allocator,
+    w: anytype,
+    sources: []const []const u8,
+    ignore_principals: []const []const u8,
+) !void {
+    try w.writeAll("{\"detail-type\":[\"AWS API Call via CloudTrail\"],\"detail\":{\"readOnly\":[false],\"eventSource\":[");
+    for (sources, 0..) |src, idx| {
+        if (idx > 0) try w.writeByte(',');
+        try std.json.Stringify.value(src, .{}, w);
+    }
+    try w.writeByte(']');
+
+    if (ignore_principals.len > 0) {
+        // Expand `arn:aws:iam::...:role/X` to also exclude `arn:aws:sts::...:assumed-role/X`
+        // on `detail.userIdentity.arn` (which is always present, avoiding false-negative drops
+        // on non-assumed IAMUser / Root events).
+        var prefixes: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (prefixes.items) |p| alloc.free(p);
+            prefixes.deinit(alloc);
+        }
+        var seen: std.StringHashMapUnmanaged(void) = .{};
+        defer seen.deinit(alloc);
+
+        for (ignore_principals) |raw_p| {
+            const p = std.mem.trim(u8, raw_p, " \r\n\t");
+            if (p.len == 0) continue;
+            if (!seen.contains(p)) {
+                const dup = try alloc.dupe(u8, p);
+                try seen.put(alloc, dup, {});
+                try prefixes.append(alloc, dup);
+            }
+            if (try iamRoleToAssumedRolePrefix(alloc, p)) |sts_p| {
+                if (!seen.contains(sts_p)) {
+                    try seen.put(alloc, sts_p, {});
+                    try prefixes.append(alloc, sts_p);
+                } else {
+                    alloc.free(sts_p);
+                }
+            }
+        }
+        if (prefixes.items.len > 0) {
+            try w.writeAll(",\"userIdentity\":{\"arn\":[{\"anything-but\":{\"prefix\":[");
+            for (prefixes.items, 0..) |p, idx| {
+                if (idx > 0) try w.writeByte(',');
+                try std.json.Stringify.value(p, .{}, w);
+            }
+            try w.writeAll("]}}]}");
+        }
+    }
+    try w.writeAll("}}");
+}
+
+/// Generates a minimal EventBridge `event_pattern` JSON (or Lambda SQS Event Source Mapping
+/// `FilterCriteria` JSON when `opts.esm_filter == true`) containing ONLY the CloudTrail
+/// `eventSource` services present in `store`, with `"readOnly":[false]` and optional
+/// `anything-but` prefix exclusions for CI deployer principals.
+pub fn generateObservePatternJson(
+    alloc: Allocator,
+    store: gs.GraphStore,
+    opts: ObservePatternOptions,
+) ![]u8 {
+    const nodes = try store.listNodes(alloc);
+    defer {
+        for (nodes) |*n| n.deinit(alloc);
+        alloc.free(nodes);
+    }
+
+    var src_set: std.StringHashMapUnmanaged(void) = .{};
+    defer src_set.deinit(alloc);
+    var sources: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (sources.items) |s| alloc.free(s);
+        sources.deinit(alloc);
+    }
+
+    for (nodes) |n| {
+        if (n.live_state_json == null) continue;
+        const ev_src = (try awsTypeToEventSource(alloc, n.type_name)) orelse continue;
+        const is_glob = isGlobalEventSource(ev_src);
+        const keep = switch (opts.scope) {
+            .all => true,
+            .regional => !is_glob,
+            .global => is_glob,
+        };
+        if (!keep or src_set.contains(ev_src)) {
+            alloc.free(ev_src);
+            continue;
+        }
+        try src_set.put(alloc, ev_src, {});
+        try sources.append(alloc, ev_src);
+    }
+
+    std.mem.sort([]const u8, sources.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    errdefer buf.deinit();
+    const w = &buf.writer;
+
+    if (!opts.esm_filter) {
+        try writeEventDetailFilterJson(alloc, w, sources.items, opts.ignore_principals);
+    } else {
+        // AWS Lambda SQS Event Source Mapping FilterCriteria wraps the SQS message JSON under `"body"`.
+        try w.writeAll("{\"Filters\":[{\"Pattern\":");
+        var inner_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer inner_buf.deinit();
+        const iw = &inner_buf.writer;
+        try iw.writeAll("{\"body\":");
+        try writeEventDetailFilterJson(alloc, iw, sources.items, opts.ignore_principals);
+        try iw.writeByte('}');
+        try std.json.Stringify.value(inner_buf.written(), .{}, w);
+        try w.writeByte('}');
+
+        if (opts.include_canary) {
+            try w.writeAll(",{\"Pattern\":");
+            try std.json.Stringify.value("{\"body\":{\"source\":[\"substate.observe\"],\"detail-type\":[\"substate.observe.canary\"]}}", .{}, w);
+            try w.writeByte('}');
+        }
+        try w.writeAll("]}");
+    }
+
+    return try buf.toOwnedSlice();
+}
+
+test "generateObservePatternJson derives minimal EventBridge & Lambda ESM filters from GraphStore" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+    const store = sqlite.graphStore();
+    defer store.deinit();
+
+    try store.upsertNode(.{
+        .node_id = "net/vpc",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_vpc",
+        .live_state_json = "{\"id\":\"vpc-01234567\"}",
+        .status = .CLEAN,
+    });
+    try store.upsertNode(.{
+        .node_id = "s3/app",
+        .account_id = "111122223333",
+        .region = "eu-north-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_s3_bucket",
+        .live_state_json = "{\"id\":\"my-app-bucket\",\"bucket\":\"my-app-bucket\"}",
+        .status = .CLEAN,
+    });
+    try store.upsertNode(.{
+        .node_id = "iam/app-role",
+        .account_id = "111122223333",
+        .region = "us-east-1",
+        .provider_key = "aws:111122223333",
+        .type_name = "aws_iam_role",
+        .live_state_json = "{\"arn\":\"arn:aws:iam::111122223333:role/app\"}",
+        .status = .CLEAN,
+    });
+
+    const ignore = [_][]const u8{"arn:aws:iam::111122223333:role/substate-ci-deployer"};
+
+    // 1. Regional scope excludes iam.amazonaws.com (global us-east-1) and includes ec2 + s3 + deployer exclusion.
+    const regional = try generateObservePatternJson(alloc, store, .{
+        .scope = .regional,
+        .ignore_principals = &ignore,
+    });
+    defer alloc.free(regional);
+    try std.testing.expect(std.mem.indexOf(u8, regional, "\"ec2.amazonaws.com\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, regional, "\"s3.amazonaws.com\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, regional, "\"iam.amazonaws.com\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, regional, "\"readOnly\":[false]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, regional, "anything-but") != null);
+    try std.testing.expect(std.mem.indexOf(u8, regional, "arn:aws:sts::111122223333:assumed-role/substate-ci-deployer") != null);
+
+    // 2. Global scope includes ONLY iam.amazonaws.com.
+    const global_pat = try generateObservePatternJson(alloc, store, .{ .scope = .global });
+    defer alloc.free(global_pat);
+    try std.testing.expect(std.mem.indexOf(u8, global_pat, "\"iam.amazonaws.com\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, global_pat, "\"s3.amazonaws.com\"") == null);
+
+    // 3. Lambda SQS Event Source Mapping FilterCriteria includes canary pass-through.
+    const esm = try generateObservePatternJson(alloc, store, .{
+        .scope = .all,
+        .ignore_principals = &ignore,
+        .esm_filter = true,
+        .include_canary = true,
+    });
+    defer alloc.free(esm);
+    try std.testing.expect(std.mem.indexOf(u8, esm, "\"Filters\":[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, esm, "substate.observe.canary") != null);
 }

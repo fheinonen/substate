@@ -332,6 +332,12 @@ pub const GraphStore = struct {
         listActiveReconcilePauses: *const fn (ptr: *anyopaque, alloc: Allocator, now_sec: i64) StoreError![]ReconcilePauseRecord,
         moveNode: *const fn (ptr: *anyopaque, from_id: []const u8, to_id: []const u8) StoreError!bool,
         forgetNode: *const fn (ptr: *anyopaque, node_id: []const u8) StoreError!void,
+        findNodeIdsByExternalIds: *const fn (
+            ptr: *anyopaque,
+            alloc: Allocator,
+            account_id: ?[]const u8,
+            external_ids: []const []const u8,
+        ) StoreError![][]const u8,
     };
 
     pub fn deinit(self: GraphStore) void {
@@ -554,4 +560,135 @@ pub const GraphStore = struct {
     pub fn forgetNode(self: GraphStore, node_id: []const u8) StoreError!void {
         return self.vtable.forgetNode(self.ptr, node_id);
     }
+
+    pub fn findNodeIdsByExternalIds(
+        self: GraphStore,
+        alloc: Allocator,
+        account_id: ?[]const u8,
+        external_ids: []const []const u8,
+    ) StoreError![][]const u8 {
+        return self.vtable.findNodeIdsByExternalIds(self.ptr, alloc, account_id, external_ids);
+    }
 };
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle_lower: []const u8) bool {
+    if (needle_lower.len == 0 or haystack.len < needle_lower.len) return false;
+    var i: usize = 0;
+    while (i + needle_lower.len <= haystack.len) : (i += 1) {
+        var match = true;
+        for (needle_lower, 0..) |nc, j| {
+            if (std.ascii.toLower(haystack[i + j]) != nc) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+pub fn isExternalIdKey(k: []const u8) bool {
+    // Skip policy/document JSON blobs and noisy metadata fields.
+    if (std.mem.eql(u8, k, "policy") or
+        std.mem.eql(u8, k, "assume_role_policy") or
+        std.mem.eql(u8, k, "redrive_policy") or
+        std.mem.eql(u8, k, "event_pattern") or
+        std.mem.eql(u8, k, "tags") or
+        std.mem.eql(u8, k, "tags_all") or
+        std.mem.eql(u8, k, "region") or
+        std.mem.eql(u8, k, "account_id")) return false;
+
+    const patterns = [_][]const u8{
+        "id",
+        "arn",
+        "bucket",
+        "name",
+        "url",
+        "key",
+        "identifier",
+        "domain",
+        "alias",
+        "cluster",
+        "queue",
+        "topic",
+        "table",
+        "function",
+        "stream",
+        "distribution",
+        "zone",
+        "secret",
+        "group",
+        "role",
+        "volume",
+        "snapshot",
+        "vpc",
+        "subnet",
+        "instance",
+        "target",
+    };
+    for (patterns) |pat| {
+        if (containsAsciiIgnoreCase(k, pat)) return true;
+    }
+    return false;
+}
+
+fn collectStateExternalIds(
+    a: Allocator,
+    val: std.json.Value,
+    depth: u8,
+    seen: *std.StringHashMapUnmanaged(void),
+    out: *std.ArrayList([]const u8),
+) Allocator.Error!void {
+    if (depth > 3) return;
+    switch (val) {
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |e| {
+                const k = e.key_ptr.*;
+                if (e.value_ptr.* == .string) {
+                    const s = std.mem.trim(u8, e.value_ptr.string, " \r\n\t");
+                    if (s.len >= 4 and s.len <= 256 and s[0] != '{' and s[0] != '[' and isExternalIdKey(k)) {
+                        if (!seen.contains(s)) {
+                            try seen.put(a, s, {});
+                            try out.append(a, s);
+                        }
+                    }
+                } else if (!std.mem.eql(u8, k, "tags") and !std.mem.eql(u8, k, "tags_all")) {
+                    try collectStateExternalIds(a, e.value_ptr.*, depth + 1, seen, out);
+                }
+            }
+        },
+        .array => |arr| {
+            for (arr.items) |item| {
+                try collectStateExternalIds(a, item, depth + 1, seen, out);
+            }
+        },
+        else => {},
+    }
+}
+
+/// Extracts deduplicated cloud external identifiers (id, arn, bucket, url, name, etc.)
+/// from a node's `live_state_json` for indexing in `node_external_ids`.
+pub fn extractExternalIds(alloc: Allocator, live_state_json: []const u8) Allocator.Error![][]const u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = std.json.parseFromSlice(std.json.Value, a, live_state_json, .{}) catch {
+        return try alloc.alloc([]const u8, 0);
+    };
+
+    var seen: std.StringHashMapUnmanaged(void) = .{};
+    var tmp: std.ArrayList([]const u8) = .empty;
+    try collectStateExternalIds(a, parsed.value, 0, &seen, &tmp);
+
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (out.items) |s| alloc.free(s);
+        out.deinit(alloc);
+    }
+    for (tmp.items) |s| {
+        try out.append(alloc, try alloc.dupe(u8, s));
+    }
+    return try out.toOwnedSlice(alloc);
+}

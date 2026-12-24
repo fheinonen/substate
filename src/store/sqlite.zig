@@ -100,6 +100,13 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\    expires_at INTEGER NOT NULL
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_reconcile_pauses_exp ON reconcile_pauses(expires_at);
+    \\CREATE TABLE IF NOT EXISTS node_external_ids (
+    \\    account_id TEXT NOT NULL,
+    \\    external_id TEXT NOT NULL,
+    \\    node_id TEXT NOT NULL,
+    \\    PRIMARY KEY (account_id, external_id, node_id)
+    \\);
+    \\CREATE INDEX IF NOT EXISTS idx_node_ext_ids_node ON node_external_ids(node_id);
 ;
 
 const SQLITE_TRANSIENT: c.sqlite3_destructor_type = @ptrFromInt(std.math.maxInt(usize));
@@ -184,6 +191,7 @@ pub const SqliteStore = struct {
         .listActiveReconcilePauses = listActiveReconcilePausesImpl,
         .moveNode = moveNodeImpl,
         .forgetNode = forgetNodeImpl,
+        .findNodeIdsByExternalIds = findNodeIdsByExternalIdsImpl,
     };
 
     fn fromPtr(ptr: *anyopaque) *SqliteStore {
@@ -194,6 +202,53 @@ pub const SqliteStore = struct {
         const self = fromPtr(ptr);
         _ = c.sqlite3_close(self.db);
         self.alloc.destroy(self);
+    }
+
+    fn syncExternalIdsLocked(
+        self: *SqliteStore,
+        node_id: []const u8,
+        account_id_opt: ?[]const u8,
+        live_state_json: ?[]const u8,
+    ) StoreError!void {
+        {
+            const del = try prepare(self.db, "DELETE FROM node_external_ids WHERE node_id = ?1;");
+            defer _ = c.sqlite3_finalize(del);
+            try bindText(del, 1, node_id);
+            if (c.sqlite3_step(del) != c.SQLITE_DONE) return error.DatabaseError;
+        }
+        const live = live_state_json orelse return;
+        const ext_ids = try gs.extractExternalIds(self.alloc, live);
+        defer {
+            for (ext_ids) |s| self.alloc.free(s);
+            self.alloc.free(ext_ids);
+        }
+        if (ext_ids.len == 0) return;
+
+        var owned_acc: ?[]u8 = null;
+        defer if (owned_acc) |oa| self.alloc.free(oa);
+        const acc: []const u8 = if (account_id_opt) |a| a else blk: {
+            const sel = try prepare(self.db, "SELECT account_id FROM nodes WHERE node_id = ?1;");
+            defer _ = c.sqlite3_finalize(sel);
+            try bindText(sel, 1, node_id);
+            if (c.sqlite3_step(sel) != c.SQLITE_ROW) return;
+            const raw = c.sqlite3_column_text(sel, 0) orelse return;
+            const len: usize = @intCast(c.sqlite3_column_bytes(sel, 0));
+            owned_acc = try self.alloc.dupe(u8, raw[0..len]);
+            break :blk owned_acc.?;
+        };
+
+        const ins = try prepare(
+            self.db,
+            "INSERT OR IGNORE INTO node_external_ids (account_id, external_id, node_id) VALUES (?1, ?2, ?3);",
+        );
+        defer _ = c.sqlite3_finalize(ins);
+        for (ext_ids) |eid| {
+            _ = c.sqlite3_reset(ins);
+            try bindText(ins, 1, acc);
+            try bindText(ins, 2, eid);
+            try bindText(ins, 3, node_id);
+            if (c.sqlite3_step(ins) != c.SQLITE_DONE) return error.DatabaseError;
+        }
     }
 
     fn execSimple(db: *c.sqlite3, sql: [:0]const u8) StoreError!void {
@@ -353,6 +408,9 @@ pub const SqliteStore = struct {
         try bindText(stmt, 14, node.provider_version);
 
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        if (node.live_state_json != null) {
+            try self.syncExternalIdsLocked(node.node_id, node.account_id, node.live_state_json);
+        }
     }
 
     fn upsertNodesBatchImpl(ptr: *anyopaque, nodes: []const NodeRecord) StoreError!void {
@@ -406,6 +464,9 @@ pub const SqliteStore = struct {
             _ = c.sqlite3_bind_int64(stmt, 13, node.last_observed_at);
             try bindText(stmt, 14, node.provider_version);
             if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+            if (node.live_state_json != null) {
+                try self.syncExternalIdsLocked(node.node_id, node.account_id, node.live_state_json);
+            }
         }
 
         try execSimple(self.db, "COMMIT;");
@@ -884,6 +945,8 @@ pub const SqliteStore = struct {
             if (c.sqlite3_step(wal) != c.SQLITE_DONE) return error.DatabaseError;
         }
 
+        try self.syncExternalIdsLocked(node_id, null, new_state_json);
+
         try execSimple(self.db, "COMMIT;");
     }
 
@@ -1022,6 +1085,8 @@ pub const SqliteStore = struct {
             if (c.sqlite3_step(del) != c.SQLITE_DONE) return error.DatabaseError;
         }
 
+        try self.syncExternalIdsLocked(node_id, null, live_state_json);
+
         try execSimple(self.db, "COMMIT;");
     }
 
@@ -1073,6 +1138,9 @@ pub const SqliteStore = struct {
         _ = c.sqlite3_bind_int64(stmt, 5, now_sec);
         try bindText(stmt, 6, node_id);
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
+        if (c.sqlite3_changes(self.db) > 0) {
+            try self.syncExternalIdsLocked(node_id, null, live_state_json);
+        }
     }
 
     fn beginIdempotencyKeyImpl(
@@ -1456,6 +1524,17 @@ pub const SqliteStore = struct {
         try bindText(upd_l, 2, to_id);
         if (c.sqlite3_step(upd_l) != c.SQLITE_DONE) return error.DatabaseError;
 
+        const upd_ext = try prepare(self.db, "UPDATE OR IGNORE node_external_ids SET node_id = ?2 WHERE node_id = ?1;");
+        defer _ = c.sqlite3_finalize(upd_ext);
+        try bindText(upd_ext, 1, from_id);
+        try bindText(upd_ext, 2, to_id);
+        if (c.sqlite3_step(upd_ext) != c.SQLITE_DONE) return error.DatabaseError;
+
+        const del_old_ext = try prepare(self.db, "DELETE FROM node_external_ids WHERE node_id = ?1;");
+        defer _ = c.sqlite3_finalize(del_old_ext);
+        try bindText(del_old_ext, 1, from_id);
+        if (c.sqlite3_step(del_old_ext) != c.SQLITE_DONE) return error.DatabaseError;
+
         execSimple(self.db, "COMMIT;") catch return error.DatabaseError;
         return true;
     }
@@ -1478,12 +1557,86 @@ pub const SqliteStore = struct {
         try bindText(d2, 1, node_id);
         if (c.sqlite3_step(d2) != c.SQLITE_DONE) return error.DatabaseError;
 
+        const d_ext = try prepare(self.db, "DELETE FROM node_external_ids WHERE node_id = ?1;");
+        defer _ = c.sqlite3_finalize(d_ext);
+        try bindText(d_ext, 1, node_id);
+        if (c.sqlite3_step(d_ext) != c.SQLITE_DONE) return error.DatabaseError;
+
         const d3 = try prepare(self.db, "DELETE FROM nodes WHERE node_id = ?1;");
         defer _ = c.sqlite3_finalize(d3);
         try bindText(d3, 1, node_id);
         if (c.sqlite3_step(d3) != c.SQLITE_DONE) return error.DatabaseError;
 
         execSimple(self.db, "COMMIT;") catch return error.DatabaseError;
+    }
+
+    fn findNodeIdsByExternalIdsImpl(
+        ptr: *anyopaque,
+        alloc: Allocator,
+        account_id: ?[]const u8,
+        external_ids: []const []const u8,
+    ) StoreError![][]const u8 {
+        if (external_ids.len == 0) return try alloc.alloc([]const u8, 0);
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        var seen: std.StringHashMapUnmanaged(void) = .{};
+        defer seen.deinit(alloc);
+        var out: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (out.items) |s| alloc.free(s);
+            out.deinit(alloc);
+        }
+
+        const chunk_size: usize = 400;
+        var offset: usize = 0;
+        while (offset < external_ids.len) : (offset += chunk_size) {
+            const chunk = external_ids[offset..@min(offset + chunk_size, external_ids.len)];
+            var sql_buf: std.ArrayList(u8) = .empty;
+            defer sql_buf.deinit(self.alloc);
+
+            if (account_id != null) {
+                try sql_buf.appendSlice(self.alloc, "SELECT DISTINCT node_id FROM node_external_ids WHERE account_id = ?1 AND external_id IN (");
+            } else {
+                try sql_buf.appendSlice(self.alloc, "SELECT DISTINCT node_id FROM node_external_ids WHERE external_id IN (");
+            }
+            const base_idx: usize = if (account_id != null) 2 else 1;
+            for (0..chunk.len) |i| {
+                if (i > 0) try sql_buf.append(self.alloc, ',');
+                var num_buf: [16]u8 = undefined;
+                const ph = std.fmt.bufPrint(&num_buf, "?{d}", .{base_idx + i}) catch unreachable;
+                try sql_buf.appendSlice(self.alloc, ph);
+            }
+            try sql_buf.appendSlice(self.alloc, ") ORDER BY node_id;");
+            try sql_buf.append(self.alloc, 0);
+
+            const stmt = try prepare(self.db, sql_buf.items[0 .. sql_buf.items.len - 1 :0]);
+            defer _ = c.sqlite3_finalize(stmt);
+            if (account_id) |acc| try bindText(stmt, 1, acc);
+            for (chunk, 0..) |eid, i| {
+                try bindText(stmt, @intCast(base_idx + i), eid);
+            }
+            while (true) {
+                const rc = c.sqlite3_step(stmt);
+                if (rc == c.SQLITE_ROW) {
+                    const raw = c.sqlite3_column_text(stmt, 0) orelse continue;
+                    const len: usize = @intCast(c.sqlite3_column_bytes(stmt, 0));
+                    const nid = raw[0..len];
+                    if (!seen.contains(nid)) {
+                        const dup = try alloc.dupe(u8, nid);
+                        errdefer alloc.free(dup);
+                        try seen.put(alloc, dup, {});
+                        try out.append(alloc, dup);
+                    }
+                } else if (rc == c.SQLITE_DONE) {
+                    break;
+                } else {
+                    return error.DatabaseError;
+                }
+            }
+        }
+        return try out.toOwnedSlice(alloc);
     }
 
     fn getNodesByIdsImpl(ptr: *anyopaque, alloc: Allocator, node_ids: []const []const u8) StoreError![]NodeRecord {
