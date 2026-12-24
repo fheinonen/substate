@@ -358,14 +358,18 @@ pub fn reconcileDriftedNodes(
             continue;
         }
 
-        // Guardrail 1: Block destructive REPLACE unless explicitly opted in.
-        if (pres.requires_replace.len > 0 and !opts.allow_replace) {
+        const is_create = (prior_state == null);
+
+        // Guardrail 1: Block destructive REPLACE (only when an existing live resource would be
+        // replaced) unless explicitly opted in. Real Terraform providers (e.g. hashicorp/aws)
+        // commonly populate `requires_replace` for ForceNew attributes even on pure CREATE
+        // (`prior_state == null`).
+        if (!is_create and pres.requires_replace.len > 0 and !opts.allow_replace) {
             summary.blocked_unsafe += 1;
             continue;
         }
 
         // Guardrail 2: Block out-of-band deleted resource recreation (CREATE) unless explicitly opted in.
-        const is_create = (prior_state == null);
         if (is_create and !opts.allow_create) {
             summary.blocked_unsafe += 1;
             continue;

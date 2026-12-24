@@ -209,6 +209,7 @@ pub const SqliteStore = struct {
         node_id: []const u8,
         account_id_opt: ?[]const u8,
         live_state_json: ?[]const u8,
+        identity_json: ?[]const u8,
     ) StoreError!void {
         {
             const del = try prepare(self.db, "DELETE FROM node_external_ids WHERE node_id = ?1;");
@@ -216,8 +217,8 @@ pub const SqliteStore = struct {
             try bindText(del, 1, node_id);
             if (c.sqlite3_step(del) != c.SQLITE_DONE) return error.DatabaseError;
         }
-        const live = live_state_json orelse return;
-        const ext_ids = try gs.extractExternalIds(self.alloc, live);
+        if (live_state_json == null and identity_json == null) return;
+        const ext_ids = try gs.extractNodeExternalIds(self.alloc, live_state_json, identity_json);
         defer {
             for (ext_ids) |s| self.alloc.free(s);
             self.alloc.free(ext_ids);
@@ -408,8 +409,8 @@ pub const SqliteStore = struct {
         try bindText(stmt, 14, node.provider_version);
 
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
-        if (node.live_state_json != null) {
-            try self.syncExternalIdsLocked(node.node_id, node.account_id, node.live_state_json);
+        if (node.live_state_json != null or node.identity_json != null) {
+            try self.syncExternalIdsLocked(node.node_id, node.account_id, node.live_state_json, node.identity_json);
         }
     }
 
@@ -464,8 +465,8 @@ pub const SqliteStore = struct {
             _ = c.sqlite3_bind_int64(stmt, 13, node.last_observed_at);
             try bindText(stmt, 14, node.provider_version);
             if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
-            if (node.live_state_json != null) {
-                try self.syncExternalIdsLocked(node.node_id, node.account_id, node.live_state_json);
+            if (node.live_state_json != null or node.identity_json != null) {
+                try self.syncExternalIdsLocked(node.node_id, node.account_id, node.live_state_json, node.identity_json);
             }
         }
 
@@ -945,7 +946,7 @@ pub const SqliteStore = struct {
             if (c.sqlite3_step(wal) != c.SQLITE_DONE) return error.DatabaseError;
         }
 
-        try self.syncExternalIdsLocked(node_id, null, new_state_json);
+        try self.syncExternalIdsLocked(node_id, null, new_state_json, identity_json);
 
         try execSimple(self.db, "COMMIT;");
     }
@@ -1085,7 +1086,7 @@ pub const SqliteStore = struct {
             if (c.sqlite3_step(del) != c.SQLITE_DONE) return error.DatabaseError;
         }
 
-        try self.syncExternalIdsLocked(node_id, null, live_state_json);
+        try self.syncExternalIdsLocked(node_id, null, live_state_json, identity_json);
 
         try execSimple(self.db, "COMMIT;");
     }
@@ -1139,7 +1140,7 @@ pub const SqliteStore = struct {
         try bindText(stmt, 6, node_id);
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
         if (c.sqlite3_changes(self.db) > 0) {
-            try self.syncExternalIdsLocked(node_id, null, live_state_json);
+            try self.syncExternalIdsLocked(node_id, null, live_state_json, identity_json);
         }
     }
 

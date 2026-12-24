@@ -654,6 +654,7 @@ pub const PostgresStore = struct {
         node_id: []const u8,
         account_id_opt: ?[]const u8,
         live_state_json: ?[]const u8,
+        identity_json: ?[]const u8,
     ) gs.StoreError!void {
         {
             const p = [_]?[]const u8{node_id};
@@ -661,8 +662,8 @@ pub const PostgresStore = struct {
             defer rdel.deinit();
             if (!rdel.isOk()) return error.DatabaseError;
         }
-        const live = live_state_json orelse return;
-        const ext_ids = try gs.extractExternalIds(alloc, live);
+        if (live_state_json == null and identity_json == null) return;
+        const ext_ids = try gs.extractNodeExternalIds(alloc, live_state_json, identity_json);
         defer {
             for (ext_ids) |s| alloc.free(s);
             alloc.free(ext_ids);
@@ -788,8 +789,8 @@ pub const PostgresStore = struct {
             pc.queryParams(upsert_node_sql, &params)) catch return error.DatabaseError;
         defer res.deinit();
         if (!res.isOk()) return error.DatabaseError;
-        if (node.live_state_json != null) {
-            try syncExternalIdsOn(alloc, pc, node.node_id, node.account_id, node.live_state_json);
+        if (node.live_state_json != null or node.identity_json != null) {
+            try syncExternalIdsOn(alloc, pc, node.node_id, node.account_id, node.live_state_json, node.identity_json);
         }
     }
 
@@ -1385,7 +1386,7 @@ pub const PostgresStore = struct {
             if (!rwal.isOk()) return error.DatabaseError;
         }
 
-        try syncExternalIdsOn(self.alloc, &pc, node_id, null, new_state_json);
+        try syncExternalIdsOn(self.alloc, &pc, node_id, null, new_state_json, identity_json);
 
         var rcom = pc.execSimple("COMMIT") catch return error.DatabaseError;
         defer rcom.deinit();
@@ -1568,7 +1569,7 @@ pub const PostgresStore = struct {
                 }
             }
 
-            syncExternalIdsOn(self.alloc, &pc, node_id, null, live_state_json) catch |err| {
+            syncExternalIdsOn(self.alloc, &pc, node_id, null, live_state_json, identity_json) catch |err| {
                 pc.rollbackQuiet();
                 return err;
             };
@@ -1629,7 +1630,7 @@ pub const PostgresStore = struct {
         defer res.deinit();
         if (!res.isOk()) return error.DatabaseError;
         if (res.rowsAffected() > 0) {
-            try syncExternalIdsOn(self.alloc, &pc, node_id, null, live_state_json);
+            try syncExternalIdsOn(self.alloc, &pc, node_id, null, live_state_json, identity_json);
         }
     }
 

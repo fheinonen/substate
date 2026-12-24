@@ -65,7 +65,9 @@ func main() {
 	}
 	defer store.Close()
 
-	cacheSec := envInt64("SUBSTATE_CACHE_TTL_SEC", 60)
+	// Default to 0 (direct O(log N) indexed Postgres lookup, zero blind window on newly created resources).
+	// Set SUBSTATE_CACHE_TTL_SEC > 0 to opt into warm-Lambda RAM fast-reject for high-volume unmanaged writes.
+	cacheSec := envInt64("SUBSTATE_CACHE_TTL_SEC", 0)
 	var cacheTTL time.Duration
 	if cacheSec > 0 {
 		cacheTTL = time.Duration(cacheSec) * time.Second

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -208,5 +209,93 @@ func TestAWSLambdaGoRuntimeSignatureCompatibility(t *testing.T) {
 	}
 	if len(resp.BatchItemFailures) != 1 || resp.BatchItemFailures[0].ItemIdentifier != "sig-corrupt" {
 		t.Fatalf("expected only sig-corrupt in BatchItemFailures, got %#v", resp.BatchItemFailures)
+	}
+}
+
+func TestEdgeCasesErrorCodePrincipalBoundaryAndAWSService(t *testing.T) {
+	st := newMemStore()
+	commitTS := time.Date(2026, 12, 20, 18, 0, 10, 0, time.UTC).Unix()
+	st.addNode(CandidateNode{
+		NodeID:         "s3/bkt-err",
+		AccountID:      "111122223333",
+		Status:         "CLEAN",
+		LastObservedAt: commitTS,
+	}, "bkt-err")
+	st.addNode(CandidateNode{
+		NodeID:         "s3/bkt-boundary",
+		AccountID:      "111122223333",
+		Status:         "CLEAN",
+		LastObservedAt: commitTS,
+	}, "bkt-boundary")
+	st.addNode(CandidateNode{
+		NodeID:         "ec2/sg-awssvc",
+		AccountID:      "111122223333",
+		Status:         "CLEAN",
+		LastObservedAt: commitTS,
+	}, "sg-0abc12345")
+
+	h := NewHandler(st, Config{
+		ObserverID:       "lambda-edge",
+		IgnorePrincipals: []string{"arn:aws:iam::111122223333:role/deploy"},
+		CacheTTL:         0,
+	})
+	h.nowFn = func() time.Time { return time.Date(2026, 12, 20, 18, 5, 0, 0, time.UTC) }
+
+	resp, err := h.HandleSQSEvent(context.Background(), events.SQSEvent{
+		Records: []events.SQSMessage{
+			// 1. Failed/denied API call (errorCode present) -> MUST NOT mark s3/bkt-err DRIFTED.
+			{MessageId: "m-err", Body: `{"source":"aws.s3","account":"111122223333","detail":{"eventTime":"2026-12-20T18:01:00Z","eventName":"PutBucketTagging","readOnly":false,"errorCode":"AccessDenied","userIdentity":{"arn":"arn:aws:iam::111122223333:user/dev"},"requestParameters":{"bucketName":"bkt-err"}}}`},
+			// 2. Principal boundary: role/deploy-admin MUST NOT be suppressed by ignore=role/deploy!
+			{MessageId: "m-boundary", Body: `{"source":"aws.s3","account":"111122223333","detail":{"eventTime":"2026-12-20T18:01:00Z","eventName":"PutBucketTagging","readOnly":false,"userIdentity":{"arn":"arn:aws:sts::111122223333:assumed-role/deploy-admin/human"},"requestParameters":{"bucketName":"bkt-boundary"}}}`},
+			// 3. AWSService event with NO userIdentity.arn -> MUST mark ec2/sg-awssvc DRIFTED!
+			{MessageId: "m-awssvc", Body: `{"source":"aws.ec2","account":"111122223333","detail":{"eventTime":"2026-12-20T18:01:00Z","eventName":"AuthorizeSecurityGroupIngress","readOnly":false,"userIdentity":{"type":"AWSService","invokedBy":"ecs.amazonaws.com"},"requestParameters":{"groupId":"sg-0abc12345"}}}`},
+		},
+	})
+	if err != nil {
+		t.Fatalf("HandleSQSEvent error: %v", err)
+	}
+	if len(resp.BatchItemFailures) != 0 {
+		t.Fatalf("expected 0 batchItemFailures, got %#v", resp.BatchItemFailures)
+	}
+	if st.nodes["s3/bkt-err"].Status != "CLEAN" {
+		t.Fatalf("expected s3/bkt-err CLEAN (errorCode skipped), got %s", st.nodes["s3/bkt-err"].Status)
+	}
+	if st.nodes["s3/bkt-boundary"].Status != "DRIFTED" {
+		t.Fatalf("expected s3/bkt-boundary DRIFTED (deploy-admin not suppressed by deploy), got %s", st.nodes["s3/bkt-boundary"].Status)
+	}
+	if st.nodes["ec2/sg-awssvc"].Status != "DRIFTED" {
+		t.Fatalf("expected ec2/sg-awssvc DRIFTED (AWSService without arn preserved), got %s", st.nodes["ec2/sg-awssvc"].Status)
+	}
+}
+
+func TestObserveIdentityContractParity(t *testing.T) {
+	raw, err := os.ReadFile("../spec/observe_identity_contract.json")
+	if err != nil {
+		t.Fatalf("read ../spec/observe_identity_contract.json: %v", err)
+	}
+	var spec struct {
+		CloudTrailSkipKeys              []string `json:"cloudtrail_skip_keys"`
+		CloudTrailIdentifierKeyPatterns []string `json:"cloudtrail_identifier_key_patterns"`
+	}
+	if err := json.Unmarshal(raw, &spec); err != nil {
+		t.Fatalf("parse contract spec: %v", err)
+	}
+
+	if len(skipKeys) != len(spec.CloudTrailSkipKeys) {
+		t.Fatalf("skipKeys count mismatch: go=%d spec=%d", len(skipKeys), len(spec.CloudTrailSkipKeys))
+	}
+	for _, k := range spec.CloudTrailSkipKeys {
+		if _, ok := skipKeys[k]; !ok {
+			t.Fatalf("skipKeys missing spec entry %q", k)
+		}
+	}
+
+	if len(identifierKeyPatterns) != len(spec.CloudTrailIdentifierKeyPatterns) {
+		t.Fatalf("identifierKeyPatterns count mismatch: go=%d spec=%d", len(identifierKeyPatterns), len(spec.CloudTrailIdentifierKeyPatterns))
+	}
+	for i, pat := range spec.CloudTrailIdentifierKeyPatterns {
+		if identifierKeyPatterns[i] != pat {
+			t.Fatalf("identifierKeyPatterns[%d] mismatch: go=%q spec=%q", i, identifierKeyPatterns[i], pat)
+		}
 	}
 }

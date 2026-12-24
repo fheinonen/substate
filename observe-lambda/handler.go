@@ -134,9 +134,12 @@ func (h *Handler) processRecord(ctx context.Context, body string, nowSec int64) 
 		return false, nil
 	}
 
-	// 3. Defense-in-depth readOnly=true drop.
+	// 3. Defense-in-depth: drop readOnly=true and failed/denied (errorCode != "") calls.
 	if det, ok := root["detail"].(map[string]any); ok {
 		if ro, ok := det["readOnly"].(bool); ok && ro {
+			return false, nil
+		}
+		if ec, ok := det["errorCode"].(string); ok && strings.TrimSpace(ec) != "" {
 			return false, nil
 		}
 	}
@@ -255,7 +258,21 @@ func iamRoleToAssumedRolePrefix(pref string) string {
 	if roleName == "" {
 		return ""
 	}
-	return pref[:iamIdx] + ":sts::" + acct + ":assumed-role/" + roleName
+	suffix := "/"
+	if strings.HasSuffix(roleName, "/") {
+		suffix = ""
+	}
+	return pref[:iamIdx] + ":sts::" + acct + ":assumed-role/" + roleName + suffix
+}
+
+func matchesPrincipalBoundary(candidate, pref string) bool {
+	if pref == "" {
+		return false
+	}
+	if strings.HasSuffix(pref, "/") {
+		return strings.HasPrefix(candidate, pref)
+	}
+	return candidate == pref || strings.HasPrefix(candidate, pref+"/")
 }
 
 func isIgnoredPrincipal(root map[string]any, ignore []string) bool {
@@ -283,10 +300,11 @@ func isIgnoredPrincipal(root map[string]any, ignore []string) bool {
 	}
 	for _, a := range arns {
 		for _, pref := range ignore {
+			pref = strings.TrimSpace(pref)
 			if pref == "" {
 				continue
 			}
-			if strings.HasPrefix(a, pref) {
+			if matchesPrincipalBoundary(a, pref) {
 				return true
 			}
 			if stsPref := iamRoleToAssumedRolePrefix(pref); stsPref != "" && strings.HasPrefix(a, stsPref) {

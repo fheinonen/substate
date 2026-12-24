@@ -201,13 +201,43 @@ pub fn parseRfc3339Unix(raw: []const u8) ?i64 {
     return days * 86400 + hour * 3600 + minute * 60 + second - tz_offset_sec;
 }
 
+fn matchesPrincipalBoundary(candidate: []const u8, pref: []const u8) bool {
+    if (pref.len == 0) return false;
+    if (pref[pref.len - 1] == '/') {
+        return std.mem.startsWith(u8, candidate, pref);
+    }
+    if (std.mem.eql(u8, candidate, pref)) return true;
+    return candidate.len > pref.len and
+        std.mem.startsWith(u8, candidate, pref) and
+        candidate[pref.len] == '/';
+}
+
 fn matchesAnyPrefix(candidate: []const u8, prefixes: []const []const u8) bool {
     for (prefixes) |raw_pref| {
         const pref = std.mem.trim(u8, raw_pref, " \t\r\n");
         if (pref.len == 0) continue;
-        if (std.mem.startsWith(u8, candidate, pref)) return true;
+        if (matchesPrincipalBoundary(candidate, pref)) return true;
+        // Also match STS assumed-role ARNs when caller configured an IAM role ARN.
+        var sts_buf: [512]u8 = undefined;
+        if (iamRoleToAssumedRolePrefixBuf(&sts_buf, pref)) |sts_pref| {
+            if (std.mem.startsWith(u8, candidate, sts_pref)) return true;
+        }
     }
     return false;
+}
+
+fn iamRoleToAssumedRolePrefixBuf(buf: []u8, prefix: []const u8) ?[]const u8 {
+    const iam_marker = ":iam::";
+    const role_marker = ":role/";
+    const iam_idx = std.mem.indexOf(u8, prefix, iam_marker) orelse return null;
+    const after_iam = prefix[iam_idx + iam_marker.len ..];
+    const role_idx = std.mem.indexOf(u8, after_iam, role_marker) orelse return null;
+    const partition_prefix = prefix[0..iam_idx];
+    const acct = after_iam[0..role_idx];
+    const role_name = after_iam[role_idx + role_marker.len ..];
+    if (acct.len == 0 or role_name.len == 0) return null;
+    const suffix = if (role_name[role_name.len - 1] == '/') "" else "/";
+    return std.fmt.bufPrint(buf, "{s}:sts::{s}:assumed-role/{s}{s}", .{ partition_prefix, acct, role_name, suffix }) catch null;
 }
 
 fn isIgnoredPrincipal(root: std.json.ObjectMap, ignore_principals: []const []const u8) bool {
@@ -302,11 +332,15 @@ pub fn ingestCloudTrailEventWithOptions(
 
     if (isIgnoredPrincipal(root, opts.ignore_principals)) return 0;
 
-    // Defense-in-depth: ignore read-only CloudTrail calls even if an EventBridge rule omitted `"readOnly":[false]`.
+    // Defense-in-depth: ignore read-only and failed/denied CloudTrail calls even if an
+    // EventBridge rule omitted `"readOnly":[false]` or `"errorCode":[{"exists":false}]`.
     if (root.get("detail")) |det| {
         if (det == .object) {
             if (det.object.get("readOnly")) |ro| {
                 if (ro == .bool and ro.bool) return 0;
+            }
+            if (det.object.get("errorCode")) |ec| {
+                if (ec == .string and ec.string.len > 0) return 0;
             }
         }
     }
@@ -2756,6 +2790,12 @@ pub fn awsTypeToEventSource(alloc: Allocator, type_name: []const u8) Allocator.E
     if (std.mem.startsWith(u8, rest, "sfn_")) {
         return try alloc.dupe(u8, "states.amazonaws.com");
     }
+    if (std.mem.startsWith(u8, rest, "opensearch_")) {
+        return try alloc.dupe(u8, "es.amazonaws.com");
+    }
+    if (std.mem.startsWith(u8, rest, "appautoscaling_")) {
+        return try alloc.dupe(u8, "application-autoscaling.amazonaws.com");
+    }
 
     const sep = std.mem.indexOfScalar(u8, rest, '_') orelse rest.len;
     const svc = rest[0..sep];
@@ -2781,8 +2821,9 @@ pub fn isGlobalEventSource(event_source: []const u8) bool {
     return false;
 }
 
-/// Converts an IAM role ARN prefix (`arn:aws:iam::<acct>:role/<name>`) into the corresponding
-/// STS assumed-role prefix (`arn:aws:sts::<acct>:assumed-role/<name>`) used in CloudTrail `userIdentity.arn`.
+/// Converts an IAM role ARN (`arn:aws:iam::<acct>:role/<name>`) into the corresponding
+/// boundary-safe STS assumed-role prefix (`arn:aws:sts::<acct>:assumed-role/<name>/`)
+/// used in CloudTrail `detail.userIdentity.arn`.
 fn iamRoleToAssumedRolePrefix(alloc: Allocator, prefix: []const u8) Allocator.Error!?[]u8 {
     const iam_marker = ":iam::";
     const role_marker = ":role/";
@@ -2793,67 +2834,107 @@ fn iamRoleToAssumedRolePrefix(alloc: Allocator, prefix: []const u8) Allocator.Er
     const acct = after_iam[0..role_idx];
     const role_name = after_iam[role_idx + role_marker.len ..];
     if (acct.len == 0 or role_name.len == 0) return null;
-    return try std.fmt.allocPrint(alloc, "{s}:sts::{s}:assumed-role/{s}", .{ partition_prefix, acct, role_name });
+    const suffix = if (role_name[role_name.len - 1] == '/') "" else "/";
+    return try std.fmt.allocPrint(alloc, "{s}:sts::{s}:assumed-role/{s}{s}", .{ partition_prefix, acct, role_name, suffix });
 }
 
-fn writeEventDetailFilterJson(
+fn collectExpandedIgnorePrefixes(
     alloc: Allocator,
+    ignore_principals: []const []const u8,
+) Allocator.Error![][]const u8 {
+    var prefixes: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (prefixes.items) |p| alloc.free(p);
+        prefixes.deinit(alloc);
+    }
+    var seen: std.StringHashMapUnmanaged(void) = .{};
+    defer seen.deinit(alloc);
+
+    for (ignore_principals) |raw_p| {
+        const p = std.mem.trim(u8, raw_p, " \r\n\t");
+        if (p.len == 0) continue;
+        if (try iamRoleToAssumedRolePrefix(alloc, p)) |sts_p| {
+            // For IAM roles, CloudTrail `userIdentity.arn` always has the assumed-role form
+            // `arn:aws:sts::<acct>:assumed-role/<role>/<session>`; trailing `/` prevents
+            // `role/deploy` from falsely suppressing `role/deploy-admin`.
+            if (!seen.contains(sts_p)) {
+                try seen.put(alloc, sts_p, {});
+                try prefixes.append(alloc, sts_p);
+            } else {
+                alloc.free(sts_p);
+            }
+            const role_with_slash = if (p[p.len - 1] == '/') try alloc.dupe(u8, p) else try std.fmt.allocPrint(alloc, "{s}/", .{p});
+            if (!seen.contains(role_with_slash)) {
+                try seen.put(alloc, role_with_slash, {});
+                try prefixes.append(alloc, role_with_slash);
+            } else {
+                alloc.free(role_with_slash);
+            }
+        } else if (!seen.contains(p)) {
+            const dup = try alloc.dupe(u8, p);
+            try seen.put(alloc, dup, {});
+            try prefixes.append(alloc, dup);
+        }
+    }
+    return try prefixes.toOwnedSlice(alloc);
+}
+
+const PrincipalFilterMode = enum {
+    none,
+    eventbridge_or,
+    esm_exclude_arn,
+    esm_missing_arn,
+};
+
+fn writeEventDetailFilterJson(
     w: anytype,
     sources: []const []const u8,
-    ignore_principals: []const []const u8,
+    ignore_prefixes: []const []const u8,
+    mode: PrincipalFilterMode,
 ) !void {
-    try w.writeAll("{\"detail-type\":[\"AWS API Call via CloudTrail\"],\"detail\":{\"readOnly\":[false],\"eventSource\":[");
+    try w.writeAll("{\"detail-type\":[\"AWS API Call via CloudTrail\"],\"detail\":{\"readOnly\":[false],\"errorCode\":[{\"exists\":false}],\"eventSource\":[");
     for (sources, 0..) |src, idx| {
         if (idx > 0) try w.writeByte(',');
         try std.json.Stringify.value(src, .{}, w);
     }
     try w.writeByte(']');
 
-    if (ignore_principals.len > 0) {
-        // Expand `arn:aws:iam::...:role/X` to also exclude `arn:aws:sts::...:assumed-role/X`
-        // on `detail.userIdentity.arn` (which is always present, avoiding false-negative drops
-        // on non-assumed IAMUser / Root events).
-        var prefixes: std.ArrayList([]const u8) = .empty;
-        defer {
-            for (prefixes.items) |p| alloc.free(p);
-            prefixes.deinit(alloc);
-        }
-        var seen: std.StringHashMapUnmanaged(void) = .{};
-        defer seen.deinit(alloc);
-
-        for (ignore_principals) |raw_p| {
-            const p = std.mem.trim(u8, raw_p, " \r\n\t");
-            if (p.len == 0) continue;
-            if (!seen.contains(p)) {
-                const dup = try alloc.dupe(u8, p);
-                try seen.put(alloc, dup, {});
-                try prefixes.append(alloc, dup);
-            }
-            if (try iamRoleToAssumedRolePrefix(alloc, p)) |sts_p| {
-                if (!seen.contains(sts_p)) {
-                    try seen.put(alloc, sts_p, {});
-                    try prefixes.append(alloc, sts_p);
-                } else {
-                    alloc.free(sts_p);
+    switch (mode) {
+        .none => {},
+        .eventbridge_or => {
+            if (ignore_prefixes.len > 0) {
+                // Match events where `userIdentity.arn` is absent (e.g., AWSService control-plane
+                // mutations) OR does not start with any ignored deployer principal prefix.
+                try w.writeAll(",\"$or\":[{\"userIdentity\":{\"arn\":[{\"exists\":false}]}},{\"userIdentity\":{\"arn\":[{\"anything-but\":{\"prefix\":[");
+                for (ignore_prefixes, 0..) |p, idx| {
+                    if (idx > 0) try w.writeByte(',');
+                    try std.json.Stringify.value(p, .{}, w);
                 }
+                try w.writeAll("]}}]}}]");
             }
-        }
-        if (prefixes.items.len > 0) {
-            try w.writeAll(",\"userIdentity\":{\"arn\":[{\"anything-but\":{\"prefix\":[");
-            for (prefixes.items, 0..) |p, idx| {
-                if (idx > 0) try w.writeByte(',');
-                try std.json.Stringify.value(p, .{}, w);
+        },
+        .esm_exclude_arn => {
+            if (ignore_prefixes.len > 0) {
+                try w.writeAll(",\"userIdentity\":{\"arn\":[{\"anything-but\":{\"prefix\":[");
+                for (ignore_prefixes, 0..) |p, idx| {
+                    if (idx > 0) try w.writeByte(',');
+                    try std.json.Stringify.value(p, .{}, w);
+                }
+                try w.writeAll("]}}]}");
             }
-            try w.writeAll("]}}]}");
-        }
+        },
+        .esm_missing_arn => {
+            try w.writeAll(",\"userIdentity\":{\"arn\":[{\"exists\":false}]}");
+        },
     }
     try w.writeAll("}}");
 }
 
 /// Generates a minimal EventBridge `event_pattern` JSON (or Lambda SQS Event Source Mapping
 /// `FilterCriteria` JSON when `opts.esm_filter == true`) containing ONLY the CloudTrail
-/// `eventSource` services present in `store`, with `"readOnly":[false]` and optional
-/// `anything-but` prefix exclusions for CI deployer principals.
+/// `eventSource` services present in `store`, with `"readOnly":[false]`,
+/// `"errorCode":[{"exists":false}]`, and optional boundary-safe `anything-but` exclusions
+/// for CI deployer principals while preserving `AWSService` events without `userIdentity.arn`.
 pub fn generateObservePatternJson(
     alloc: Allocator,
     store: gs.GraphStore,
@@ -2896,23 +2977,45 @@ pub fn generateObservePatternJson(
         }
     }.lessThan);
 
+    const ignore_prefixes = try collectExpandedIgnorePrefixes(alloc, opts.ignore_principals);
+    defer {
+        for (ignore_prefixes) |p| alloc.free(p);
+        alloc.free(ignore_prefixes);
+    }
+
     var buf: std.Io.Writer.Allocating = .init(alloc);
     errdefer buf.deinit();
     const w = &buf.writer;
 
     if (!opts.esm_filter) {
-        try writeEventDetailFilterJson(alloc, w, sources.items, opts.ignore_principals);
+        try writeEventDetailFilterJson(w, sources.items, ignore_prefixes, if (ignore_prefixes.len > 0) .eventbridge_or else .none);
     } else {
-        // AWS Lambda SQS Event Source Mapping FilterCriteria wraps the SQS message JSON under `"body"`.
+        // AWS Lambda SQS Event Source Mapping FilterCriteria wraps the SQS message JSON under `"body"`
+        // and ORs up to 5 filter patterns at the top level (Lambda ESM does not use `$or`).
         try w.writeAll("{\"Filters\":[{\"Pattern\":");
-        var inner_buf: std.Io.Writer.Allocating = .init(alloc);
-        defer inner_buf.deinit();
-        const iw = &inner_buf.writer;
-        try iw.writeAll("{\"body\":");
-        try writeEventDetailFilterJson(alloc, iw, sources.items, opts.ignore_principals);
-        try iw.writeByte('}');
-        try std.json.Stringify.value(inner_buf.written(), .{}, w);
+        {
+            var inner_buf: std.Io.Writer.Allocating = .init(alloc);
+            defer inner_buf.deinit();
+            const iw = &inner_buf.writer;
+            try iw.writeAll("{\"body\":");
+            try writeEventDetailFilterJson(iw, sources.items, ignore_prefixes, if (ignore_prefixes.len > 0) .esm_exclude_arn else .none);
+            try iw.writeByte('}');
+            try std.json.Stringify.value(inner_buf.written(), .{}, w);
+        }
         try w.writeByte('}');
+
+        if (ignore_prefixes.len > 0) {
+            // Second OR'd filter preserves AWSService control-plane events that have no `userIdentity.arn`.
+            try w.writeAll(",{\"Pattern\":");
+            var inner_buf: std.Io.Writer.Allocating = .init(alloc);
+            defer inner_buf.deinit();
+            const iw = &inner_buf.writer;
+            try iw.writeAll("{\"body\":");
+            try writeEventDetailFilterJson(iw, sources.items, &.{}, .esm_missing_arn);
+            try iw.writeByte('}');
+            try std.json.Stringify.value(inner_buf.written(), .{}, w);
+            try w.writeByte('}');
+        }
 
         if (opts.include_canary) {
             try w.writeAll(",{\"Pattern\":");
@@ -2964,7 +3067,8 @@ test "generateObservePatternJson derives minimal EventBridge & Lambda ESM filter
 
     const ignore = [_][]const u8{"arn:aws:iam::111122223333:role/substate-ci-deployer"};
 
-    // 1. Regional scope excludes iam.amazonaws.com (global us-east-1) and includes ec2 + s3 + deployer exclusion.
+    // 1. Regional scope excludes iam.amazonaws.com (global us-east-1) and includes ec2 + s3,
+    //    errorCode exists:false, $or missing-arn support, and boundary-safe trailing-slash assumed-role prefix.
     const regional = try generateObservePatternJson(alloc, store, .{
         .scope = .regional,
         .ignore_principals = &ignore,
@@ -2974,8 +3078,9 @@ test "generateObservePatternJson derives minimal EventBridge & Lambda ESM filter
     try std.testing.expect(std.mem.indexOf(u8, regional, "\"s3.amazonaws.com\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, regional, "\"iam.amazonaws.com\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, regional, "\"readOnly\":[false]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, regional, "anything-but") != null);
-    try std.testing.expect(std.mem.indexOf(u8, regional, "arn:aws:sts::111122223333:assumed-role/substate-ci-deployer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, regional, "\"errorCode\":[{\"exists\":false}]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, regional, "\"$or\":[{\"userIdentity\":{\"arn\":[{\"exists\":false}]}}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, regional, "arn:aws:sts::111122223333:assumed-role/substate-ci-deployer/") != null);
 
     // 2. Global scope includes ONLY iam.amazonaws.com.
     const global_pat = try generateObservePatternJson(alloc, store, .{ .scope = .global });
@@ -2983,7 +3088,7 @@ test "generateObservePatternJson derives minimal EventBridge & Lambda ESM filter
     try std.testing.expect(std.mem.indexOf(u8, global_pat, "\"iam.amazonaws.com\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, global_pat, "\"s3.amazonaws.com\"") == null);
 
-    // 3. Lambda SQS Event Source Mapping FilterCriteria includes canary pass-through.
+    // 3. Lambda SQS Event Source Mapping FilterCriteria includes missing-arn OR filter + canary pass-through.
     const esm = try generateObservePatternJson(alloc, store, .{
         .scope = .all,
         .ignore_principals = &ignore,
@@ -2992,5 +3097,6 @@ test "generateObservePatternJson derives minimal EventBridge & Lambda ESM filter
     });
     defer alloc.free(esm);
     try std.testing.expect(std.mem.indexOf(u8, esm, "\"Filters\":[") != null);
+    try std.testing.expect(std.mem.indexOf(u8, esm, "exists\\\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, esm, "substate.observe.canary") != null);
 }

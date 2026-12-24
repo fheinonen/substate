@@ -5,12 +5,12 @@ This stack replaces a 24/7 SQS-polling Fargate daemon with a tiny, least-privile
 ## Architecture
 
 ```text
-EventBridge (readOnly=false, managed eventSources, anything-but CI deployer)
+EventBridge (readOnly=false, errorCode absent, managed eventSources, $or missing-arn / anything-but CI deployer)
    + 15m synthetic canary ──▶ SQS (4d retention) ──▶ DLQ (14d retention, maxReceiveCount=5)
                                  │  (ESM FilterCriteria + ReportBatchItemFailures)
                                  ▼
                       ARM64 observe-lambda (128 MB, concurrency ≤ 5)
-                                 │  warm RAM fast-reject + indexed `node_external_ids`
+                                 │  indexed `node_external_ids` (opt-in warm RAM cache)
                                  ▼
                             PostgreSQL
                                  ▲
@@ -19,6 +19,8 @@ EventBridge (readOnly=false, managed eventSources, anything-but CI deployer)
    Scheduled Backup Sweep                       Separate Reconciler
    `substate observe --once`                    `substate observe --drifted-only --reconcile --once`
 ```
+
+See [`docs/OBSERVE_IDENTITY_CONTRACT.md`](../../docs/OBSERVE_IDENTITY_CONTRACT.md) and [`spec/observe_identity_contract.json`](../../spec/observe_identity_contract.json) for the canonical identity-indexing allowlist and CloudTrail filtering contract enforced across Zig and Go.
 
 ## 1. Build the ARM64 Lambda ZIP
 

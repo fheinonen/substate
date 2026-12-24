@@ -571,116 +571,188 @@ pub const GraphStore = struct {
     }
 };
 
-fn containsAsciiIgnoreCase(haystack: []const u8, needle_lower: []const u8) bool {
-    if (needle_lower.len == 0 or haystack.len < needle_lower.len) return false;
-    var i: usize = 0;
-    while (i + needle_lower.len <= haystack.len) : (i += 1) {
-        var match = true;
-        for (needle_lower, 0..) |nc, j| {
-            if (std.ascii.toLower(haystack[i + j]) != nc) {
-                match = false;
-                break;
-            }
-        }
-        if (match) return true;
+/// Scope/locator keys in Terraform/OpenTofu provider `ResourceIdentity` (`identity_json`)
+/// that identify the account/region rather than the individual resource.
+/// Canonical source of truth: `spec/observe_identity_contract.json`.
+pub const identity_excluded_keys = [_][]const u8{
+    "account_id",
+    "region",
+    "aws_region",
+    "partition",
+    "subscription_id",
+    "tenant_id",
+    "project",
+    "project_id",
+    "location",
+};
+
+/// Strict top-level primary/secondary identifier keys on `live_state_json`.
+/// Never recursed into nested blocks (tags, grant, environment, ingress/egress, vpc_config),
+/// and fail-closed against foreign keys (`vpc_id`, `owner_id`, `role_arn`) and provider computed
+/// metadata (`bucket_region`, `bucket_namespace`, `hosted_zone_id`, `instance_type`, etc.).
+/// Canonical source of truth: `spec/observe_identity_contract.json`.
+pub const state_primary_keys = [_][]const u8{
+    "id",
+    "arn",
+    "uuid",
+    "unique_id",
+    "name",
+    "fqdn",
+    "bucket",
+    "bucket_domain_name",
+    "bucket_regional_domain_name",
+    "url",
+    "queue_url",
+    "queue_arn",
+    "topic_arn",
+    "qualified_arn",
+    "invoke_arn",
+    "table_name",
+    "stream_name",
+    "stream_arn",
+    "cluster_identifier",
+    "db_instance_identifier",
+    "db_cluster_identifier",
+    "key_id",
+    "distribution_id",
+    "domain_name",
+    "secret_id",
+    "group_id",
+    "security_group_id",
+    "repository_name",
+    "repository_url",
+    "log_group_name",
+    "rule_arn",
+    "target_group_arn",
+    "load_balancer_arn",
+    "file_system_id",
+    "state_machine_arn",
+    "rest_api_id",
+    "api_id",
+    "certificate_arn",
+    "trail_arn",
+    "instance_id",
+    "allocation_id",
+    "transit_gateway_id",
+    "nat_gateway_id",
+    "internet_gateway_id",
+    "vpn_gateway_id",
+    "customer_gateway_id",
+    "route_table_id",
+    "network_acl_id",
+    "flow_log_id",
+    "launch_template_id",
+    "snapshot_id",
+    "volume_id",
+};
+
+/// Generic boolean/enum literals that must never be indexed into `node_external_ids`.
+/// Canonical source of truth: `spec/observe_identity_contract.json`.
+pub const rejected_generic_values = [_][]const u8{
+    "true",
+    "false",
+    "null",
+    "none",
+    "global",
+    "default",
+    "regional",
+    "enabled",
+    "disabled",
+    "active",
+    "available",
+    "standard",
+};
+
+fn eqlAsciiIgnoreCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ca, cb| {
+        if (std.ascii.toLower(ca) != std.ascii.toLower(cb)) return false;
+    }
+    return true;
+}
+
+fn isIdentityExcludedKey(k: []const u8) bool {
+    for (identity_excluded_keys) |ex| {
+        if (std.mem.eql(u8, k, ex)) return true;
     }
     return false;
 }
 
 pub fn isExternalIdKey(k: []const u8) bool {
-    // Skip policy/document JSON blobs and noisy metadata fields.
-    if (std.mem.eql(u8, k, "policy") or
-        std.mem.eql(u8, k, "assume_role_policy") or
-        std.mem.eql(u8, k, "redrive_policy") or
-        std.mem.eql(u8, k, "event_pattern") or
-        std.mem.eql(u8, k, "tags") or
-        std.mem.eql(u8, k, "tags_all") or
-        std.mem.eql(u8, k, "region") or
-        std.mem.eql(u8, k, "account_id")) return false;
-
-    const patterns = [_][]const u8{
-        "id",
-        "arn",
-        "bucket",
-        "name",
-        "url",
-        "key",
-        "identifier",
-        "domain",
-        "alias",
-        "cluster",
-        "queue",
-        "topic",
-        "table",
-        "function",
-        "stream",
-        "distribution",
-        "zone",
-        "secret",
-        "group",
-        "role",
-        "volume",
-        "snapshot",
-        "vpc",
-        "subnet",
-        "instance",
-        "target",
-    };
-    for (patterns) |pat| {
-        if (containsAsciiIgnoreCase(k, pat)) return true;
+    for (state_primary_keys) |allowed| {
+        if (std.mem.eql(u8, k, allowed)) return true;
     }
     return false;
 }
 
-fn collectStateExternalIds(
+fn isValidExternalIdValue(raw: []const u8) ?[]const u8 {
+    const s = std.mem.trim(u8, raw, " \r\n\t");
+    if (s.len < 4 or s.len > 256) return null;
+    if (s[0] == '{' or s[0] == '[') return null;
+    for (rejected_generic_values) |rej| {
+        if (eqlAsciiIgnoreCase(s, rej)) return null;
+    }
+    return s;
+}
+
+fn appendUniqueExternalId(
     a: Allocator,
-    val: std.json.Value,
-    depth: u8,
+    raw: []const u8,
     seen: *std.StringHashMapUnmanaged(void),
     out: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
-    if (depth > 3) return;
-    switch (val) {
-        .object => |obj| {
-            var it = obj.iterator();
-            while (it.next()) |e| {
-                const k = e.key_ptr.*;
-                if (e.value_ptr.* == .string) {
-                    const s = std.mem.trim(u8, e.value_ptr.string, " \r\n\t");
-                    if (s.len >= 4 and s.len <= 256 and s[0] != '{' and s[0] != '[' and isExternalIdKey(k)) {
-                        if (!seen.contains(s)) {
-                            try seen.put(a, s, {});
-                            try out.append(a, s);
-                        }
-                    }
-                } else if (!std.mem.eql(u8, k, "tags") and !std.mem.eql(u8, k, "tags_all")) {
-                    try collectStateExternalIds(a, e.value_ptr.*, depth + 1, seen, out);
-                }
-            }
-        },
-        .array => |arr| {
-            for (arr.items) |item| {
-                try collectStateExternalIds(a, item, depth + 1, seen, out);
-            }
-        },
-        else => {},
+    const s = isValidExternalIdValue(raw) orelse return;
+    if (!seen.contains(s)) {
+        try seen.put(a, s, {});
+        try out.append(a, s);
     }
 }
 
-/// Extracts deduplicated cloud external identifiers (id, arn, bucket, url, name, etc.)
-/// from a node's `live_state_json` for indexing in `node_external_ids`.
-pub fn extractExternalIds(alloc: Allocator, live_state_json: []const u8) Allocator.Error![][]const u8 {
+/// Extracts deduplicated cloud external identifiers for `node_external_ids` using the
+/// centralized 3-tier contract (`docs/OBSERVE_IDENTITY_CONTRACT.md` / `spec/observe_identity_contract.json`):
+/// 1. Authoritative provider `ResourceIdentity` (`identity_json`, excluding scope keys).
+/// 2. Strict top-level primary-key allowlist on `live_state_json` (fail-closed, no deep walk).
+/// 3. Value sanity bounds (4..256 chars, non-JSON, non-generic enum literals).
+pub fn extractNodeExternalIds(
+    alloc: Allocator,
+    live_state_json: ?[]const u8,
+    identity_json: ?[]const u8,
+) Allocator.Error![][]const u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
 
-    const parsed = std.json.parseFromSlice(std.json.Value, a, live_state_json, .{}) catch {
-        return try alloc.alloc([]const u8, 0);
-    };
-
     var seen: std.StringHashMapUnmanaged(void) = .{};
     var tmp: std.ArrayList([]const u8) = .empty;
-    try collectStateExternalIds(a, parsed.value, 0, &seen, &tmp);
+
+    // Tier 1: Provider-declared ResourceIdentity (`identity_json`).
+    if (identity_json) |id_raw| {
+        if (std.json.parseFromSlice(std.json.Value, a, id_raw, .{})) |parsed_id| {
+            if (parsed_id.value == .object) {
+                var it = parsed_id.value.object.iterator();
+                while (it.next()) |e| {
+                    if (isIdentityExcludedKey(e.key_ptr.*)) continue;
+                    if (e.value_ptr.* == .string) {
+                        try appendUniqueExternalId(a, e.value_ptr.string, &seen, &tmp);
+                    }
+                }
+            }
+        } else |_| {}
+    }
+
+    // Tier 2: Strict top-level primary-key allowlist on `live_state_json`.
+    if (live_state_json) |live_raw| {
+        if (std.json.parseFromSlice(std.json.Value, a, live_raw, .{})) |parsed_live| {
+            if (parsed_live.value == .object) {
+                var it = parsed_live.value.object.iterator();
+                while (it.next()) |e| {
+                    if (e.value_ptr.* == .string and isExternalIdKey(e.key_ptr.*)) {
+                        try appendUniqueExternalId(a, e.value_ptr.string, &seen, &tmp);
+                    }
+                }
+            }
+        } else |_| {}
+    }
 
     var out: std.ArrayList([]const u8) = .empty;
     errdefer {
@@ -691,4 +763,97 @@ pub fn extractExternalIds(alloc: Allocator, live_state_json: []const u8) Allocat
         try out.append(alloc, try alloc.dupe(u8, s));
     }
     return try out.toOwnedSlice(alloc);
+}
+
+/// Convenience wrapper for callers that only have `live_state_json`.
+pub fn extractExternalIds(alloc: Allocator, live_state_json: []const u8) Allocator.Error![][]const u8 {
+    return extractNodeExternalIds(alloc, live_state_json, null);
+}
+
+test "extractNodeExternalIds uses provider identity_json + strict top-level allowlist" {
+    const alloc = std.testing.allocator;
+    const sample_state =
+        \\{
+        \\  "id": "my-app-bucket",
+        \\  "bucket": "my-app-bucket",
+        \\  "arn": "arn:aws:s3:::my-app-bucket",
+        \\  "bucket_domain_name": "my-app-bucket.s3.amazonaws.com",
+        \\  "bucket_region": "eu-north-1",
+        \\  "bucket_namespace": "global",
+        \\  "hosted_zone_id": "Z3BAZG2TWCNX0D",
+        \\  "owner_id": "111122223333",
+        \\  "vpc_id": "vpc-01234567",
+        \\  "instance_type": "t4g.nano",
+        \\  "volume_type": "gp3",
+        \\  "future_aws_v7_computed_bucket_meta": "shared-v7-value",
+        \\  "grant": [{"id": "canonical-acct-id-9999"}],
+        \\  "environment": [{"variables": {"SUBSTATE_OBSERVER_ID": "lambda-sqs"}}],
+        \\  "tags": {"name": "noisy-tag-value"}
+        \\}
+    ;
+    const sample_identity =
+        \\{
+        \\  "account_id": "111122223333",
+        \\  "region": "eu-north-1",
+        \\  "custom_provider_identity_token": "prov-id-7890"
+        \\}
+    ;
+    const ids = try extractNodeExternalIds(alloc, sample_state, sample_identity);
+    defer {
+        for (ids) |s| alloc.free(s);
+        alloc.free(ids);
+    }
+
+    var found_bucket = false;
+    var found_arn = false;
+    var found_domain = false;
+    var found_prov_id = false;
+    for (ids) |s| {
+        if (std.mem.eql(u8, s, "my-app-bucket")) found_bucket = true;
+        if (std.mem.eql(u8, s, "arn:aws:s3:::my-app-bucket")) found_arn = true;
+        if (std.mem.eql(u8, s, "my-app-bucket.s3.amazonaws.com")) found_domain = true;
+        if (std.mem.eql(u8, s, "prov-id-7890")) found_prov_id = true;
+        // None of these shared/metadata/nested/scope values may ever be indexed:
+        try std.testing.expect(!std.mem.eql(u8, s, "eu-north-1"));
+        try std.testing.expect(!std.mem.eql(u8, s, "global"));
+        try std.testing.expect(!std.mem.eql(u8, s, "Z3BAZG2TWCNX0D"));
+        try std.testing.expect(!std.mem.eql(u8, s, "111122223333"));
+        try std.testing.expect(!std.mem.eql(u8, s, "vpc-01234567"));
+        try std.testing.expect(!std.mem.eql(u8, s, "t4g.nano"));
+        try std.testing.expect(!std.mem.eql(u8, s, "gp3"));
+        try std.testing.expect(!std.mem.eql(u8, s, "shared-v7-value"));
+        try std.testing.expect(!std.mem.eql(u8, s, "canonical-acct-id-9999"));
+        try std.testing.expect(!std.mem.eql(u8, s, "lambda-sqs"));
+        try std.testing.expect(!std.mem.eql(u8, s, "noisy-tag-value"));
+    }
+    try std.testing.expect(found_bucket and found_arn and found_domain and found_prov_id);
+}
+
+test "graph_store identity allowlist matches spec/observe_identity_contract.json" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, "spec/observe_identity_contract.json", alloc, .limited(1024 * 1024));
+    defer alloc.free(raw);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    const spec_id_excl = obj.get("identity_excluded_keys").?.array.items;
+    try std.testing.expectEqual(identity_excluded_keys.len, spec_id_excl.len);
+    for (identity_excluded_keys, spec_id_excl) |code_k, spec_v| {
+        try std.testing.expectEqualStrings(spec_v.string, code_k);
+    }
+
+    const spec_primary = obj.get("state_primary_keys").?.array.items;
+    try std.testing.expectEqual(state_primary_keys.len, spec_primary.len);
+    for (state_primary_keys, spec_primary) |code_k, spec_v| {
+        try std.testing.expectEqualStrings(spec_v.string, code_k);
+    }
+
+    const spec_rej = obj.get("rejected_generic_values").?.array.items;
+    try std.testing.expectEqual(rejected_generic_values.len, spec_rej.len);
+    for (rejected_generic_values, spec_rej) |code_v, spec_v| {
+        try std.testing.expectEqualStrings(spec_v.string, code_v);
+    }
 }
