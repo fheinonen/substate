@@ -59,6 +59,45 @@ type UnifiedNestedBlock struct {
 	Block    *UnifiedBlock
 }
 
+// collectSensitivePaths returns sorted dot-delimited attribute paths marked Sensitive in the
+// provider schema so the planner and CLI can mask secrets automatically.
+func collectSensitivePaths(block *UnifiedBlock) []string {
+	if block == nil {
+		return nil
+	}
+	var out []string
+	var walk func(b *UnifiedBlock, prefix string)
+	walk = func(b *UnifiedBlock, prefix string) {
+		if b == nil {
+			return
+		}
+		for name, attr := range b.Attributes {
+			p := name
+			if prefix != "" {
+				p = prefix + "." + name
+			}
+			if attr.Sensitive {
+				out = append(out, p)
+			}
+			if attr.NestedObj != nil {
+				walk(attr.NestedObj, p)
+			}
+		}
+		for name, nb := range b.Blocks {
+			p := name
+			if prefix != "" {
+				p = prefix + "." + name
+			}
+			if nb.Block != nil {
+				walk(nb.Block, p)
+			}
+		}
+	}
+	walk(block, "")
+	sort.Strings(out)
+	return out
+}
+
 func schemaFromV5(s *tfplugin5.Schema) (*UnifiedSchema, error) {
 	if s == nil || s.Block == nil {
 		return &UnifiedSchema{

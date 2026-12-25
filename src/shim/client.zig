@@ -84,6 +84,7 @@ pub const ResourcePlanResult = struct {
     alloc: Allocator,
     planned_state_json: ?[]const u8,
     requires_replace: []const []const u8,
+    sensitive_attrs: []const []const u8 = &.{},
     planned_private_b64: ?[]const u8,
     planned_identity_json: ?[]const u8,
     schema_version: i64,
@@ -94,6 +95,8 @@ pub const ResourcePlanResult = struct {
         if (self.planned_state_json) |s| self.alloc.free(s);
         for (self.requires_replace) |r| self.alloc.free(r);
         self.alloc.free(self.requires_replace);
+        for (self.sensitive_attrs) |s| self.alloc.free(s);
+        if (self.sensitive_attrs.len > 0) self.alloc.free(self.sensitive_attrs);
         if (self.planned_private_b64) |s| self.alloc.free(s);
         if (self.planned_identity_json) |s| self.alloc.free(s);
         if (self.error_message) |s| self.alloc.free(s);
@@ -599,6 +602,21 @@ pub const Client = struct {
             }
         }
 
+        var sensitive_list: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (sensitive_list.items) |s| self.alloc.free(s);
+            sensitive_list.deinit(self.alloc);
+        }
+        if (obj.get("sensitive_attrs")) |sv| {
+            if (sv == .array) {
+                for (sv.array.items) |item| {
+                    if (item == .string) {
+                        try sensitive_list.append(self.alloc, try self.alloc.dupe(u8, item.string));
+                    }
+                }
+            }
+        }
+
         const schema_ver: i64 = if (obj.get("schema_version")) |sv| switch (sv) {
             .integer => |n| n,
             else => 0,
@@ -609,6 +627,7 @@ pub const Client = struct {
             .alloc = self.alloc,
             .planned_state_json = try extractOptionalJsonField(self.alloc, obj, "planned_state"),
             .requires_replace = try replace_list.toOwnedSlice(self.alloc),
+            .sensitive_attrs = try sensitive_list.toOwnedSlice(self.alloc),
             .planned_private_b64 = try extractOptionalStringField(self.alloc, obj, "planned_private"),
             .planned_identity_json = try extractOptionalJsonField(self.alloc, obj, "planned_identity"),
             .schema_version = schema_ver,

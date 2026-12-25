@@ -169,6 +169,18 @@ pub const IdempotencyBeginResult = union(enum) {
     }
 };
 
+pub const LeaseRecord = struct {
+    node_id: []const u8,
+    run_id: []const u8,
+    fencing_token: i64,
+    expires_at: i64,
+
+    pub fn deinit(self: *LeaseRecord, alloc: Allocator) void {
+        alloc.free(self.node_id);
+        alloc.free(self.run_id);
+    }
+};
+
 pub const ObserverHeartbeatRecord = struct {
     observer_id: []const u8,
     mode: []const u8,
@@ -176,10 +188,18 @@ pub const ObserverHeartbeatRecord = struct {
     last_heartbeat_at: i64 = 0,
     last_sweep_at: i64 = 0,
     expires_at: i64 = 0,
+    /// Optional observer coverage filters (empty string = infer from `mode` / all).
+    /// E.g. `scope_provider="aws"|"azurerm"|"*"`, `scope_account="111122223333"`, `scope_region="eu-north-1"`.
+    scope_provider: []const u8 = "",
+    scope_account: []const u8 = "",
+    scope_region: []const u8 = "",
 
     pub fn deinit(self: *ObserverHeartbeatRecord, alloc: Allocator) void {
         alloc.free(self.observer_id);
         alloc.free(self.mode);
+        if (self.scope_provider.len > 0) alloc.free(self.scope_provider);
+        if (self.scope_account.len > 0) alloc.free(self.scope_account);
+        if (self.scope_region.len > 0) alloc.free(self.scope_region);
     }
 };
 
@@ -312,6 +332,7 @@ pub const GraphStore = struct {
             retention_ttl_sec: i64,
         ) StoreError!void,
         hasActiveLeases: *const fn (ptr: *anyopaque, now_sec: i64) StoreError!bool,
+        listActiveLeases: *const fn (ptr: *anyopaque, alloc: Allocator, now_sec: i64) StoreError![]LeaseRecord,
         listWalIntents: *const fn (ptr: *anyopaque, alloc: Allocator) StoreError![]WalIntentRecord,
         upsertWalIntentsBatch: *const fn (ptr: *anyopaque, intents: []const WalIntentRecord) StoreError!void,
         listIdempotencyKeys: *const fn (ptr: *anyopaque, alloc: Allocator) StoreError![]IdempotencyRecord,
@@ -324,6 +345,18 @@ pub const GraphStore = struct {
             now_sec: i64,
             last_sweep_sec: i64,
             ttl_sec: i64,
+        ) StoreError!void,
+        recordObserverHeartbeatScoped: *const fn (
+            ptr: *anyopaque,
+            observer_id: []const u8,
+            mode: []const u8,
+            sqs_enabled: bool,
+            now_sec: i64,
+            last_sweep_sec: i64,
+            ttl_sec: i64,
+            scope_provider: []const u8,
+            scope_account: []const u8,
+            scope_region: []const u8,
         ) StoreError!void,
         hasActiveObserver: *const fn (ptr: *anyopaque, now_sec: i64) StoreError!bool,
         listObserverHeartbeats: *const fn (ptr: *anyopaque, alloc: Allocator) StoreError![]ObserverHeartbeatRecord,
@@ -505,6 +538,10 @@ pub const GraphStore = struct {
         return self.vtable.hasActiveLeases(self.ptr, now_sec);
     }
 
+    pub fn listActiveLeases(self: GraphStore, alloc: Allocator, now_sec: i64) StoreError![]LeaseRecord {
+        return self.vtable.listActiveLeases(self.ptr, alloc, now_sec);
+    }
+
     pub fn listWalIntents(self: GraphStore, alloc: Allocator) StoreError![]WalIntentRecord {
         return self.vtable.listWalIntents(self.ptr, alloc);
     }
@@ -531,6 +568,21 @@ pub const GraphStore = struct {
         ttl_sec: i64,
     ) StoreError!void {
         return self.vtable.recordObserverHeartbeat(self.ptr, observer_id, mode, sqs_enabled, now_sec, last_sweep_sec, ttl_sec);
+    }
+
+    pub fn recordObserverHeartbeatScoped(
+        self: GraphStore,
+        observer_id: []const u8,
+        mode: []const u8,
+        sqs_enabled: bool,
+        now_sec: i64,
+        last_sweep_sec: i64,
+        ttl_sec: i64,
+        scope_provider: []const u8,
+        scope_account: []const u8,
+        scope_region: []const u8,
+    ) StoreError!void {
+        return self.vtable.recordObserverHeartbeatScoped(self.ptr, observer_id, mode, sqs_enabled, now_sec, last_sweep_sec, ttl_sec, scope_provider, scope_account, scope_region);
     }
 
     pub fn hasActiveObserver(self: GraphStore, now_sec: i64) StoreError!bool {

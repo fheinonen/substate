@@ -73,7 +73,10 @@ const schema_sql: [:0]const u8 =
     \\    sqs_enabled INTEGER NOT NULL DEFAULT 0,
     \\    last_heartbeat_at BIGINT NOT NULL,
     \\    last_sweep_at BIGINT NOT NULL DEFAULT 0,
-    \\    expires_at BIGINT NOT NULL
+    \\    expires_at BIGINT NOT NULL,
+    \\    scope_provider TEXT NOT NULL DEFAULT '',
+    \\    scope_account TEXT NOT NULL DEFAULT '',
+    \\    scope_region TEXT NOT NULL DEFAULT ''
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_observer_expires ON observer_heartbeats(expires_at);
     \\CREATE TABLE IF NOT EXISTS reconcile_pauses (
@@ -91,6 +94,9 @@ const schema_sql: [:0]const u8 =
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_node_ext_ids_node ON node_external_ids(node_id);
     \\ALTER TABLE nodes ADD COLUMN IF NOT EXISTS provider_version TEXT;
+    \\ALTER TABLE observer_heartbeats ADD COLUMN IF NOT EXISTS scope_provider TEXT NOT NULL DEFAULT '';
+    \\ALTER TABLE observer_heartbeats ADD COLUMN IF NOT EXISTS scope_account TEXT NOT NULL DEFAULT '';
+    \\ALTER TABLE observer_heartbeats ADD COLUMN IF NOT EXISTS scope_region TEXT NOT NULL DEFAULT '';
 ;
 
 const ParsedUrl = struct {
@@ -607,11 +613,13 @@ pub const PostgresStore = struct {
         .renewIdempotencyKey = renewIdempotencyKeyImpl,
         .completeIdempotencyKey = completeIdempotencyKeyImpl,
         .hasActiveLeases = hasActiveLeasesImpl,
+        .listActiveLeases = listActiveLeasesImpl,
         .listWalIntents = listWalIntentsImpl,
         .upsertWalIntentsBatch = upsertWalIntentsBatchImpl,
         .listIdempotencyKeys = listIdempotencyKeysImpl,
         .upsertIdempotencyKeysBatch = upsertIdempotencyKeysBatchImpl,
         .recordObserverHeartbeat = recordObserverHeartbeatImpl,
+        .recordObserverHeartbeatScoped = recordObserverHeartbeatScopedImpl,
         .hasActiveObserver = hasActiveObserverImpl,
         .listObserverHeartbeats = listObserverHeartbeatsImpl,
         .setReconcilePause = setReconcilePauseImpl,
@@ -1820,6 +1828,44 @@ pub const PostgresStore = struct {
         return res.numRows() > 0;
     }
 
+    fn listActiveLeasesImpl(ptr: *anyopaque, alloc: Allocator, now_sec: i64) gs.StoreError![]gs.LeaseRecord {
+        const self: *PostgresStore = @ptrCast(@alignCast(ptr));
+        var pc = self.acquirePooled() catch return error.DatabaseError;
+        defer pc.release();
+
+        const eff_now = self.adjustNow(now_sec);
+        var now_b: [32]u8 = undefined;
+        const p = [_]?[]const u8{fmtInt(&now_b, eff_now)};
+        var res = pc.queryParamsRetry(
+            "SELECT node_id, run_id, fencing_token, expires_at FROM leases WHERE expires_at > $1::bigint ORDER BY run_id, node_id",
+            &p,
+        ) catch return error.DatabaseError;
+        defer res.deinit();
+        if (!res.isOk()) return error.DatabaseError;
+
+        var out: std.ArrayList(gs.LeaseRecord) = .empty;
+        errdefer {
+            for (out.items) |*r| r.deinit(alloc);
+            out.deinit(alloc);
+        }
+        for (0..res.numRows()) |r| {
+            if (res.numCols() < 4) continue;
+            const nid = try alloc.dupe(u8, res.getOpt(r, 0) orelse "");
+            errdefer alloc.free(nid);
+            const rid = try alloc.dupe(u8, res.getOpt(r, 1) orelse "");
+            errdefer alloc.free(rid);
+            const fence = std.fmt.parseInt(i64, res.getOpt(r, 2) orelse "0", 10) catch 0;
+            const exp = std.fmt.parseInt(i64, res.getOpt(r, 3) orelse "0", 10) catch 0;
+            try out.append(alloc, .{
+                .node_id = nid,
+                .run_id = rid,
+                .fencing_token = fence,
+                .expires_at = exp,
+            });
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
     fn recordObserverHeartbeatImpl(
         ptr: *anyopaque,
         observer_id: []const u8,
@@ -1828,6 +1874,21 @@ pub const PostgresStore = struct {
         now_sec: i64,
         last_sweep_sec: i64,
         ttl_sec: i64,
+    ) gs.StoreError!void {
+        return recordObserverHeartbeatScopedImpl(ptr, observer_id, mode, sqs_enabled, now_sec, last_sweep_sec, ttl_sec, "", "", "");
+    }
+
+    fn recordObserverHeartbeatScopedImpl(
+        ptr: *anyopaque,
+        observer_id: []const u8,
+        mode: []const u8,
+        sqs_enabled: bool,
+        now_sec: i64,
+        last_sweep_sec: i64,
+        ttl_sec: i64,
+        scope_provider: []const u8,
+        scope_account: []const u8,
+        scope_region: []const u8,
     ) gs.StoreError!void {
         const self: *PostgresStore = @ptrCast(@alignCast(ptr));
         var pc = self.acquirePooled() catch return error.DatabaseError;
@@ -1847,16 +1908,22 @@ pub const PostgresStore = struct {
             fmtInt(&now_b, eff_now),
             fmtInt(&sweep_b, eff_sweep),
             fmtInt(&exp_b, eff_exp),
+            scope_provider,
+            scope_account,
+            scope_region,
         };
         var res = pc.queryParamsRetry(
-            "INSERT INTO observer_heartbeats(observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at) " ++
-                "VALUES($1, $2, $3::integer, $4::bigint, $5::bigint, $6::bigint) " ++
+            "INSERT INTO observer_heartbeats(observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at, scope_provider, scope_account, scope_region) " ++
+                "VALUES($1, $2, $3::integer, $4::bigint, $5::bigint, $6::bigint, $7, $8, $9) " ++
                 "ON CONFLICT(observer_id) DO UPDATE SET " ++
                 "mode = EXCLUDED.mode, " ++
                 "sqs_enabled = EXCLUDED.sqs_enabled, " ++
                 "last_heartbeat_at = CASE WHEN EXCLUDED.last_heartbeat_at > 0 THEN EXCLUDED.last_heartbeat_at ELSE observer_heartbeats.last_heartbeat_at END, " ++
                 "last_sweep_at = CASE WHEN EXCLUDED.last_sweep_at > 0 THEN EXCLUDED.last_sweep_at ELSE observer_heartbeats.last_sweep_at END, " ++
-                "expires_at = EXCLUDED.expires_at",
+                "expires_at = EXCLUDED.expires_at, " ++
+                "scope_provider = CASE WHEN EXCLUDED.scope_provider != '' THEN EXCLUDED.scope_provider ELSE observer_heartbeats.scope_provider END, " ++
+                "scope_account = CASE WHEN EXCLUDED.scope_account != '' THEN EXCLUDED.scope_account ELSE observer_heartbeats.scope_account END, " ++
+                "scope_region = CASE WHEN EXCLUDED.scope_region != '' THEN EXCLUDED.scope_region ELSE observer_heartbeats.scope_region END",
             &p,
         ) catch return error.DatabaseError;
         defer res.deinit();
@@ -1883,7 +1950,8 @@ pub const PostgresStore = struct {
         defer pc.release();
 
         var res = pc.execSimpleRetry(
-            "SELECT observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at " ++
+            "SELECT observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at, " ++
+                "COALESCE(scope_provider, ''), COALESCE(scope_account, ''), COALESCE(scope_region, '') " ++
                 "FROM observer_heartbeats ORDER BY observer_id",
         ) catch return error.DatabaseError;
         defer res.deinit();
@@ -1895,7 +1963,7 @@ pub const PostgresStore = struct {
             out.deinit(alloc);
         }
         for (0..res.numRows()) |r| {
-            if (res.numCols() < 6) continue;
+            if (res.numCols() < 9) continue;
             const obs_id = try alloc.dupe(u8, res.getOpt(r, 0) orelse "");
             errdefer alloc.free(obs_id);
             const mode_s = try alloc.dupe(u8, res.getOpt(r, 1) orelse "");
@@ -1904,6 +1972,15 @@ pub const PostgresStore = struct {
             const last_hb = std.fmt.parseInt(i64, res.getOpt(r, 3) orelse "0", 10) catch 0;
             const last_sw = std.fmt.parseInt(i64, res.getOpt(r, 4) orelse "0", 10) catch 0;
             const exp = std.fmt.parseInt(i64, res.getOpt(r, 5) orelse "0", 10) catch 0;
+            const sp_raw = res.getOpt(r, 6) orelse "";
+            const sp: []const u8 = if (sp_raw.len > 0) try alloc.dupe(u8, sp_raw) else "";
+            errdefer if (sp.len > 0) alloc.free(sp);
+            const sa_raw = res.getOpt(r, 7) orelse "";
+            const sa: []const u8 = if (sa_raw.len > 0) try alloc.dupe(u8, sa_raw) else "";
+            errdefer if (sa.len > 0) alloc.free(sa);
+            const sr_raw = res.getOpt(r, 8) orelse "";
+            const sr: []const u8 = if (sr_raw.len > 0) try alloc.dupe(u8, sr_raw) else "";
+            errdefer if (sr.len > 0) alloc.free(sr);
             try out.append(alloc, .{
                 .observer_id = obs_id,
                 .mode = mode_s,
@@ -1911,6 +1988,9 @@ pub const PostgresStore = struct {
                 .last_heartbeat_at = last_hb,
                 .last_sweep_at = last_sw,
                 .expires_at = exp,
+                .scope_provider = sp,
+                .scope_account = sa,
+                .scope_region = sr,
             });
         }
         return try out.toOwnedSlice(alloc);

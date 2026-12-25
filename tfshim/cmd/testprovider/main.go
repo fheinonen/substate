@@ -118,11 +118,12 @@ type resourceSpec struct {
 }
 
 type attrDef struct {
-	name     string
-	ty       tftypes.Type
-	required bool
-	optional bool
-	computed bool
+	name      string
+	ty        tftypes.Type
+	required  bool
+	optional  bool
+	computed  bool
+	sensitive bool
 }
 
 var supportedResources = map[string]resourceSpec{
@@ -138,6 +139,7 @@ var supportedResources = map[string]resourceSpec{
 			{name: "bucket", ty: tftypes.String, required: true},
 			{name: "region", ty: tftypes.String, optional: true, computed: true},
 			{name: "bucket_domain_name", ty: tftypes.String, computed: true},
+			{name: "secret_token", ty: tftypes.String, optional: true, sensitive: true},
 			{name: "tags", ty: tftypes.Map{ElementType: tftypes.String}, optional: true},
 		},
 	},
@@ -809,11 +811,12 @@ func v6Attrs(defs []attrDef) []*tfprotov6.SchemaAttribute {
 	out := make([]*tfprotov6.SchemaAttribute, 0, len(defs))
 	for _, a := range defs {
 		out = append(out, &tfprotov6.SchemaAttribute{
-			Name:     a.name,
-			Type:     a.ty,
-			Required: a.required,
-			Optional: a.optional,
-			Computed: a.computed,
+			Name:      a.name,
+			Type:      a.ty,
+			Required:  a.required,
+			Optional:  a.optional,
+			Computed:  a.computed,
+			Sensitive: a.sensitive,
 		})
 	}
 	return out
@@ -1147,11 +1150,12 @@ func v5Attrs(defs []attrDef) []*tfprotov5.SchemaAttribute {
 	out := make([]*tfprotov5.SchemaAttribute, 0, len(defs))
 	for _, a := range defs {
 		out = append(out, &tfprotov5.SchemaAttribute{
-			Name:     a.name,
-			Type:     a.ty,
-			Required: a.required,
-			Optional: a.optional,
-			Computed: a.computed,
+			Name:      a.name,
+			Type:      a.ty,
+			Required:  a.required,
+			Optional:  a.optional,
+			Computed:  a.computed,
+			Sensitive: a.sensitive,
 		})
 	}
 	return out

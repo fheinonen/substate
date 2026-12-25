@@ -109,7 +109,15 @@ type irDocument struct {
 	Imports   []irImport            `json:"imports,omitempty"`
 	Removed   []irRemoved           `json:"removed,omitempty"`
 	Checks    []irCheck             `json:"checks,omitempty"`
+	Outputs   []irOutput            `json:"outputs,omitempty"`
 	NeedsData []string              `json:"needs_data,omitempty"`
+}
+
+type irOutput struct {
+	Name        string `json:"name"`
+	Value       any    `json:"value"`
+	Sensitive   bool   `json:"sensitive,omitempty"`
+	Description string `json:"description,omitempty"`
 }
 
 type irProvider struct {
@@ -170,6 +178,7 @@ type hclCompiler struct {
 	imports             []irImport
 	removed             []irRemoved
 	checks              []irCheck
+	outputs             []irOutput
 }
 
 type parsedModule struct {
@@ -358,6 +367,10 @@ func CompileHCLDir(params CompileHCLParams) ([]byte, int, error) {
 	}
 	sort.Strings(needsDataSlice)
 
+	sort.Slice(c.outputs, func(i, j int) bool {
+		return c.outputs[i].Name < c.outputs[j].Name
+	})
+
 	doc := irDocument{
 		IRVersion: 1,
 		Providers: irProviders,
@@ -366,6 +379,7 @@ func CompileHCLDir(params CompileHCLParams) ([]byte, int, error) {
 		Imports:   c.imports,
 		Removed:   c.removed,
 		Checks:    c.checks,
+		Outputs:   c.outputs,
 		NeedsData: needsDataSlice,
 	}
 	if doc.Nodes == nil {
@@ -948,7 +962,8 @@ func (c *hclCompiler) compileModule(
 		return nil, nil, fmt.Errorf("module %q: %w", modAddrPrefix, err)
 	}
 
-	// 5. Evaluate module `output` blocks so parent modules can reference `module.<name>.<out>`.
+	// 5. Evaluate module `output` blocks so parent modules can reference `module.<name>.<out>`,
+	//    and emit root module outputs into Graph IR `outputs` for `substate output`.
 	outMap := make(map[string]cty.Value, len(pm.outputs))
 	for _, ob := range pm.outputs {
 		oname := ob.Labels[0]
@@ -977,9 +992,36 @@ func (c *hclCompiler) compileModule(
 			Functions: fns,
 		}
 		injectRefProxies(octx, inventories, []hcl.Expression{valAttr.Expr}, c.dataStates)
+		if modAddrPrefix == "" {
+			irVal, err := c.evalAttrExpr("output."+oname, valAttr.Expr, octx, inventories, "")
+			if err != nil {
+				if len(c.needsData) > 0 {
+					continue
+				}
+				return nil, nil, fmt.Errorf("output %q: %w", oname, err)
+			}
+			isSens := false
+			if sa, hasSens := oc.Attributes["sensitive"]; hasSens {
+				if sv, sd := sa.Expr.Value(octx); !sd.HasErrors() && sv.Type() == cty.Bool && !sv.IsNull() {
+					isSens = sv.True()
+				}
+			}
+			desc := ""
+			if da, hasDesc := oc.Attributes["description"]; hasDesc {
+				if dv, dd := da.Expr.Value(octx); !dd.HasErrors() && dv.Type() == cty.String && !dv.IsNull() {
+					desc = dv.AsString()
+				}
+			}
+			c.outputs = append(c.outputs, irOutput{
+				Name:        oname,
+				Value:       irVal,
+				Sensitive:   isSens,
+				Description: desc,
+			})
+		}
 		ov, diags := valAttr.Expr.Value(octx)
 		if diags.HasErrors() {
-			if len(c.needsData) > 0 {
+			if len(c.needsData) > 0 || modAddrPrefix == "" {
 				continue
 			}
 			return nil, nil, fmt.Errorf("module %q output %q: %s", modAddrPrefix, oname, diags.Error())

@@ -720,6 +720,7 @@ type ResourcePlanParams struct {
 type ResourcePlanResult struct {
 	PlannedState    any          `json:"planned_state"`
 	RequiresReplace []string     `json:"requires_replace,omitempty"`
+	SensitiveAttrs  []string     `json:"sensitive_attrs,omitempty"`
 	PlannedPrivate  string       `json:"planned_private,omitempty"`
 	PlannedIdentity any          `json:"planned_identity,omitempty"`
 	SchemaVersion   int64        `json:"schema_version"`
@@ -736,6 +737,7 @@ func (p *ProviderPool) ResourcePlan(ctx context.Context, params ResourcePlanPara
 	if !ok {
 		return nil, fmt.Errorf("unknown resource type %q in provider %q", params.TypeName, params.ProviderKey)
 	}
+	sensitivePaths := collectSensitivePaths(schema.Block)
 	proposed := params.ProposedNewState
 	if !params.HasProposed && proposed == nil {
 		proposed = ComputeProposedNewState(params.PriorState, params.Config, schema)
@@ -795,6 +797,7 @@ func (p *ProviderPool) ResourcePlan(ctx context.Context, params ResourcePlanPara
 		return &ResourcePlanResult{
 			PlannedState:    planned,
 			RequiresReplace: replacePaths,
+			SensitiveAttrs:  sensitivePaths,
 			PlannedPrivate:  encodeBase64(resp.PlannedPrivate),
 			PlannedIdentity: plannedID,
 			SchemaVersion:   schema.Version,
@@ -833,6 +836,7 @@ func (p *ProviderPool) ResourcePlan(ctx context.Context, params ResourcePlanPara
 	return &ResourcePlanResult{
 		PlannedState:    planned,
 		RequiresReplace: replacePaths,
+		SensitiveAttrs:  sensitivePaths,
 		PlannedPrivate:  encodeBase64(resp.PlannedPrivate),
 		PlannedIdentity: plannedID,
 		SchemaVersion:   schema.Version,

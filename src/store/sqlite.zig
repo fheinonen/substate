@@ -90,7 +90,10 @@ pub const SCHEMA_SQL: [:0]const u8 =
     \\    sqs_enabled INTEGER NOT NULL DEFAULT 0,
     \\    last_heartbeat_at INTEGER NOT NULL,
     \\    last_sweep_at INTEGER NOT NULL DEFAULT 0,
-    \\    expires_at INTEGER NOT NULL
+    \\    expires_at INTEGER NOT NULL,
+    \\    scope_provider TEXT NOT NULL DEFAULT '',
+    \\    scope_account TEXT NOT NULL DEFAULT '',
+    \\    scope_region TEXT NOT NULL DEFAULT ''
     \\);
     \\CREATE INDEX IF NOT EXISTS idx_observer_expires ON observer_heartbeats(expires_at);
     \\CREATE TABLE IF NOT EXISTS reconcile_pauses (
@@ -133,9 +136,18 @@ pub const SqliteStore = struct {
         errdefer _ = c.sqlite3_close(db);
 
         try execSimple(db, SCHEMA_SQL);
-        // Checked migration for pre-existing SQLite databases created before provider_version tracking.
+        // Checked migrations for pre-existing SQLite databases.
         if (!(try hasColumn(db, "nodes", "provider_version"))) {
             try execSimple(db, "ALTER TABLE nodes ADD COLUMN provider_version TEXT;");
+        }
+        if (!(try hasColumn(db, "observer_heartbeats", "scope_provider"))) {
+            try execSimple(db, "ALTER TABLE observer_heartbeats ADD COLUMN scope_provider TEXT NOT NULL DEFAULT '';");
+        }
+        if (!(try hasColumn(db, "observer_heartbeats", "scope_account"))) {
+            try execSimple(db, "ALTER TABLE observer_heartbeats ADD COLUMN scope_account TEXT NOT NULL DEFAULT '';");
+        }
+        if (!(try hasColumn(db, "observer_heartbeats", "scope_region"))) {
+            try execSimple(db, "ALTER TABLE observer_heartbeats ADD COLUMN scope_region TEXT NOT NULL DEFAULT '';");
         }
 
         const self = try alloc.create(SqliteStore);
@@ -179,11 +191,13 @@ pub const SqliteStore = struct {
         .renewIdempotencyKey = renewIdempotencyKeyImpl,
         .completeIdempotencyKey = completeIdempotencyKeyImpl,
         .hasActiveLeases = hasActiveLeasesImpl,
+        .listActiveLeases = listActiveLeasesImpl,
         .listWalIntents = listWalIntentsImpl,
         .upsertWalIntentsBatch = upsertWalIntentsBatchImpl,
         .listIdempotencyKeys = listIdempotencyKeysImpl,
         .upsertIdempotencyKeysBatch = upsertIdempotencyKeysBatchImpl,
         .recordObserverHeartbeat = recordObserverHeartbeatImpl,
+        .recordObserverHeartbeatScoped = recordObserverHeartbeatScopedImpl,
         .hasActiveObserver = hasActiveObserverImpl,
         .listObserverHeartbeats = listObserverHeartbeatsImpl,
         .setReconcilePause = setReconcilePauseImpl,
@@ -1294,6 +1308,43 @@ pub const SqliteStore = struct {
         return error.DatabaseError;
     }
 
+    fn listActiveLeasesImpl(ptr: *anyopaque, alloc: Allocator, now_sec: i64) StoreError![]gs.LeaseRecord {
+        const self = fromPtr(ptr);
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+
+        const stmt = try prepare(
+            self.db,
+            "SELECT node_id, run_id, fencing_token, expires_at FROM leases WHERE expires_at > ?1 ORDER BY run_id, node_id;",
+        );
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_int64(stmt, 1, now_sec);
+
+        var out: std.ArrayList(gs.LeaseRecord) = .empty;
+        errdefer {
+            for (out.items) |*r| r.deinit(alloc);
+            out.deinit(alloc);
+        }
+        while (true) {
+            const rc = c.sqlite3_step(stmt);
+            if (rc == c.SQLITE_DONE) break;
+            if (rc != c.SQLITE_ROW) return error.DatabaseError;
+            const nid = try colText(alloc, stmt, 0);
+            errdefer alloc.free(nid);
+            const rid = try colText(alloc, stmt, 1);
+            errdefer alloc.free(rid);
+            const fence = c.sqlite3_column_int64(stmt, 2);
+            const exp = c.sqlite3_column_int64(stmt, 3);
+            try out.append(alloc, .{
+                .node_id = nid,
+                .run_id = rid,
+                .fencing_token = fence,
+                .expires_at = exp,
+            });
+        }
+        return try out.toOwnedSlice(alloc);
+    }
+
     fn recordObserverHeartbeatImpl(
         ptr: *anyopaque,
         observer_id: []const u8,
@@ -1303,6 +1354,21 @@ pub const SqliteStore = struct {
         last_sweep_sec: i64,
         ttl_sec: i64,
     ) StoreError!void {
+        return recordObserverHeartbeatScopedImpl(ptr, observer_id, mode, sqs_enabled, now_sec, last_sweep_sec, ttl_sec, "", "", "");
+    }
+
+    fn recordObserverHeartbeatScopedImpl(
+        ptr: *anyopaque,
+        observer_id: []const u8,
+        mode: []const u8,
+        sqs_enabled: bool,
+        now_sec: i64,
+        last_sweep_sec: i64,
+        ttl_sec: i64,
+        scope_provider: []const u8,
+        scope_account: []const u8,
+        scope_region: []const u8,
+    ) StoreError!void {
         const self = fromPtr(ptr);
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
@@ -1310,14 +1376,17 @@ pub const SqliteStore = struct {
         const expires_at: i64 = if (ttl_sec > 0) now_sec + ttl_sec else 0;
         const stmt = try prepare(
             self.db,
-            "INSERT INTO observer_heartbeats(observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at) " ++
-                "VALUES(?1, ?2, ?3, ?4, ?5, ?6) " ++
+            "INSERT INTO observer_heartbeats(observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at, scope_provider, scope_account, scope_region) " ++
+                "VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) " ++
                 "ON CONFLICT(observer_id) DO UPDATE SET " ++
                 "mode = excluded.mode, " ++
                 "sqs_enabled = excluded.sqs_enabled, " ++
                 "last_heartbeat_at = CASE WHEN excluded.last_heartbeat_at > 0 THEN excluded.last_heartbeat_at ELSE observer_heartbeats.last_heartbeat_at END, " ++
                 "last_sweep_at = CASE WHEN excluded.last_sweep_at > 0 THEN excluded.last_sweep_at ELSE observer_heartbeats.last_sweep_at END, " ++
-                "expires_at = excluded.expires_at;",
+                "expires_at = excluded.expires_at, " ++
+                "scope_provider = CASE WHEN excluded.scope_provider != '' THEN excluded.scope_provider ELSE observer_heartbeats.scope_provider END, " ++
+                "scope_account = CASE WHEN excluded.scope_account != '' THEN excluded.scope_account ELSE observer_heartbeats.scope_account END, " ++
+                "scope_region = CASE WHEN excluded.scope_region != '' THEN excluded.scope_region ELSE observer_heartbeats.scope_region END;",
         );
         defer _ = c.sqlite3_finalize(stmt);
         try bindText(stmt, 1, observer_id);
@@ -1326,6 +1395,9 @@ pub const SqliteStore = struct {
         _ = c.sqlite3_bind_int64(stmt, 4, now_sec);
         _ = c.sqlite3_bind_int64(stmt, 5, last_sweep_sec);
         _ = c.sqlite3_bind_int64(stmt, 6, expires_at);
+        try bindText(stmt, 7, scope_provider);
+        try bindText(stmt, 8, scope_account);
+        try bindText(stmt, 9, scope_region);
         if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.DatabaseError;
     }
 
@@ -1350,7 +1422,8 @@ pub const SqliteStore = struct {
 
         const stmt = try prepare(
             self.db,
-            "SELECT observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at " ++
+            "SELECT observer_id, mode, sqs_enabled, last_heartbeat_at, last_sweep_at, expires_at, " ++
+                "COALESCE(scope_provider, ''), COALESCE(scope_account, ''), COALESCE(scope_region, '') " ++
                 "FROM observer_heartbeats ORDER BY observer_id;",
         );
         defer _ = c.sqlite3_finalize(stmt);
@@ -1372,6 +1445,12 @@ pub const SqliteStore = struct {
             const last_hb = c.sqlite3_column_int64(stmt, 3);
             const last_sw = c.sqlite3_column_int64(stmt, 4);
             const exp = c.sqlite3_column_int64(stmt, 5);
+            const sp = try colText(alloc, stmt, 6);
+            errdefer if (sp.len > 0) alloc.free(sp);
+            const sa = try colText(alloc, stmt, 7);
+            errdefer if (sa.len > 0) alloc.free(sa);
+            const sr = try colText(alloc, stmt, 8);
+            errdefer if (sr.len > 0) alloc.free(sr);
             try out.append(alloc, .{
                 .observer_id = obs_id,
                 .mode = mode_s,
@@ -1379,6 +1458,9 @@ pub const SqliteStore = struct {
                 .last_heartbeat_at = last_hb,
                 .last_sweep_at = last_sw,
                 .expires_at = exp,
+                .scope_provider = sp,
+                .scope_account = sa,
+                .scope_region = sr,
             });
         }
         return try out.toOwnedSlice(alloc);

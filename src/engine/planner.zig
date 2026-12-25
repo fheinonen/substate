@@ -114,6 +114,7 @@ pub const PlannedNode = struct {
     planned_private_b64: ?[]const u8 = null,
     planned_identity_json: ?[]const u8 = null,
     requires_replace: []const []const u8 = &.{},
+    sensitive_attrs: []const []const u8 = &.{},
     /// SHA-256 fingerprint of this node's persisted DB state observed during `planGraph`,
     /// verified post-lease inside `applyPlan` to eliminate plan->lease TOCTOU races.
     expected_state_hash: ?[32]u8 = null,
@@ -133,6 +134,8 @@ pub const PlannedNode = struct {
         if (self.planned_identity_json) |s| alloc.free(s);
         for (self.requires_replace) |r| alloc.free(r);
         if (self.requires_replace.len > 0) alloc.free(self.requires_replace);
+        for (self.sensitive_attrs) |s| alloc.free(s);
+        if (self.sensitive_attrs.len > 0) alloc.free(self.sensitive_attrs);
     }
 };
 
@@ -503,25 +506,29 @@ pub const ProviderManager = struct {
     }
 };
 
-pub const DEFAULT_MAX_AGE_SEC: i64 = 3600; // 1 hour
+pub const DEFAULT_MAX_AGE_SEC: i64 = 3600; // 1 hour (when polling sweeper is active)
+pub const DEFAULT_EVENT_MAX_AGE_SEC: i64 = 86400; // 24 hours (when event-only observer like observe-lambda is active)
 pub const DEFAULT_DEP_MAX_AGE_SEC: i64 = 300; // 5 minutes
+pub const DEFAULT_PLAN_PARALLELISM: usize = 8;
 
 pub const PlanOptions = struct {
     shadow_mode: bool = false,
     force_refresh: bool = false,
-    /// Safe default `.auto`: refreshes tracked nodes live unless an active `substate observe`
-    /// heartbeat is present in GraphStore, and refreshes transitive upstream dependencies of
-    /// changed/deleted nodes when their `last_observed_at` exceeds `dep_max_age_sec`.
-    /// Set `.deps` (`--refresh-mode deps`) to refresh only changed nodes + their upstream
-    /// dependency cone, `.cached` (`--no-refresh`) to trust cached state, or `.always` (`--refresh`)
-    /// to force full refresh.
+    /// Safe default `.auto`: refreshes tracked nodes live unless an active observer heartbeat
+    /// covers the node's `(provider, account, region)` in GraphStore, and refreshes transitive
+    /// upstream dependencies of changed/deleted nodes when their `last_observed_at` exceeds
+    /// `dep_max_age_sec`. Set `.deps` (`--refresh-mode deps`) to refresh only changed nodes +
+    /// their upstream dependency cone, `.cached` (`--no-refresh`) to trust cached state, or
+    /// `.always` (`--refresh`) to force full refresh.
     refresh_mode: RefreshMode = .auto,
     refresh_dirty: bool = true,
     destroy_all: bool = false,
-    /// Staleness fail-safe in seconds for the whole fleet (default: 3600 = 1h; 0 = disabled).
-    /// Clean nodes whose `last_observed_at` is older than `max_age_sec` are refreshed
-    /// automatically via `resource.read` even when an observer heartbeat is active.
+    /// Staleness fail-safe in seconds for the whole fleet (default: 3600 = 1h for polling
+    /// sweepers, 86400 = 24h for event-only observers like `observe-lambda`; 0 = disabled).
     max_age_sec: i64 = DEFAULT_MAX_AGE_SEC,
+    /// True when the caller explicitly set `--max-age` on the CLI, disabling the automatic
+    /// 24h relaxation for event-only observers.
+    max_age_explicit: bool = false,
     /// Staleness ceiling in seconds for transitive upstream dependencies of changed/deleted nodes
     /// in `.auto` mode (default: 300 = 5m; 0 = disabled). When an active observer has not
     /// background-refreshed an upstream dependency within `dep_max_age_sec` (e.g. event-only
@@ -532,8 +539,89 @@ pub const PlanOptions = struct {
     /// `.impure` (default) always re-runs unobservable external/script/HTTP/local data sources
     /// while fast-path caching observable cloud data sources.
     data_refresh: DataRefreshMode = .impure,
+    /// Optional `--target` node IDs or prefixes; limits mutations/refreshes to matched nodes
+    /// plus their transitive upstream dependencies.
+    targets: []const []const u8 = &.{},
+    /// Optional `--replace` node IDs; forces REPLACE on matching resources (respecting lifecycle).
+    replace_targets: []const []const u8 = &.{},
+    /// Max concurrent worker threads per DAG wave when 2+ nodes require provider RPCs (1 = sequential).
+    parallelism: usize = DEFAULT_PLAN_PARALLELISM,
     policy: BlastRadiusPolicy = .{},
 };
+
+pub const NodeObserverCoverage = struct {
+    covered: bool = false,
+    event_only: bool = false,
+};
+
+/// Extracts the provider prefix before the first `_` in a Terraform resource/data type
+/// (e.g., `"aws_s3_bucket"` -> `"aws"`, `"azurerm_storage_account"` -> `"azurerm"`,
+/// `"cloudflare_record"` -> `"cloudflare"`).
+pub fn providerPrefixForType(type_name: []const u8) []const u8 {
+    if (std.mem.indexOfScalar(u8, type_name, '_')) |idx| {
+        if (idx > 0) return type_name[0..idx];
+    }
+    return type_name;
+}
+
+/// Determines whether a node is covered by at least one active observer heartbeat in `active_hbs`,
+/// respecting optional `(scope_provider, scope_account, scope_region)` filters and inferring
+/// cloud coverage from `mode` (`"sqs"` -> AWS, `"azure_queue"` -> Azure, `"poll"`/`last_sweep_at > 0` -> all).
+pub fn evaluateObserverCoverage(
+    spec: *const ir_mod.NodeSpec,
+    active_hbs: []const gs.ObserverHeartbeatRecord,
+) NodeObserverCoverage {
+    const prov_prefix = providerPrefixForType(spec.type_name);
+    var covered = false;
+    var has_sweeper = false;
+    var has_event = false;
+
+    for (active_hbs) |hb| {
+        if (hb.scope_account.len > 0 and !std.mem.eql(u8, hb.scope_account, spec.account_id)) continue;
+        if (hb.scope_region.len > 0 and !std.mem.eql(u8, hb.scope_region, spec.region)) continue;
+
+        const prov_ok = if (hb.scope_provider.len > 0) blk: {
+            if (std.mem.eql(u8, hb.scope_provider, "*")) break :blk true;
+            break :blk std.mem.eql(u8, hb.scope_provider, prov_prefix);
+        } else blk: {
+            if (hb.last_sweep_at > 0 or std.mem.eql(u8, hb.mode, "poll") or std.mem.eql(u8, hb.mode, "hybrid")) {
+                break :blk true;
+            }
+            if (std.mem.eql(u8, hb.mode, "sqs")) {
+                break :blk std.mem.eql(u8, prov_prefix, "aws");
+            }
+            if (std.mem.eql(u8, hb.mode, "azure_queue") or std.mem.eql(u8, hb.mode, "azure")) {
+                break :blk std.mem.eql(u8, prov_prefix, "azurerm") or std.mem.eql(u8, prov_prefix, "azapi");
+            }
+            break :blk true;
+        };
+        if (!prov_ok) continue;
+
+        covered = true;
+        if (hb.last_sweep_at > 0) has_sweeper = true;
+        if (hb.sqs_enabled) has_event = true;
+    }
+
+    return .{
+        .covered = covered,
+        .event_only = covered and has_event and !has_sweeper,
+    };
+}
+
+/// Matches `--target` patterns: exact node ID match, module/prefix match ending with `.`,
+/// or resource/module address prefix bounded by `.` or `[` (e.g. `module.net` or `aws_subnet.pub`).
+pub fn matchesTargetPattern(node_id: []const u8, pattern: []const u8) bool {
+    if (pattern.len == 0) return false;
+    if (std.mem.eql(u8, node_id, pattern)) return true;
+    if (std.mem.endsWith(u8, pattern, ".")) {
+        return std.mem.startsWith(u8, node_id, pattern);
+    }
+    if (std.mem.startsWith(u8, node_id, pattern) and node_id.len > pattern.len) {
+        const next_ch = node_id[pattern.len];
+        return next_ch == '.' or next_ch == '[';
+    }
+    return false;
+}
 
 /// Returns true for impure / unobservable data sources (arbitrary scripts, HTTP calls, local files,
 /// DNS lookups, etc.) that cannot be observed via CloudTrail/EventBridge and therefore must be
@@ -549,11 +637,727 @@ pub fn isImpureDataSource(type_name: []const u8) bool {
     return false;
 }
 
+const NodePlanOutcome = struct {
+    node_id: []const u8,
+    account_id: []const u8,
+    planned_item: PlannedNode,
+    eval_state_json: ?[]const u8 = null,
+    mark_dirty_upstream: bool = false,
+    add_dirty_id: bool = false,
+    refreshed: usize = 0,
+    dep_refreshed: usize = 0,
+    bump_clean_ts: bool = false,
+    ephemeral_handle: ?hcl_runtime.OpenEphemeralHandle = null,
+
+    fn deinit(self: *NodePlanOutcome, alloc: Allocator) void {
+        self.planned_item.deinit(alloc);
+        if (self.eval_state_json) |es| alloc.free(es);
+        if (self.ephemeral_handle) |eh| {
+            alloc.free(eh.provider_key);
+            alloc.free(eh.type_name);
+            if (eh.private_b64) |pb| alloc.free(pb);
+        }
+    }
+};
+
+const WavePlanContext = struct {
+    alloc: Allocator,
+    graph_ir: *const ir_mod.GraphIR,
+    providers: ?*ProviderManager,
+    opts: PlanOptions,
+    plan_now_sec: i64,
+    effective_refresh_mode: RefreshMode,
+    active_hbs: []const gs.ObserverHeartbeatRecord,
+    ir_map: *const std.StringHashMapUnmanaged(*const ir_mod.NodeSpec),
+    stored_map: *const std.StringHashMapUnmanaged(*const gs.NodeRecord),
+    imports_map: *const std.StringHashMapUnmanaged(*const ir_mod.ImportSpec),
+    incoming_edges: *const std.StringHashMapUnmanaged(std.ArrayList(*const ir_mod.EdgeSpec)),
+    eval_states: *const std.StringHashMapUnmanaged([]const u8),
+    dirty_upstream: *const std.StringHashMapUnmanaged(void),
+    upstream_of_change: *const std.StringHashMapUnmanaged(void),
+    has_targets: bool,
+    target_cone: *const std.StringHashMapUnmanaged(void),
+    replace_set: *const std.StringHashMapUnmanaged(void),
+};
+
+fn nodeEffectiveForceRefresh(ctx: *const WavePlanContext, spec: *const ir_mod.NodeSpec, cov: NodeObserverCoverage) bool {
+    _ = spec;
+    return ctx.opts.force_refresh or switch (ctx.effective_refresh_mode) {
+        .always => true,
+        .cached, .deps => false,
+        .auto => ctx.providers != null and !cov.covered,
+    };
+}
+
+fn nodeEffectiveMaxAge(ctx: *const WavePlanContext, cov: NodeObserverCoverage) i64 {
+    if (cov.event_only and !ctx.opts.max_age_explicit and ctx.opts.max_age_sec == DEFAULT_MAX_AGE_SEC) {
+        return DEFAULT_EVENT_MAX_AGE_SEC;
+    }
+    return ctx.opts.max_age_sec;
+}
+
+fn nodeNeedsProviderRpc(ctx: *const WavePlanContext, nid: []const u8) bool {
+    if (ctx.providers == null) return false;
+    if (ctx.has_targets and !ctx.target_cone.contains(nid)) return false;
+    const spec = ctx.ir_map.get(nid) orelse return false;
+    if (spec.kind == .ephemeral) return true;
+    const stored = ctx.stored_map.get(nid);
+    const cov = evaluateObserverCoverage(spec, ctx.active_hbs);
+    const node_force = nodeEffectiveForceRefresh(ctx, spec, cov);
+    if (node_force or ctx.opts.shadow_mode) return true;
+    if (stored == null or stored.?.live_state_json == null or stored.?.status != .CLEAN) return true;
+    if (ctx.replace_set.contains(nid)) return true;
+
+    if (ctx.incoming_edges.get(nid)) |elist| {
+        for (elist.items) |e| {
+            if (ctx.dirty_upstream.contains(e.from_node_id)) return true;
+        }
+    }
+    for (spec.lifecycle.replace_triggered_by) |trig_id| {
+        if (ctx.dirty_upstream.contains(trig_id)) return true;
+    }
+    if (spec.lifecycle.preconditions.len > 0) return true;
+    if (ctx.imports_map.contains(nid) and stored.?.live_state_json == null) return true;
+
+    const eff_max_age = nodeEffectiveMaxAge(ctx, cov);
+    if (ctx.effective_refresh_mode != .deps and eff_max_age > 0 and
+        (stored.?.last_observed_at <= 0 or (ctx.plan_now_sec - stored.?.last_observed_at) > eff_max_age))
+    {
+        return true;
+    }
+    if (ctx.upstream_of_change.contains(nid)) {
+        const dep_stale = switch (ctx.effective_refresh_mode) {
+            .always, .cached => false,
+            .deps => true,
+            .auto => ctx.opts.dep_max_age_sec > 0 and
+                (stored.?.last_observed_at <= 0 or (ctx.plan_now_sec - stored.?.last_observed_at) > ctx.opts.dep_max_age_sec),
+        };
+        if (dep_stale) return true;
+    }
+    if (spec.kind == .data) {
+        const policy_refresh = switch (ctx.opts.data_refresh) {
+            .all => true,
+            .cached => false,
+            .impure => isImpureDataSource(spec.type_name),
+        };
+        if (policy_refresh) return true;
+    }
+    const desired_pv = resolveDesiredProviderVersion(ctx.graph_ir, spec.provider_key);
+    if (desired_pv) |dv| {
+        const pv_same = if (stored.?.provider_version) |pv| std.mem.eql(u8, pv, dv) else false;
+        if (!pv_same) return true;
+    }
+    const cfg_same = if (stored.?.desired_config_json) |pc|
+        std.mem.eql(u8, pc, spec.config_json) or ir_mod.jsonEqual(ctx.alloc, pc, spec.config_json)
+    else
+        false;
+    return !cfg_same;
+}
+
+fn planSingleNode(ctx: *const WavePlanContext, nid: []const u8) !NodePlanOutcome {
+    const alloc = ctx.alloc;
+    const spec = ctx.ir_map.get(nid).?;
+    const stored = ctx.stored_map.get(nid);
+    const desired_prov_ver = resolveDesiredProviderVersion(ctx.graph_ir, spec.provider_key);
+
+    // If `--target` is active and this node is outside the target cone, fast-path it as local NOOP.
+    if (ctx.has_targets and !ctx.target_cone.contains(nid)) {
+        const live_opt: ?[]const u8 = if (stored) |st| st.live_state_json else null;
+        const eval_copy: ?[]const u8 = if (live_opt) |ls| try alloc.dupe(u8, ls) else null;
+        errdefer if (eval_copy) |ec| alloc.free(ec);
+        return .{
+            .node_id = spec.id,
+            .account_id = spec.account_id,
+            .eval_state_json = eval_copy,
+            .planned_item = .{
+                .node_id = try alloc.dupe(u8, spec.id),
+                .account_id = try alloc.dupe(u8, spec.account_id),
+                .region = try alloc.dupe(u8, spec.region),
+                .provider_key = try alloc.dupe(u8, spec.provider_key),
+                .provider_version = if (desired_prov_ver) |dv| try alloc.dupe(u8, dv) else null,
+                .type_name = try alloc.dupe(u8, spec.type_name),
+                .kind = spec.kind,
+                .action = if (spec.kind == .data) .DATA_READ else .NOOP,
+                .data_status = if (spec.kind == .data) .cached else .none,
+                .create_before_destroy = spec.lifecycle.create_before_destroy,
+                .schema_version = if (stored) |st| st.schema_version else 0,
+                .prior_state_json = if (live_opt) |ls| try alloc.dupe(u8, ls) else null,
+                .raw_config_json = try alloc.dupe(u8, spec.config_json),
+                .planned_state_json = if (live_opt) |ls| try alloc.dupe(u8, ls) else null,
+                .expected_state_hash = computeNodeStateHash(stored),
+            },
+        };
+    }
+
+    // O(in_degree) check if any upstream dependency is dirty/mutating.
+    var has_dirty_dep = false;
+    if (ctx.incoming_edges.get(nid)) |elist| {
+        for (elist.items) |e| {
+            if (ctx.dirty_upstream.contains(e.from_node_id)) {
+                has_dirty_dep = true;
+                break;
+            }
+        }
+    }
+
+    // Ephemeral resources: open in memory, populate `eval_states`, close on defer,
+    // and NEVER persist to GraphStore.
+    if (spec.kind == .ephemeral) {
+        const rcfg = try hcl_runtime.resolveConfigFull(alloc, spec.config_json, ctx.eval_states, ctx.providers);
+        errdefer alloc.free(rcfg);
+        var eval_json: []const u8 = undefined;
+        var eph_handle: ?hcl_runtime.OpenEphemeralHandle = null;
+        errdefer if (eph_handle) |eh| {
+            alloc.free(eh.provider_key);
+            alloc.free(eh.type_name);
+            if (eh.private_b64) |pb| alloc.free(pb);
+        };
+
+        if (ctx.providers) |pm| {
+            if (ir_mod.containsUnknown(alloc, rcfg)) {
+                eval_json = try alloc.dupe(u8, "{\"$unknown\":true}");
+            } else {
+                _ = try pm.ensureOpen(spec.provider_key);
+                var eres = try pm.client.ephemeralOpen(.{
+                    .provider_key = spec.provider_key,
+                    .type_name = spec.type_name,
+                    .config_json = rcfg,
+                });
+                defer eres.deinit();
+                if (eres.has_error_diag) return error.ProviderDiagnosticError;
+                eph_handle = .{
+                    .provider_key = try alloc.dupe(u8, spec.provider_key),
+                    .type_name = try alloc.dupe(u8, spec.type_name),
+                    .private_b64 = if (eres.private_b64) |pb| try alloc.dupe(u8, pb) else null,
+                };
+                eval_json = try alloc.dupe(u8, eres.result_json);
+            }
+        } else {
+            eval_json = try alloc.dupe(u8, "{}");
+        }
+        errdefer alloc.free(eval_json);
+
+        return .{
+            .node_id = spec.id,
+            .account_id = spec.account_id,
+            .eval_state_json = eval_json,
+            .ephemeral_handle = eph_handle,
+            .planned_item = .{
+                .node_id = try alloc.dupe(u8, spec.id),
+                .account_id = try alloc.dupe(u8, spec.account_id),
+                .region = try alloc.dupe(u8, spec.region),
+                .provider_key = try alloc.dupe(u8, spec.provider_key),
+                .type_name = try alloc.dupe(u8, spec.type_name),
+                .kind = .ephemeral,
+                .action = .EPHEMERAL_OPEN,
+                .raw_config_json = try alloc.dupe(u8, spec.config_json),
+                .resolved_config_json = rcfg,
+                .planned_state_json = null, // never expose ephemeral secret in plan state
+            },
+        };
+    }
+
+    // Scoped observer coverage & per-node freshness checks.
+    const cov = evaluateObserverCoverage(spec, ctx.active_hbs);
+    const node_force_refresh = nodeEffectiveForceRefresh(ctx, spec, cov);
+    const eff_max_age_sec = nodeEffectiveMaxAge(ctx, cov);
+
+    const config_unchanged = if (stored) |st|
+        if (st.desired_config_json) |prev_cfg|
+            std.mem.eql(u8, prev_cfg, spec.config_json) or ir_mod.jsonEqual(alloc, prev_cfg, spec.config_json)
+        else
+            false
+    else
+        false;
+
+    const provider_version_unchanged = if (desired_prov_ver) |dv|
+        if (stored) |st|
+            if (st.provider_version) |pv| std.mem.eql(u8, pv, dv) else false
+        else
+            false
+    else
+        true;
+
+    const is_stale = ctx.effective_refresh_mode != .deps and eff_max_age_sec > 0 and stored != null and
+        (stored.?.last_observed_at <= 0 or (ctx.plan_now_sec - stored.?.last_observed_at) > eff_max_age_sec);
+
+    const in_dep_cone = ctx.upstream_of_change.contains(nid);
+    const is_dep_stale = in_dep_cone and stored != null and stored.?.live_state_json != null and switch (ctx.effective_refresh_mode) {
+        .always, .cached => false,
+        .deps => true,
+        .auto => ctx.opts.dep_max_age_sec > 0 and
+            (stored.?.last_observed_at <= 0 or (ctx.plan_now_sec - stored.?.last_observed_at) > ctx.opts.dep_max_age_sec),
+    };
+
+    var refreshed: usize = 0;
+    var dep_refreshed: usize = 0;
+    var bump_clean_ts = false;
+
+    if (spec.kind == .data) {
+        const policy_refresh = switch (ctx.opts.data_refresh) {
+            .all => true,
+            .cached => false,
+            .impure => isImpureDataSource(spec.type_name),
+        };
+        const base_needs_read = node_force_refresh or ctx.opts.shadow_mode or policy_refresh or
+            stored == null or stored.?.live_state_json == null or stored.?.status != .CLEAN or
+            !config_unchanged or !provider_version_unchanged or is_stale or has_dirty_dep;
+        const needs_read = base_needs_read or is_dep_stale;
+
+        var data_state: ?[]const u8 = null;
+        errdefer if (data_state) |ds| alloc.free(ds);
+        var resolved_data_cfg: ?[]const u8 = null;
+        errdefer if (resolved_data_cfg) |rc| alloc.free(rc);
+        var deferred_data = false;
+        var data_status: DataReadStatus = .cached;
+        var eval_json: ?[]const u8 = null;
+        errdefer if (eval_json) |ej| alloc.free(ej);
+        var mark_dirty = false;
+
+        if (ctx.providers) |pm| {
+            if (needs_read) {
+                const rcfg = try hcl_runtime.resolveConfigFull(alloc, spec.config_json, ctx.eval_states, ctx.providers);
+                resolved_data_cfg = rcfg;
+                if (ir_mod.containsUnknown(alloc, rcfg)) {
+                    deferred_data = true;
+                    data_status = .deferred;
+                    eval_json = try alloc.dupe(u8, "{\"$unknown\":true}");
+                    mark_dirty = true;
+                } else {
+                    _ = try pm.ensureOpen(spec.provider_key);
+                    var dres = try pm.client.dataRead(.{
+                        .provider_key = spec.provider_key,
+                        .type_name = spec.type_name,
+                        .config_json = rcfg,
+                    });
+                    defer dres.deinit();
+                    if (dres.has_error_diag) return error.ProviderDiagnosticError;
+                    data_state = try alloc.dupe(u8, dres.state_json);
+                    refreshed += 1;
+                    if (is_dep_stale and !base_needs_read) dep_refreshed += 1;
+
+                    const output_changed = stored == null or stored.?.live_state_json == null or
+                        !ir_mod.jsonEqual(alloc, stored.?.live_state_json.?, data_state.?);
+                    if (output_changed) {
+                        data_status = .changed;
+                        mark_dirty = true;
+                    } else {
+                        data_status = .unchanged;
+                        if (!ctx.opts.shadow_mode and stored != null and stored.?.status == .CLEAN) {
+                            bump_clean_ts = true;
+                        }
+                    }
+                    eval_json = try alloc.dupe(u8, data_state.?);
+                }
+            } else {
+                data_status = .cached;
+                data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
+                eval_json = try alloc.dupe(u8, data_state.?);
+            }
+        } else if (stored != null and stored.?.live_state_json != null) {
+            data_status = .cached;
+            data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
+            eval_json = try alloc.dupe(u8, data_state.?);
+        } else {
+            data_status = .cached;
+            data_state = try alloc.dupe(u8, "{}");
+            eval_json = try alloc.dupe(u8, "{}");
+        }
+
+        // Evaluate data source preconditions & postconditions.
+        for (spec.lifecycle.preconditions) |cond| {
+            if (try hcl_runtime.evalCondition(alloc, cond, ctx.eval_states, null, ctx.providers) == .failed) {
+                std.log.warn("precondition failed on {s}: {s}", .{ nid, cond.error_message });
+                return error.PreconditionFailed;
+            }
+        }
+        if (data_state) |ds| {
+            for (spec.lifecycle.postconditions) |cond| {
+                if (try hcl_runtime.evalCondition(alloc, cond, ctx.eval_states, ds, ctx.providers) == .failed) {
+                    std.log.warn("postcondition failed on {s}: {s}", .{ nid, cond.error_message });
+                    return error.PostconditionFailed;
+                }
+            }
+        }
+
+        return .{
+            .node_id = spec.id,
+            .account_id = spec.account_id,
+            .eval_state_json = eval_json,
+            .mark_dirty_upstream = mark_dirty,
+            .refreshed = refreshed,
+            .dep_refreshed = dep_refreshed,
+            .bump_clean_ts = bump_clean_ts,
+            .planned_item = .{
+                .node_id = try alloc.dupe(u8, spec.id),
+                .account_id = try alloc.dupe(u8, spec.account_id),
+                .region = try alloc.dupe(u8, spec.region),
+                .provider_key = try alloc.dupe(u8, spec.provider_key),
+                .provider_version = if (desired_prov_ver) |dv| try alloc.dupe(u8, dv) else null,
+                .type_name = try alloc.dupe(u8, spec.type_name),
+                .kind = .data,
+                .action = .DATA_READ,
+                .deferred_data = deferred_data,
+                .data_status = data_status,
+                .raw_config_json = try alloc.dupe(u8, spec.config_json),
+                .resolved_config_json = resolved_data_cfg,
+                .planned_state_json = data_state,
+                .expected_state_hash = computeNodeStateHash(stored),
+            },
+        };
+    }
+
+    // Check `lifecycle.replace_triggered_by` and CLI `--replace` triggers.
+    var force_replace_trigger = false;
+    var replace_from_cli = false;
+    if (ctx.replace_set.contains(nid)) {
+        force_replace_trigger = true;
+        replace_from_cli = true;
+    } else {
+        for (spec.lifecycle.replace_triggered_by) |trig_id| {
+            if (ctx.dirty_upstream.contains(trig_id)) {
+                force_replace_trigger = true;
+                break;
+            }
+        }
+    }
+
+    const has_pending_import = ctx.imports_map.contains(nid) and (stored == null or stored.?.live_state_json == null);
+    const has_preconditions = spec.lifecycle.preconditions.len > 0;
+
+    const is_clean_local = !node_force_refresh and !ctx.opts.shadow_mode and !has_dirty_dep and !is_stale and
+        !is_dep_stale and !force_replace_trigger and !has_pending_import and !has_preconditions and
+        provider_version_unchanged and
+        stored != null and stored.?.status == .CLEAN and stored.?.live_state_json != null and config_unchanged;
+
+    if (is_clean_local) {
+        const live = stored.?.live_state_json.?;
+        return .{
+            .node_id = spec.id,
+            .account_id = spec.account_id,
+            .eval_state_json = try alloc.dupe(u8, live),
+            .planned_item = .{
+                .node_id = try alloc.dupe(u8, spec.id),
+                .account_id = try alloc.dupe(u8, spec.account_id),
+                .region = try alloc.dupe(u8, spec.region),
+                .provider_key = try alloc.dupe(u8, spec.provider_key),
+                .provider_version = if (desired_prov_ver) |dv| try alloc.dupe(u8, dv) else null,
+                .type_name = try alloc.dupe(u8, spec.type_name),
+                .kind = .resource,
+                .action = .NOOP,
+                .create_before_destroy = spec.lifecycle.create_before_destroy,
+                .schema_version = stored.?.schema_version,
+                .prior_state_json = try alloc.dupe(u8, live),
+                .raw_config_json = try alloc.dupe(u8, spec.config_json),
+                .planned_state_json = try alloc.dupe(u8, live),
+                .expected_state_hash = computeNodeStateHash(stored),
+            },
+        };
+    }
+
+    // Evaluate `lifecycle.preconditions` before mutating/planning.
+    for (spec.lifecycle.preconditions) |cond| {
+        if (try hcl_runtime.evalCondition(alloc, cond, ctx.eval_states, null, ctx.providers) == .failed) {
+            std.log.warn("precondition failed on {s}: {s}", .{ nid, cond.error_message });
+            return error.PreconditionFailed;
+        }
+    }
+
+    // Slow/dirty path: refresh (or import) + plan via tfshim.
+    var prior_state: ?[]const u8 = if (stored) |st|
+        if (st.live_state_json) |ls| try alloc.dupe(u8, ls) else null
+    else
+        null;
+    errdefer if (prior_state) |s| alloc.free(s);
+
+    var prior_private: ?[]const u8 = if (stored) |st|
+        if (st.private_state_blob) |pb| try alloc.dupe(u8, pb) else null
+    else
+        null;
+    errdefer if (prior_private) |s| alloc.free(s);
+
+    var prior_identity: ?[]const u8 = if (stored) |st|
+        if (st.identity_json) |ij| try alloc.dupe(u8, ij) else null
+    else
+        null;
+    errdefer if (prior_identity) |s| alloc.free(s);
+
+    var drifted = (stored != null and stored.?.status == .DRIFTED);
+    var imported = false;
+    var remote_changed_live = false;
+
+    // Resolve config references + deferred `$hcl_expr` (injecting per-resource region if needed).
+    const base_resolved = try hcl_runtime.resolveConfigFull(alloc, spec.config_json, ctx.eval_states, ctx.providers);
+    defer alloc.free(base_resolved);
+    const region_resolved = try injectRegionIfNeeded(alloc, base_resolved, spec.region);
+    defer alloc.free(region_resolved);
+
+    // Handle `import` block when resource is not yet in state: read existing live cloud object.
+    if (prior_state == null and ctx.providers != null) {
+        if (ctx.imports_map.get(nid)) |imp| {
+            const pm = ctx.providers.?;
+            const imp_pk = imp.provider_key orelse spec.provider_key;
+            _ = try pm.ensureOpen(imp_pk);
+            const seed_json = try buildImportSeedJson(alloc, imp.id, region_resolved);
+            defer alloc.free(seed_json);
+            var rres = try pm.client.resourceRead(.{
+                .provider_key = imp_pk,
+                .type_name = spec.type_name,
+                .current_state_json = seed_json,
+            });
+            defer rres.deinit();
+            if (rres.has_error_diag) return error.ProviderDiagnosticError;
+            if (rres.new_state_json) |ns| {
+                prior_state = try alloc.dupe(u8, ns);
+                if (rres.private_b64) |np| prior_private = try alloc.dupe(u8, np);
+                if (rres.new_identity_json) |ni| prior_identity = try alloc.dupe(u8, ni);
+                imported = true;
+                refreshed += 1;
+            }
+        }
+    }
+
+    // Refresh live state when requested.
+    const base_should_refresh = ctx.opts.shadow_mode or node_force_refresh or is_stale or !provider_version_unchanged or
+        (ctx.opts.refresh_dirty and (drifted or !config_unchanged or (stored != null and stored.?.status == .RECONCILE_NEEDED)));
+    const should_refresh = !imported and prior_state != null and ctx.providers != null and
+        (base_should_refresh or is_dep_stale);
+
+    if (should_refresh) {
+        const pm = ctx.providers.?;
+        _ = try pm.ensureOpen(spec.provider_key);
+        var rres = try pm.client.resourceRead(.{
+            .provider_key = spec.provider_key,
+            .type_name = spec.type_name,
+            .current_state_json = prior_state.?,
+            .private_b64 = prior_private,
+            .current_identity_json = prior_identity,
+        });
+        defer rres.deinit();
+        if (rres.has_error_diag) return error.ProviderDiagnosticError;
+        refreshed += 1;
+        if (is_dep_stale and !base_should_refresh) dep_refreshed += 1;
+
+        const remote_changed = if (rres.new_state_json) |ns|
+            !ir_mod.jsonEqual(alloc, prior_state.?, ns)
+        else
+            true;
+
+        if (remote_changed) {
+            drifted = true;
+            remote_changed_live = true;
+        } else if (!ctx.opts.shadow_mode and stored != null and stored.?.status == .CLEAN) {
+            bump_clean_ts = true;
+        }
+        alloc.free(prior_state.?);
+        prior_state = null;
+        prior_state = if (rres.new_state_json) |ns| try alloc.dupe(u8, ns) else null;
+
+        if (rres.private_b64) |np| {
+            if (prior_private) |old| {
+                alloc.free(old);
+                prior_private = null;
+            }
+            prior_private = try alloc.dupe(u8, np);
+        }
+        if (rres.new_identity_json) |ni| {
+            if (prior_identity) |old| {
+                alloc.free(old);
+                prior_identity = null;
+            }
+            prior_identity = try alloc.dupe(u8, ni);
+        }
+    }
+
+    // Apply `lifecycle.ignore_changes` over `prior_state` before planning.
+    const resolved_cfg = if (prior_state != null and spec.lifecycle.ignore_changes.len > 0)
+        try ir_mod.applyIgnoreChanges(alloc, region_resolved, prior_state.?, spec.lifecycle.ignore_changes)
+    else
+        try alloc.dupe(u8, region_resolved);
+    errdefer alloc.free(resolved_cfg);
+
+    var action: PlanAction = .NOOP;
+    var planned_state: ?[]const u8 = null;
+    errdefer if (planned_state) |s| alloc.free(s);
+    var planned_priv: ?[]const u8 = null;
+    errdefer if (planned_priv) |s| alloc.free(s);
+    var planned_id: ?[]const u8 = null;
+    errdefer if (planned_id) |s| alloc.free(s);
+    var requires_replace: []const []const u8 = &.{};
+    errdefer {
+        for (requires_replace) |r| alloc.free(r);
+        if (requires_replace.len > 0) alloc.free(requires_replace);
+    }
+    var sensitive_attrs: []const []const u8 = &.{};
+    errdefer {
+        for (sensitive_attrs) |s| alloc.free(s);
+        if (sensitive_attrs.len > 0) alloc.free(sensitive_attrs);
+    }
+    var schema_ver: i64 = if (stored) |st| st.schema_version else 0;
+
+    if (ctx.providers) |pm| {
+        _ = try pm.ensureOpen(spec.provider_key);
+        var pres = try pm.client.resourcePlan(.{
+            .provider_key = spec.provider_key,
+            .type_name = spec.type_name,
+            .prior_state_json = prior_state,
+            .config_json = resolved_cfg,
+            .prior_private_b64 = prior_private,
+            .prior_identity_json = prior_identity,
+        });
+        defer pres.deinit();
+        if (pres.has_error_diag) return error.ProviderDiagnosticError;
+
+        schema_ver = pres.schema_version;
+        planned_state = if (pres.planned_state_json) |ps| try alloc.dupe(u8, ps) else null;
+        planned_priv = if (pres.planned_private_b64) |pp| try alloc.dupe(u8, pp) else if (prior_private) |pp| try alloc.dupe(u8, pp) else null;
+        planned_id = if (pres.planned_identity_json) |pi| try alloc.dupe(u8, pi) else if (prior_identity) |pi| try alloc.dupe(u8, pi) else null;
+
+        if (pres.requires_replace.len > 0) {
+            const rr = try alloc.alloc([]const u8, pres.requires_replace.len);
+            for (pres.requires_replace, 0..) |attr, i| rr[i] = try alloc.dupe(u8, attr);
+            requires_replace = rr;
+        }
+        if (pres.sensitive_attrs.len > 0) {
+            const sa = try alloc.alloc([]const u8, pres.sensitive_attrs.len);
+            for (pres.sensitive_attrs, 0..) |attr, i| sa[i] = try alloc.dupe(u8, attr);
+            sensitive_attrs = sa;
+        }
+
+        if (prior_state == null) {
+            action = .CREATE;
+        } else if (requires_replace.len > 0 or force_replace_trigger) {
+            action = .REPLACE;
+            if (requires_replace.len == 0 and force_replace_trigger) {
+                const rr = try alloc.alloc([]const u8, 1);
+                rr[0] = try alloc.dupe(u8, if (replace_from_cli) "cli.--replace" else "lifecycle.replace_triggered_by");
+                requires_replace = rr;
+            }
+            var create_pres = try pm.client.resourcePlan(.{
+                .provider_key = spec.provider_key,
+                .type_name = spec.type_name,
+                .prior_state_json = null,
+                .config_json = resolved_cfg,
+                .prior_private_b64 = null,
+                .prior_identity_json = null,
+            });
+            defer create_pres.deinit();
+            if (!create_pres.has_error_diag and create_pres.planned_state_json != null) {
+                if (planned_state) |old_ps| {
+                    alloc.free(old_ps);
+                    planned_state = null;
+                }
+                planned_state = try alloc.dupe(u8, create_pres.planned_state_json.?);
+            }
+            if (prior_private) |pp| {
+                if (planned_priv) |old_pp| {
+                    alloc.free(old_pp);
+                    planned_priv = null;
+                }
+                planned_priv = try alloc.dupe(u8, pp);
+            }
+            if (prior_identity) |pi| {
+                if (planned_id) |old_pi| {
+                    alloc.free(old_pi);
+                    planned_id = null;
+                }
+                planned_id = try alloc.dupe(u8, pi);
+            }
+        } else if (planned_state) |ps| {
+            if (!ir_mod.jsonEqual(alloc, prior_state.?, ps) or ir_mod.containsUnknown(alloc, ps)) {
+                action = .UPDATE;
+            } else {
+                action = .NOOP;
+                drifted = false;
+            }
+        }
+    } else {
+        planned_state = try alloc.dupe(u8, resolved_cfg);
+        if (prior_state == null) {
+            action = .CREATE;
+        } else if (force_replace_trigger) {
+            action = .REPLACE;
+            if (requires_replace.len == 0) {
+                const rr = try alloc.alloc([]const u8, 1);
+                rr[0] = try alloc.dupe(u8, if (replace_from_cli) "cli.--replace" else "lifecycle.replace_triggered_by");
+                requires_replace = rr;
+            }
+        } else if (!config_unchanged or drifted) {
+            action = .UPDATE;
+        }
+    }
+
+    if (prior_private) |pp| {
+        alloc.free(pp);
+        prior_private = null;
+    }
+    if (prior_identity) |pi| {
+        alloc.free(pi);
+        prior_identity = null;
+    }
+
+    // Enforce `lifecycle.prevent_destroy` on REPLACE.
+    if (action == .REPLACE and spec.lifecycle.prevent_destroy) {
+        std.log.warn("lifecycle.prevent_destroy blocked REPLACE on {s}", .{nid});
+        return error.PreventDestroyViolation;
+    }
+
+    // Evaluate `lifecycle.postconditions` when planned_state is known.
+    var eval_json: ?[]const u8 = null;
+    errdefer if (eval_json) |ej| alloc.free(ej);
+    if (planned_state) |ps| {
+        if (!ir_mod.containsUnknown(alloc, ps)) {
+            for (spec.lifecycle.postconditions) |cond| {
+                if (try hcl_runtime.evalCondition(alloc, cond, ctx.eval_states, ps, ctx.providers) == .failed) {
+                    std.log.warn("postcondition failed on {s}: {s}", .{ nid, cond.error_message });
+                    return error.PostconditionFailed;
+                }
+            }
+        }
+        eval_json = try alloc.dupe(u8, ps);
+    }
+
+    return .{
+        .node_id = spec.id,
+        .account_id = spec.account_id,
+        .eval_state_json = eval_json,
+        .mark_dirty_upstream = action.isMutation() or remote_changed_live,
+        .add_dirty_id = action.isMutation(),
+        .refreshed = refreshed,
+        .dep_refreshed = dep_refreshed,
+        .bump_clean_ts = bump_clean_ts,
+        .planned_item = .{
+            .node_id = try alloc.dupe(u8, spec.id),
+            .account_id = try alloc.dupe(u8, spec.account_id),
+            .region = try alloc.dupe(u8, spec.region),
+            .provider_key = try alloc.dupe(u8, spec.provider_key),
+            .provider_version = if (desired_prov_ver) |dv| try alloc.dupe(u8, dv) else null,
+            .type_name = try alloc.dupe(u8, spec.type_name),
+            .kind = .resource,
+            .action = action,
+            .drifted = drifted,
+            .create_before_destroy = spec.lifecycle.create_before_destroy,
+            .imported = imported,
+            .schema_version = schema_ver,
+            .prior_state_json = prior_state,
+            .raw_config_json = try alloc.dupe(u8, spec.config_json),
+            .resolved_config_json = resolved_cfg,
+            .planned_state_json = planned_state,
+            .planned_private_b64 = planned_priv,
+            .planned_identity_json = planned_id,
+            .requires_replace = requires_replace,
+            .sensitive_attrs = sensitive_attrs,
+            .expected_state_hash = computeNodeStateHash(stored),
+        },
+    };
+}
+
 /// Computes a topological DAG plan comparing the desired Graph IR against live state in `store`.
 /// By default (`.auto`), clean unchanged nodes use the 0 ms local fast path ONLY when an active
-/// `substate observe` heartbeat is present in `store`; upstream dependencies of changed/deleted
-/// nodes are refreshed automatically whenever their `last_observed_at` exceeds `dep_max_age_sec`.
-/// Without an active observer, `.auto` fails safe and refreshes tracked resources live.
+/// observer heartbeat in `store` covers that node's `(provider, account, region)`; upstream
+/// dependencies of changed/deleted nodes are refreshed automatically whenever their
+/// `last_observed_at` exceeds `dep_max_age_sec`. Independent nodes within each DAG wave are
+/// refreshed/planned concurrently up to `opts.parallelism`.
 pub fn planGraph(
     alloc: Allocator,
     io: Io,
@@ -564,7 +1368,23 @@ pub fn planGraph(
 ) !GraphPlan {
     const start_ns = Io.Clock.awake.now(io).nanoseconds;
     const plan_now_sec: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
-    const observer_active = try store.hasActiveObserver(plan_now_sec);
+
+    // Load active observer heartbeats for per-node (provider, account, region) coverage gating.
+    const all_hbs = try store.listObserverHeartbeats(alloc);
+    defer {
+        for (all_hbs) |*hb| hb.deinit(alloc);
+        alloc.free(all_hbs);
+    }
+    var active_hbs_list: std.ArrayList(gs.ObserverHeartbeatRecord) = .empty;
+    defer active_hbs_list.deinit(alloc);
+    for (all_hbs) |hb| {
+        if (hb.expires_at > plan_now_sec) {
+            try active_hbs_list.append(alloc, hb);
+        }
+    }
+    const active_hbs = active_hbs_list.items;
+    const observer_active = active_hbs.len > 0;
+
     const effective_refresh_mode: RefreshMode = if (opts.force_refresh) .always else opts.refresh_mode;
     const effective_force_refresh = opts.force_refresh or switch (opts.refresh_mode) {
         .always => true,
@@ -709,7 +1529,7 @@ pub fn planGraph(
         }
     }
 
-    // 3. Build topological order for IR nodes in O((V + E) log V).
+    // 3. Build parallel DAG waves for IR nodes in O((V + E) log V).
     var ir_ids: std.ArrayList([]const u8) = .empty;
     defer ir_ids.deinit(alloc);
     try ir_ids.ensureTotalCapacity(alloc, graph_ir.nodes.len);
@@ -722,8 +1542,11 @@ pub fn planGraph(
         dag_edges.appendAssumeCapacity(.{ .from = e.from_node_id, .to = e.to_node_id });
     }
 
-    const sorted_ids = try dag.topoSort(alloc, ir_ids.items, dag_edges.items);
-    defer alloc.free(sorted_ids);
+    const waves = try dag.computeWaves(alloc, ir_ids.items, dag_edges.items);
+    defer {
+        for (waves) |w| alloc.free(w);
+        alloc.free(waves);
+    }
 
     // Track opened ephemeral resources in-memory and always close them when planGraph exits.
     var open_ephemerals: std.ArrayList(hcl_runtime.OpenEphemeralHandle) = .empty;
@@ -765,12 +1588,61 @@ pub fn planGraph(
         alloc.free(se);
     };
 
+    // Index `--replace` targets.
+    var replace_set: std.StringHashMapUnmanaged(void) = .{};
+    defer replace_set.deinit(alloc);
+    for (opts.replace_targets) |rt| {
+        try replace_set.put(alloc, rt, {});
+    }
+
+    // Compute `--target` cone (matched nodes + transitive upstream dependencies).
+    const has_targets = opts.targets.len > 0;
+    var target_cone: std.StringHashMapUnmanaged(void) = .{};
+    defer target_cone.deinit(alloc);
+    if (has_targets) {
+        var tq: std.ArrayList([]const u8) = .empty;
+        defer tq.deinit(alloc);
+        for (graph_ir.nodes) |n| {
+            for (opts.targets) |pat| {
+                if (matchesTargetPattern(n.id, pat)) {
+                    const gop = try target_cone.getOrPut(alloc, n.id);
+                    if (!gop.found_existing) try tq.append(alloc, n.id);
+                    break;
+                }
+            }
+        }
+        for (existing_nodes) |n| {
+            for (opts.targets) |pat| {
+                if (matchesTargetPattern(n.node_id, pat)) {
+                    const gop = try target_cone.getOrPut(alloc, n.node_id);
+                    if (!gop.found_existing) try tq.append(alloc, n.node_id);
+                    break;
+                }
+            }
+        }
+        var qi: usize = 0;
+        while (qi < tq.items.len) : (qi += 1) {
+            const cur = tq.items[qi];
+            if (incoming_edges.get(cur)) |elist| {
+                for (elist.items) |e| {
+                    const gop = try target_cone.getOrPut(alloc, e.from_node_id);
+                    if (!gop.found_existing) try tq.append(alloc, e.from_node_id);
+                }
+            }
+            if (ir_map.get(cur)) |spec| {
+                for (spec.lifecycle.replace_triggered_by) |trig_id| {
+                    const gop = try target_cone.getOrPut(alloc, trig_id);
+                    if (!gop.found_existing) try tq.append(alloc, trig_id);
+                }
+            }
+        }
+    }
+
     // 3b. Pre-pass: compute transitive upstream dependency cone (`upstream_of_change`) of all
-    //     directly changed, newly added, deleted, drifted, or provider-upgraded nodes so that
-    //     in `.auto` mode (when an upstream dependency hasn't been background-refreshed within
-    //     `dep_max_age_sec`) or `.deps` mode, upstream dependencies are refreshed BEFORE planning
-    //     the change — catching out-of-band upstream drift/deletion while keeping unrelated
-    //     CLEAN nodes on the 0 ms fast path.
+    //     directly changed, newly added, deleted, drifted, replace-targeted, or provider-upgraded
+    //     nodes so that in `.auto` mode (when an upstream dependency hasn't been background-refreshed
+    //     within `dep_max_age_sec`) or `.deps` mode, upstream dependencies are refreshed BEFORE
+    //     planning the change.
     var upstream_of_change: std.StringHashMapUnmanaged(void) = .{};
     defer upstream_of_change.deinit(alloc);
 
@@ -784,9 +1656,10 @@ pub fn planGraph(
         var expanded: std.StringHashMapUnmanaged(void) = .{};
         defer expanded.deinit(alloc);
 
-        // Seed 1: directly changed / new / drifted / reconcile-needed / provider-upgraded IR nodes.
+        // Seed 1: directly changed / new / drifted / reconcile-needed / replace-targeted / provider-upgraded IR nodes.
         for (graph_ir.nodes) |*spec| {
             if (spec.kind == .ephemeral) continue;
+            if (has_targets and !target_cone.contains(spec.id)) continue;
             const st = stored_map.get(spec.id);
             const cfg_same = if (st) |s|
                 if (s.desired_config_json) |pc|
@@ -804,7 +1677,7 @@ pub fn planGraph(
             else
                 true;
             const is_direct_change = (st == null) or (st.?.live_state_json == null) or
-                (st.?.status != .CLEAN) or !cfg_same or !pv_same;
+                (st.?.status != .CLEAN) or !cfg_same or !pv_same or replace_set.contains(spec.id);
             if (is_direct_change) {
                 const gop = try expanded.getOrPut(alloc, spec.id);
                 if (!gop.found_existing) try bfs_queue.append(alloc, spec.id);
@@ -815,6 +1688,7 @@ pub fn planGraph(
         var has_delete_seeds = false;
         for (existing_nodes) |*n| {
             if (isDataNode(n.node_id, &ir_map)) continue;
+            if (has_targets and !target_cone.contains(n.node_id)) continue;
             if (!ir_map.contains(n.node_id) and n.live_state_json != null and !removed_forget_set.contains(n.node_id)) {
                 has_delete_seeds = true;
                 const gop = try expanded.getOrPut(alloc, n.node_id);
@@ -837,8 +1711,6 @@ pub fn planGraph(
             }
         }
 
-        // Reverse-BFS from all change seeds over IR incoming edges, replace_triggered_by,
-        // and stored edges (for deleted nodes).
         var q_idx: usize = 0;
         while (q_idx < bfs_queue.items.len) : (q_idx += 1) {
             const cur = bfs_queue.items[q_idx];
@@ -867,511 +1739,150 @@ pub fn planGraph(
     }
 
     if (!opts.destroy_all) {
-        for (sorted_ids) |nid| {
-            const spec = ir_map.get(nid).?;
-            const stored = stored_map.get(nid);
+        const wave_ctx = WavePlanContext{
+            .alloc = alloc,
+            .graph_ir = graph_ir,
+            .providers = providers,
+            .opts = opts,
+            .plan_now_sec = plan_now_sec,
+            .effective_refresh_mode = effective_refresh_mode,
+            .active_hbs = active_hbs,
+            .ir_map = &ir_map,
+            .stored_map = &stored_map,
+            .imports_map = &imports_map,
+            .incoming_edges = &incoming_edges,
+            .eval_states = &eval_states,
+            .dirty_upstream = &dirty_upstream,
+            .upstream_of_change = &upstream_of_change,
+            .has_targets = has_targets,
+            .target_cone = &target_cone,
+            .replace_set = &replace_set,
+        };
 
-            // O(in_degree) check if any upstream dependency is dirty/mutating.
-            var has_dirty_dep = false;
-            if (incoming_edges.get(nid)) |elist| {
-                for (elist.items) |e| {
-                    if (dirty_upstream.contains(e.from_node_id)) {
-                        has_dirty_dep = true;
-                        break;
+        const eff_parallelism: usize = if (opts.parallelism == 0) 1 else opts.parallelism;
+
+        for (waves) |wave| {
+            // Count how many nodes in this wave actually require provider RPCs so fast-path waves
+            // incur zero thread-spawn overhead while multi-node refresh/plan waves fan out cleanly.
+            var rpc_count: usize = 0;
+            if (eff_parallelism > 1 and providers != null and wave.len >= 2) {
+                for (wave) |nid| {
+                    if (nodeNeedsProviderRpc(&wave_ctx, nid)) {
+                        rpc_count += 1;
+                        if (rpc_count >= 2) break;
                     }
                 }
             }
 
-            // Ephemeral resources: open in memory, populate `eval_states`, close on defer,
-            // and NEVER persist to GraphStore.
-            if (spec.kind == .ephemeral) {
-                const rcfg = try hcl_runtime.resolveConfigFull(alloc, spec.config_json, &eval_states, providers);
-                if (providers) |pm| {
-                    if (ir_mod.containsUnknown(alloc, rcfg)) {
-                        try eval_states.put(alloc, nid, try alloc.dupe(u8, "{\"$unknown\":true}"));
-                    } else {
-                        _ = try pm.ensureOpen(spec.provider_key);
-                        var eres = try pm.client.ephemeralOpen(.{
-                            .provider_key = spec.provider_key,
-                            .type_name = spec.type_name,
-                            .config_json = rcfg,
-                        });
-                        defer eres.deinit();
-                        if (eres.has_error_diag) {
-                            alloc.free(rcfg);
-                            return error.ProviderDiagnosticError;
-                        }
-                        try open_ephemerals.append(alloc, .{
-                            .provider_key = try alloc.dupe(u8, spec.provider_key),
-                            .type_name = try alloc.dupe(u8, spec.type_name),
-                            .private_b64 = if (eres.private_b64) |pb| try alloc.dupe(u8, pb) else null,
-                        });
-                        try eval_states.put(alloc, nid, try alloc.dupe(u8, eres.result_json));
+            if (rpc_count < 2) {
+                for (wave) |nid| {
+                    var outcome = try planSingleNode(&wave_ctx, nid);
+                    errdefer outcome.deinit(alloc);
+                    if (outcome.bump_clean_ts) {
+                        store.markNodeStatus(outcome.node_id, .CLEAN, plan_now_sec) catch {};
                     }
-                } else {
-                    try eval_states.put(alloc, nid, try alloc.dupe(u8, "{}"));
-                }
-
-                try planned_items.append(alloc, .{
-                    .node_id = try alloc.dupe(u8, spec.id),
-                    .account_id = try alloc.dupe(u8, spec.account_id),
-                    .region = try alloc.dupe(u8, spec.region),
-                    .provider_key = try alloc.dupe(u8, spec.provider_key),
-                    .type_name = try alloc.dupe(u8, spec.type_name),
-                    .kind = .ephemeral,
-                    .action = .EPHEMERAL_OPEN,
-                    .raw_config_json = try alloc.dupe(u8, spec.config_json),
-                    .resolved_config_json = rcfg,
-                    .planned_state_json = null, // never expose ephemeral secret in plan state
-                });
-                continue;
-            }
-
-            // Fast local path check (shared by both data sources and managed resources).
-            const config_unchanged = if (stored) |st|
-                if (st.desired_config_json) |prev_cfg|
-                    std.mem.eql(u8, prev_cfg, spec.config_json) or ir_mod.jsonEqual(alloc, prev_cfg, spec.config_json)
-                else
-                    false
-            else
-                false;
-
-            const desired_prov_ver = resolveDesiredProviderVersion(graph_ir, spec.provider_key);
-            const provider_version_unchanged = if (desired_prov_ver) |dv|
-                if (stored) |st|
-                    if (st.provider_version) |pv| std.mem.eql(u8, pv, dv) else false
-                else
-                    false
-            else
-                true;
-
-            const is_stale = effective_refresh_mode != .deps and opts.max_age_sec > 0 and stored != null and
-                (stored.?.last_observed_at <= 0 or (plan_now_sec - stored.?.last_observed_at) > opts.max_age_sec);
-
-            const in_dep_cone = upstream_of_change.contains(nid);
-            const is_dep_stale = in_dep_cone and stored != null and stored.?.live_state_json != null and switch (effective_refresh_mode) {
-                .always, .cached => false,
-                .deps => true,
-                .auto => opts.dep_max_age_sec > 0 and
-                    (stored.?.last_observed_at <= 0 or (plan_now_sec - stored.?.last_observed_at) > opts.dep_max_age_sec),
-            };
-
-            if (spec.kind == .data) {
-                const policy_refresh = switch (opts.data_refresh) {
-                    .all => true,
-                    .cached => false,
-                    .impure => isImpureDataSource(spec.type_name),
-                };
-                const base_needs_read = effective_force_refresh or opts.shadow_mode or policy_refresh or
-                    stored == null or stored.?.live_state_json == null or stored.?.status != .CLEAN or
-                    !config_unchanged or !provider_version_unchanged or is_stale or has_dirty_dep;
-                const needs_read = base_needs_read or is_dep_stale;
-
-                var data_state: ?[]const u8 = null;
-                var resolved_data_cfg: ?[]const u8 = null;
-                var deferred_data = false;
-                var data_status: DataReadStatus = .cached;
-
-                if (providers) |pm| {
-                    if (needs_read) {
-                        const rcfg = try hcl_runtime.resolveConfigFull(alloc, spec.config_json, &eval_states, providers);
-                        if (ir_mod.containsUnknown(alloc, rcfg)) {
-                            deferred_data = true;
-                            data_status = .deferred;
-                            resolved_data_cfg = rcfg;
-                            try eval_states.put(alloc, nid, try alloc.dupe(u8, "{\"$unknown\":true}"));
-                            try dirty_upstream.put(alloc, nid, {});
-                        } else {
-                            resolved_data_cfg = rcfg;
-                            _ = try pm.ensureOpen(spec.provider_key);
-                            var dres = try pm.client.dataRead(.{
-                                .provider_key = spec.provider_key,
-                                .type_name = spec.type_name,
-                                .config_json = rcfg,
-                            });
-                            defer dres.deinit();
-                            if (dres.has_error_diag) return error.ProviderDiagnosticError;
-                            data_state = try alloc.dupe(u8, dres.state_json);
-                            refreshed_count += 1;
-                            if (is_dep_stale and !base_needs_read) dep_refreshed_count += 1;
-
-                            const output_changed = stored == null or stored.?.live_state_json == null or
-                                !ir_mod.jsonEqual(alloc, stored.?.live_state_json.?, data_state.?);
-                            if (output_changed) {
-                                data_status = .changed;
-                                try dirty_upstream.put(alloc, nid, {});
-                            } else {
-                                data_status = .unchanged;
-                                if (!opts.shadow_mode and stored != null and stored.?.status == .CLEAN) {
-                                    store.markNodeStatus(nid, .CLEAN, plan_now_sec) catch {};
-                                }
-                            }
-                            try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state.?));
-                        }
-                    } else {
-                        data_status = .cached;
-                        data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
-                        try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state.?));
+                    if (outcome.ephemeral_handle) |eh| {
+                        try open_ephemerals.append(alloc, eh);
+                        outcome.ephemeral_handle = null;
                     }
-                } else if (stored != null and stored.?.live_state_json != null) {
-                    data_status = .cached;
-                    data_state = try alloc.dupe(u8, stored.?.live_state_json.?);
-                    try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state.?));
-                } else {
-                    data_status = .cached;
-                    data_state = try alloc.dupe(u8, "{}");
-                    try eval_states.put(alloc, nid, try alloc.dupe(u8, "{}"));
-                }
-
-                // Evaluate data source preconditions & postconditions.
-                for (spec.lifecycle.preconditions) |cond| {
-                    if (try hcl_runtime.evalCondition(alloc, cond, &eval_states, null, providers) == .failed) {
-                        std.log.warn("precondition failed on {s}: {s}", .{ nid, cond.error_message });
-                        return error.PreconditionFailed;
+                    if (outcome.eval_state_json) |es| {
+                        try eval_states.put(alloc, outcome.node_id, es);
+                        outcome.eval_state_json = null;
                     }
-                }
-                if (data_state) |ds| {
-                    for (spec.lifecycle.postconditions) |cond| {
-                        if (try hcl_runtime.evalCondition(alloc, cond, &eval_states, ds, providers) == .failed) {
-                            std.log.warn("postcondition failed on {s}: {s}", .{ nid, cond.error_message });
-                            return error.PostconditionFailed;
-                        }
+                    if (outcome.mark_dirty_upstream) {
+                        try dirty_upstream.put(alloc, outcome.node_id, {});
                     }
-                }
-
-                try planned_items.append(alloc, .{
-                    .node_id = try alloc.dupe(u8, spec.id),
-                    .account_id = try alloc.dupe(u8, spec.account_id),
-                    .region = try alloc.dupe(u8, spec.region),
-                    .provider_key = try alloc.dupe(u8, spec.provider_key),
-                    .provider_version = if (desired_prov_ver) |dv| try alloc.dupe(u8, dv) else null,
-                    .type_name = try alloc.dupe(u8, spec.type_name),
-                    .kind = .data,
-                    .action = .DATA_READ,
-                    .deferred_data = deferred_data,
-                    .data_status = data_status,
-                    .raw_config_json = try alloc.dupe(u8, spec.config_json),
-                    .resolved_config_json = resolved_data_cfg,
-                    .planned_state_json = data_state,
-                    .expected_state_hash = computeNodeStateHash(stored),
-                });
-                continue;
-            }
-
-            // Check `lifecycle.replace_triggered_by` upstream triggers.
-            var force_replace_trigger = false;
-            for (spec.lifecycle.replace_triggered_by) |trig_id| {
-                if (dirty_upstream.contains(trig_id)) {
-                    force_replace_trigger = true;
-                    break;
-                }
-            }
-
-            const has_pending_import = imports_map.contains(nid) and (stored == null or stored.?.live_state_json == null);
-            const has_preconditions = spec.lifecycle.preconditions.len > 0;
-
-            const is_clean_local = !effective_force_refresh and !opts.shadow_mode and !has_dirty_dep and !is_stale and
-                !is_dep_stale and !force_replace_trigger and !has_pending_import and !has_preconditions and
-                provider_version_unchanged and
-                stored != null and stored.?.status == .CLEAN and stored.?.live_state_json != null and config_unchanged;
-
-            if (is_clean_local) {
-                const live = stored.?.live_state_json.?;
-                try eval_states.put(alloc, nid, try alloc.dupe(u8, live));
-                try planned_items.append(alloc, .{
-                    .node_id = try alloc.dupe(u8, spec.id),
-                    .account_id = try alloc.dupe(u8, spec.account_id),
-                    .region = try alloc.dupe(u8, spec.region),
-                    .provider_key = try alloc.dupe(u8, spec.provider_key),
-                    .provider_version = if (desired_prov_ver) |dv| try alloc.dupe(u8, dv) else null,
-                    .type_name = try alloc.dupe(u8, spec.type_name),
-                    .kind = .resource,
-                    .action = .NOOP,
-                    .create_before_destroy = spec.lifecycle.create_before_destroy,
-                    .schema_version = stored.?.schema_version,
-                    .prior_state_json = try alloc.dupe(u8, live),
-                    .raw_config_json = try alloc.dupe(u8, spec.config_json),
-                    .planned_state_json = try alloc.dupe(u8, live),
-                    .expected_state_hash = computeNodeStateHash(stored),
-                });
-                continue;
-            }
-
-            // Evaluate `lifecycle.preconditions` before mutating/planning.
-            for (spec.lifecycle.preconditions) |cond| {
-                if (try hcl_runtime.evalCondition(alloc, cond, &eval_states, null, providers) == .failed) {
-                    std.log.warn("precondition failed on {s}: {s}", .{ nid, cond.error_message });
-                    return error.PreconditionFailed;
-                }
-            }
-
-            // Slow/dirty path: refresh (or import) + plan via tfshim.
-            var prior_state: ?[]const u8 = if (stored) |st|
-                if (st.live_state_json) |ls| try alloc.dupe(u8, ls) else null
-            else
-                null;
-            errdefer if (prior_state) |s| alloc.free(s);
-
-            var prior_private: ?[]const u8 = if (stored) |st|
-                if (st.private_state_blob) |pb| try alloc.dupe(u8, pb) else null
-            else
-                null;
-            errdefer if (prior_private) |s| alloc.free(s);
-
-            var prior_identity: ?[]const u8 = if (stored) |st|
-                if (st.identity_json) |ij| try alloc.dupe(u8, ij) else null
-            else
-                null;
-            errdefer if (prior_identity) |s| alloc.free(s);
-
-            var drifted = (stored != null and stored.?.status == .DRIFTED);
-            var imported = false;
-            var remote_changed_live = false;
-
-            // Resolve config references + deferred `$hcl_expr` (injecting per-resource region if needed).
-            const base_resolved = try hcl_runtime.resolveConfigFull(alloc, spec.config_json, &eval_states, providers);
-            defer alloc.free(base_resolved);
-            const region_resolved = try injectRegionIfNeeded(alloc, base_resolved, spec.region);
-            defer alloc.free(region_resolved);
-
-            // Handle `import` block when resource is not yet in state: read existing live cloud object.
-            if (prior_state == null and providers != null) {
-                if (imports_map.get(nid)) |imp| {
-                    const pm = providers.?;
-                    const imp_pk = imp.provider_key orelse spec.provider_key;
-                    _ = try pm.ensureOpen(imp_pk);
-                    const seed_json = try buildImportSeedJson(alloc, imp.id, region_resolved);
-                    defer alloc.free(seed_json);
-                    var rres = try pm.client.resourceRead(.{
-                        .provider_key = imp_pk,
-                        .type_name = spec.type_name,
-                        .current_state_json = seed_json,
-                    });
-                    defer rres.deinit();
-                    if (rres.has_error_diag) return error.ProviderDiagnosticError;
-                    if (rres.new_state_json) |ns| {
-                        prior_state = try alloc.dupe(u8, ns);
-                        if (rres.private_b64) |np| prior_private = try alloc.dupe(u8, np);
-                        if (rres.new_identity_json) |ni| prior_identity = try alloc.dupe(u8, ni);
-                        imported = true;
-                        refreshed_count += 1;
+                    if (outcome.add_dirty_id) {
+                        try dirty_ids.append(alloc, try alloc.dupe(u8, outcome.node_id));
+                        try touched_accounts_set.put(alloc, outcome.account_id, {});
                     }
-                }
-            }
-
-            // Refresh live state when requested.
-            const base_should_refresh = opts.shadow_mode or effective_force_refresh or is_stale or !provider_version_unchanged or
-                (opts.refresh_dirty and (drifted or !config_unchanged or stored.?.status == .RECONCILE_NEEDED));
-            const should_refresh = !imported and prior_state != null and providers != null and
-                (base_should_refresh or is_dep_stale);
-
-            if (should_refresh) {
-                const pm = providers.?;
-                _ = try pm.ensureOpen(spec.provider_key);
-                var rres = try pm.client.resourceRead(.{
-                    .provider_key = spec.provider_key,
-                    .type_name = spec.type_name,
-                    .current_state_json = prior_state.?,
-                    .private_b64 = prior_private,
-                    .current_identity_json = prior_identity,
-                });
-                defer rres.deinit();
-                if (rres.has_error_diag) return error.ProviderDiagnosticError;
-                refreshed_count += 1;
-                if (is_dep_stale and !base_should_refresh) dep_refreshed_count += 1;
-
-                const remote_changed = if (rres.new_state_json) |ns|
-                    !ir_mod.jsonEqual(alloc, prior_state.?, ns)
-                else
-                    true;
-
-                if (remote_changed) {
-                    drifted = true;
-                    remote_changed_live = true;
-                } else if (!opts.shadow_mode and stored != null and stored.?.status == .CLEAN) {
-                    store.markNodeStatus(nid, .CLEAN, plan_now_sec) catch {};
-                }
-                alloc.free(prior_state.?);
-                prior_state = null;
-                prior_state = if (rres.new_state_json) |ns| try alloc.dupe(u8, ns) else null;
-
-                if (rres.private_b64) |np| {
-                    if (prior_private) |old| {
-                        alloc.free(old);
-                        prior_private = null;
-                    }
-                    prior_private = try alloc.dupe(u8, np);
-                }
-                if (rres.new_identity_json) |ni| {
-                    if (prior_identity) |old| {
-                        alloc.free(old);
-                        prior_identity = null;
-                    }
-                    prior_identity = try alloc.dupe(u8, ni);
-                }
-            }
-
-            // Apply `lifecycle.ignore_changes` over `prior_state` before planning.
-            const resolved_cfg = if (prior_state != null and spec.lifecycle.ignore_changes.len > 0)
-                try ir_mod.applyIgnoreChanges(alloc, region_resolved, prior_state.?, spec.lifecycle.ignore_changes)
-            else
-                try alloc.dupe(u8, region_resolved);
-            errdefer alloc.free(resolved_cfg);
-
-            var action: PlanAction = .NOOP;
-            var planned_state: ?[]const u8 = null;
-            errdefer if (planned_state) |s| alloc.free(s);
-            var planned_priv: ?[]const u8 = null;
-            errdefer if (planned_priv) |s| alloc.free(s);
-            var planned_id: ?[]const u8 = null;
-            errdefer if (planned_id) |s| alloc.free(s);
-            var requires_replace: []const []const u8 = &.{};
-            errdefer {
-                for (requires_replace) |r| alloc.free(r);
-                if (requires_replace.len > 0) alloc.free(requires_replace);
-            }
-            var schema_ver: i64 = if (stored) |st| st.schema_version else 0;
-
-            if (providers) |pm| {
-                _ = try pm.ensureOpen(spec.provider_key);
-                var pres = try pm.client.resourcePlan(.{
-                    .provider_key = spec.provider_key,
-                    .type_name = spec.type_name,
-                    .prior_state_json = prior_state,
-                    .config_json = resolved_cfg,
-                    .prior_private_b64 = prior_private,
-                    .prior_identity_json = prior_identity,
-                });
-                defer pres.deinit();
-                if (pres.has_error_diag) return error.ProviderDiagnosticError;
-
-                schema_ver = pres.schema_version;
-                planned_state = if (pres.planned_state_json) |ps| try alloc.dupe(u8, ps) else null;
-                planned_priv = if (pres.planned_private_b64) |pp| try alloc.dupe(u8, pp) else if (prior_private) |pp| try alloc.dupe(u8, pp) else null;
-                planned_id = if (pres.planned_identity_json) |pi| try alloc.dupe(u8, pi) else if (prior_identity) |pi| try alloc.dupe(u8, pi) else null;
-
-                if (pres.requires_replace.len > 0) {
-                    const rr = try alloc.alloc([]const u8, pres.requires_replace.len);
-                    for (pres.requires_replace, 0..) |attr, i| rr[i] = try alloc.dupe(u8, attr);
-                    requires_replace = rr;
-                }
-
-                if (prior_state == null) {
-                    action = .CREATE;
-                } else if (requires_replace.len > 0 or force_replace_trigger) {
-                    action = .REPLACE;
-                    if (requires_replace.len == 0 and force_replace_trigger) {
-                        const rr = try alloc.alloc([]const u8, 1);
-                        rr[0] = try alloc.dupe(u8, "lifecycle.replace_triggered_by");
-                        requires_replace = rr;
-                    }
-                    var create_pres = try pm.client.resourcePlan(.{
-                        .provider_key = spec.provider_key,
-                        .type_name = spec.type_name,
-                        .prior_state_json = null,
-                        .config_json = resolved_cfg,
-                        .prior_private_b64 = null,
-                        .prior_identity_json = null,
-                    });
-                    defer create_pres.deinit();
-                    if (!create_pres.has_error_diag and create_pres.planned_state_json != null) {
-                        if (planned_state) |old_ps| {
-                            alloc.free(old_ps);
-                            planned_state = null;
-                        }
-                        planned_state = try alloc.dupe(u8, create_pres.planned_state_json.?);
-                    }
-                    if (prior_private) |pp| {
-                        if (planned_priv) |old_pp| {
-                            alloc.free(old_pp);
-                            planned_priv = null;
-                        }
-                        planned_priv = try alloc.dupe(u8, pp);
-                    }
-                    if (prior_identity) |pi| {
-                        if (planned_id) |old_pi| {
-                            alloc.free(old_pi);
-                            planned_id = null;
-                        }
-                        planned_id = try alloc.dupe(u8, pi);
-                    }
-                } else if (planned_state) |ps| {
-                    if (!ir_mod.jsonEqual(alloc, prior_state.?, ps) or ir_mod.containsUnknown(alloc, ps)) {
-                        action = .UPDATE;
-                    } else {
-                        action = .NOOP;
-                        drifted = false;
-                    }
+                    refreshed_count += outcome.refreshed;
+                    dep_refreshed_count += outcome.dep_refreshed;
+                    try planned_items.append(alloc, outcome.planned_item);
                 }
             } else {
-                planned_state = try alloc.dupe(u8, resolved_cfg);
-                if (prior_state == null) {
-                    action = .CREATE;
-                } else if (force_replace_trigger) {
-                    action = .REPLACE;
-                } else if (!config_unchanged or drifted) {
-                    action = .UPDATE;
+                const outcomes = try alloc.alloc(?NodePlanOutcome, wave.len);
+                @memset(outcomes, null);
+                defer {
+                    for (outcomes) |*slot| {
+                        if (slot.*) |*o| o.deinit(alloc);
+                    }
+                    alloc.free(outcomes);
                 }
-            }
 
-            if (prior_private) |pp| {
-                alloc.free(pp);
-                prior_private = null;
-            }
-            if (prior_identity) |pi| {
-                alloc.free(pi);
-                prior_identity = null;
-            }
+                const errors = try alloc.alloc(?anyerror, wave.len);
+                @memset(errors, null);
+                defer alloc.free(errors);
 
-            // Enforce `lifecycle.prevent_destroy` on REPLACE.
-            if (action == .REPLACE and spec.lifecycle.prevent_destroy) {
-                std.log.warn("lifecycle.prevent_destroy blocked REPLACE on {s}", .{nid});
-                return error.PreventDestroyViolation;
-            }
+                var next_idx = std.atomic.Value(usize).init(0);
+                const worker_count = @min(wave.len, eff_parallelism);
 
-            // Evaluate `lifecycle.postconditions` when planned_state is known.
-            if (planned_state) |ps| {
-                if (!ir_mod.containsUnknown(alloc, ps)) {
-                    for (spec.lifecycle.postconditions) |cond| {
-                        if (try hcl_runtime.evalCondition(alloc, cond, &eval_states, ps, providers) == .failed) {
-                            std.log.warn("postcondition failed on {s}: {s}", .{ nid, cond.error_message });
-                            return error.PostconditionFailed;
+                const Worker = struct {
+                    fn run(
+                        wctx: *const WavePlanContext,
+                        wave_ids: []const []const u8,
+                        out_slots: []?NodePlanOutcome,
+                        err_slots: []?anyerror,
+                        cursor: *std.atomic.Value(usize),
+                    ) void {
+                        while (true) {
+                            const idx = cursor.fetchAdd(1, .monotonic);
+                            if (idx >= wave_ids.len) break;
+                            if (planSingleNode(wctx, wave_ids[idx])) |o| {
+                                out_slots[idx] = o;
+                            } else |err| {
+                                err_slots[idx] = err;
+                            }
                         }
                     }
+                };
+
+                var threads: std.ArrayList(std.Thread) = .empty;
+                defer {
+                    for (threads.items) |t| t.join();
+                    threads.deinit(alloc);
                 }
-                try eval_states.put(alloc, nid, try alloc.dupe(u8, ps));
-            }
+                try threads.ensureTotalCapacity(alloc, worker_count);
+                for (0..worker_count) |_| {
+                    const th = try std.Thread.spawn(.{}, Worker.run, .{ &wave_ctx, wave, outcomes, errors, &next_idx });
+                    threads.appendAssumeCapacity(th);
+                }
+                for (threads.items) |t| t.join();
+                threads.clearRetainingCapacity();
 
-            if (action.isMutation()) {
-                try dirty_upstream.put(alloc, nid, {});
-                try dirty_ids.append(alloc, try alloc.dupe(u8, nid));
-                try touched_accounts_set.put(alloc, spec.account_id, {});
-            } else if (remote_changed_live) {
-                try dirty_upstream.put(alloc, nid, {});
-            }
+                // Check errors deterministically in wave order before merging.
+                for (errors) |maybe_err| {
+                    if (maybe_err) |err| return err;
+                }
 
-            try planned_items.append(alloc, .{
-                .node_id = try alloc.dupe(u8, spec.id),
-                .account_id = try alloc.dupe(u8, spec.account_id),
-                .region = try alloc.dupe(u8, spec.region),
-                .provider_key = try alloc.dupe(u8, spec.provider_key),
-                .provider_version = if (desired_prov_ver) |dv| try alloc.dupe(u8, dv) else null,
-                .type_name = try alloc.dupe(u8, spec.type_name),
-                .kind = .resource,
-                .action = action,
-                .drifted = drifted,
-                .create_before_destroy = spec.lifecycle.create_before_destroy,
-                .imported = imported,
-                .schema_version = schema_ver,
-                .prior_state_json = prior_state,
-                .raw_config_json = try alloc.dupe(u8, spec.config_json),
-                .resolved_config_json = resolved_cfg,
-                .planned_state_json = planned_state,
-                .planned_private_b64 = planned_priv,
-                .planned_identity_json = planned_id,
-                .requires_replace = requires_replace,
-                .expected_state_hash = computeNodeStateHash(stored),
-            });
+                // Merge wave outcomes deterministically in sorted wave order.
+                for (outcomes) |*slot| {
+                    var outcome = slot.*.?;
+                    slot.* = null;
+                    errdefer outcome.deinit(alloc);
+                    if (outcome.bump_clean_ts) {
+                        store.markNodeStatus(outcome.node_id, .CLEAN, plan_now_sec) catch {};
+                    }
+                    if (outcome.ephemeral_handle) |eh| {
+                        try open_ephemerals.append(alloc, eh);
+                        outcome.ephemeral_handle = null;
+                    }
+                    if (outcome.eval_state_json) |es| {
+                        try eval_states.put(alloc, outcome.node_id, es);
+                        outcome.eval_state_json = null;
+                    }
+                    if (outcome.mark_dirty_upstream) {
+                        try dirty_upstream.put(alloc, outcome.node_id, {});
+                    }
+                    if (outcome.add_dirty_id) {
+                        try dirty_ids.append(alloc, try alloc.dupe(u8, outcome.node_id));
+                        try touched_accounts_set.put(alloc, outcome.account_id, {});
+                    }
+                    refreshed_count += outcome.refreshed;
+                    dep_refreshed_count += outcome.dep_refreshed;
+                    try planned_items.append(alloc, outcome.planned_item);
+                }
+            }
         }
     }
 
@@ -1386,6 +1897,7 @@ pub fn planGraph(
     defer del_ids.deinit(alloc);
     for (existing_nodes) |n| {
         if (isDataNode(n.node_id, &ir_map)) continue;
+        if (has_targets and !target_cone.contains(n.node_id)) continue;
         if (!ir_set.contains(n.node_id) and n.live_state_json != null) {
             try del_ids.append(alloc, n.node_id);
         }
@@ -1506,4 +2018,210 @@ fn isDataNode(node_id: []const u8, ir_map: *const std.StringHashMapUnmanaged(*co
 pub fn injectRegionIfNeeded(alloc: Allocator, config_json: []const u8, region: []const u8) ![]const u8 {
     _ = region;
     return try alloc.dupe(u8, config_json);
+}
+
+fn isSensitivePath(path: []const u8, sensitive_attrs: []const []const u8) bool {
+    for (sensitive_attrs) |sa| {
+        if (std.mem.eql(u8, path, sa)) return true;
+        if (std.mem.startsWith(u8, path, sa) and path.len > sa.len and path[sa.len] == '.') return true;
+    }
+    return false;
+}
+
+fn isReplacePath(path: []const u8, requires_replace: []const []const u8) bool {
+    for (requires_replace) |rr| {
+        if (std.mem.eql(u8, path, rr)) return true;
+        if (std.mem.startsWith(u8, rr, path) and rr.len > path.len and (rr[path.len] == '.' or rr[path.len] == '[')) return true;
+    }
+    return false;
+}
+
+fn isUnknownJsonVal(v: std.json.Value) bool {
+    if (v != .object) return false;
+    if (v.object.get("$unknown")) |u| {
+        return u == .bool and u.bool;
+    }
+    return false;
+}
+
+fn jsonValsEqual(a: std.json.Value, b: std.json.Value) bool {
+    if (@as(std.meta.Tag(std.json.Value), a) != @as(std.meta.Tag(std.json.Value), b)) return false;
+    return switch (a) {
+        .null => true,
+        .bool => |av| av == b.bool,
+        .integer => |av| av == b.integer,
+        .float => |av| av == b.float,
+        .number_string => |av| std.mem.eql(u8, av, b.number_string),
+        .string => |av| std.mem.eql(u8, av, b.string),
+        .array => |av| blk: {
+            if (av.items.len != b.array.items.len) break :blk false;
+            for (av.items, b.array.items) |ai, bi| {
+                if (!jsonValsEqual(ai, bi)) break :blk false;
+            }
+            break :blk true;
+        },
+        .object => |av| blk: {
+            if (av.count() != b.object.count()) break :blk false;
+            var it = av.iterator();
+            while (it.next()) |e| {
+                const bv = b.object.get(e.key_ptr.*) orelse break :blk false;
+                if (!jsonValsEqual(e.value_ptr.*, bv)) break :blk false;
+            }
+            break :blk true;
+        },
+    };
+}
+
+fn formatDiffValue(alloc: Allocator, v: std.json.Value, sensitive: bool) ![]const u8 {
+    if (sensitive) return try alloc.dupe(u8, "(sensitive value)");
+    if (isUnknownJsonVal(v)) return try alloc.dupe(u8, "(known after apply)");
+    return try ir_mod.stringifyValue(alloc, v);
+}
+
+fn appendSortedKeys(alloc: Allocator, map: std.json.ObjectMap, seen: *std.StringHashMapUnmanaged(void), out: *std.ArrayList([]const u8)) !void {
+    var it = map.iterator();
+    while (it.next()) |e| {
+        const k = e.key_ptr.*;
+        const gop = try seen.getOrPut(alloc, k);
+        if (!gop.found_existing) try out.append(alloc, k);
+    }
+}
+
+fn appendObjectDiff(
+    alloc: Allocator,
+    w: anytype,
+    prior_opt: ?std.json.ObjectMap,
+    planned_opt: ?std.json.ObjectMap,
+    prefix: []const u8,
+    requires_replace: []const []const u8,
+    sensitive_attrs: []const []const u8,
+    action: PlanAction,
+) !void {
+    var seen: std.StringHashMapUnmanaged(void) = .{};
+    var keys: std.ArrayList([]const u8) = .empty;
+    if (prior_opt) |pm| try appendSortedKeys(alloc, pm, &seen, &keys);
+    if (planned_opt) |nm| try appendSortedKeys(alloc, nm, &seen, &keys);
+
+    std.mem.sort([]const u8, keys.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lessThan);
+
+    for (keys.items) |k| {
+        const path = if (prefix.len > 0)
+            try std.fmt.allocPrint(alloc, "{s}.{s}", .{ prefix, k })
+        else
+            k;
+        const pv_opt: ?std.json.Value = if (prior_opt) |pm| pm.get(k) else null;
+        const nv_opt: ?std.json.Value = if (planned_opt) |nm| nm.get(k) else null;
+
+        const p_null = pv_opt == null or pv_opt.? == .null;
+        const n_null = nv_opt == null or nv_opt.? == .null;
+        if (p_null and n_null) continue;
+
+        const sens = isSensitivePath(path, sensitive_attrs);
+        const rep_tag: []const u8 = if (isReplacePath(path, requires_replace)) " # forces replacement" else "";
+
+        if (action == .CREATE) {
+            if (n_null) continue;
+            const nv = nv_opt.?;
+            if (!sens and nv == .object and !isUnknownJsonVal(nv) and nv.object.count() > 0) {
+                try appendObjectDiff(alloc, w, null, nv.object, path, requires_replace, sensitive_attrs, action);
+            } else {
+                const s = try formatDiffValue(alloc, nv, sens);
+                try w.print("      + {s} = {s}{s}\n", .{ path, s, rep_tag });
+            }
+            continue;
+        }
+        if (action == .DELETE or action == .FORGET) {
+            if (p_null) continue;
+            const pv = pv_opt.?;
+            if (!sens and pv == .object and !isUnknownJsonVal(pv) and pv.object.count() > 0) {
+                try appendObjectDiff(alloc, w, pv.object, null, path, requires_replace, sensitive_attrs, action);
+            } else {
+                const s = try formatDiffValue(alloc, pv, sens);
+                try w.print("      - {s} = {s}\n", .{ path, s });
+            }
+            continue;
+        }
+
+        // UPDATE / REPLACE
+        if (p_null and !n_null) {
+            const nv = nv_opt.?;
+            if (!sens and nv == .object and !isUnknownJsonVal(nv) and nv.object.count() > 0) {
+                try appendObjectDiff(alloc, w, null, nv.object, path, requires_replace, sensitive_attrs, .CREATE);
+            } else {
+                const s = try formatDiffValue(alloc, nv, sens);
+                try w.print("      + {s} = {s}{s}\n", .{ path, s, rep_tag });
+            }
+        } else if (!p_null and n_null) {
+            const pv = pv_opt.?;
+            if (!sens and pv == .object and !isUnknownJsonVal(pv) and pv.object.count() > 0) {
+                try appendObjectDiff(alloc, w, pv.object, null, path, requires_replace, sensitive_attrs, .DELETE);
+            } else {
+                const s = try formatDiffValue(alloc, pv, sens);
+                try w.print("      - {s} = {s}{s}\n", .{ path, s, rep_tag });
+            }
+        } else {
+            const pv = pv_opt.?;
+            const nv = nv_opt.?;
+            if (jsonValsEqual(pv, nv) and !isUnknownJsonVal(nv)) continue;
+            if (!sens and pv == .object and nv == .object and !isUnknownJsonVal(pv) and !isUnknownJsonVal(nv)) {
+                try appendObjectDiff(alloc, w, pv.object, nv.object, path, requires_replace, sensitive_attrs, action);
+            } else {
+                const ps = try formatDiffValue(alloc, pv, sens);
+                const ns = try formatDiffValue(alloc, nv, sens);
+                try w.print("      ~ {s} = {s} -> {s}{s}\n", .{ path, ps, ns, rep_tag });
+            }
+        }
+    }
+}
+
+/// Formats a deterministic, human-readable attribute-level diff for a mutating `PlannedNode`,
+/// masking any attributes listed in `item.sensitive_attrs` as `(sensitive value)` and annotating
+/// `requires_replace` attributes with `# forces replacement`.
+pub fn formatNodeDiff(alloc: Allocator, item: *const PlannedNode) ![]u8 {
+    if (!item.action.isMutation()) return try alloc.dupe(u8, "");
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var prior_obj: ?std.json.ObjectMap = null;
+    if (item.prior_state_json) |ps| {
+        if (std.json.parseFromSlice(std.json.Value, a, ps, .{})) |p| {
+            if (p.value == .object) prior_obj = p.value.object;
+        } else |_| {}
+    }
+
+    var planned_obj: ?std.json.ObjectMap = null;
+    if (item.planned_state_json) |ns| {
+        if (std.json.parseFromSlice(std.json.Value, a, ns, .{})) |p| {
+            if (p.value == .object) planned_obj = p.value.object;
+        } else |_| {}
+    }
+
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    errdefer buf.deinit();
+    const w = &buf.writer;
+
+    // Emit non-attribute replace triggers (e.g. `cli.--replace` or `lifecycle.replace_triggered_by`).
+    for (item.requires_replace) |rr| {
+        if (std.mem.eql(u8, rr, "cli.--replace") or std.mem.eql(u8, rr, "lifecycle.replace_triggered_by")) {
+            try w.print("      # replacement triggered by {s}\n", .{rr});
+        }
+    }
+
+    try appendObjectDiff(
+        a,
+        w,
+        prior_obj,
+        planned_obj,
+        "",
+        item.requires_replace,
+        item.sensitive_attrs,
+        item.action,
+    );
+    return try buf.toOwnedSlice();
 }

@@ -79,6 +79,13 @@ pub const CheckSpec = struct {
     assertions: []const ConditionSpec,
 };
 
+pub const OutputSpec = struct {
+    name: []const u8,
+    value_json: []const u8,
+    sensitive: bool = false,
+    description: []const u8 = "",
+};
+
 pub const NodeSpec = struct {
     id: []const u8,
     kind: NodeKind,
@@ -101,6 +108,7 @@ pub const GraphIR = struct {
     imports: []ImportSpec = &.{},
     removed: []RemovedSpec = &.{},
     checks: []CheckSpec = &.{},
+    outputs: []OutputSpec = &.{},
     needs_data: [][]const u8 = &.{},
 
     pub fn deinit(self: *GraphIR) void {
@@ -354,6 +362,26 @@ pub fn parseGraphIR(backing_allocator: Allocator, input: []const u8) ParseError!
         }
     }
 
+    var outputs_list: std.ArrayList(OutputSpec) = .empty;
+    if (root.get("outputs")) |ov| {
+        if (ov == .array) {
+            for (ov.array.items) |item| {
+                if (item != .object) continue;
+                const name_s = getOptionalString(alloc, item.object, "name") orelse continue;
+                const val_v = item.object.get("value") orelse continue;
+                const val_json = try stringifyValue(alloc, val_v);
+                const sens = if (item.object.get("sensitive")) |sv| (sv == .bool and sv.bool) else false;
+                const desc = getOptionalString(alloc, item.object, "description") orelse "";
+                try outputs_list.append(alloc, .{
+                    .name = name_s,
+                    .value_json = val_json,
+                    .sensitive = sens,
+                    .description = desc,
+                });
+            }
+        }
+    }
+
     var needs_data_list: std.ArrayList([]const u8) = .empty;
     if (root.get("needs_data")) |ndv| {
         if (ndv == .array) {
@@ -375,6 +403,7 @@ pub fn parseGraphIR(backing_allocator: Allocator, input: []const u8) ParseError!
         .imports = try imports_list.toOwnedSlice(alloc),
         .removed = try removed_list.toOwnedSlice(alloc),
         .checks = try checks_list.toOwnedSlice(alloc),
+        .outputs = try outputs_list.toOwnedSlice(alloc),
         .needs_data = try needs_data_list.toOwnedSlice(alloc),
     };
 }

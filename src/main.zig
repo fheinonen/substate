@@ -28,6 +28,9 @@ const usage_text =
     \\  migrate --from A --to B        Copy nodes/edges/WAL/idempotency from A to B and verify SHA-256 parity
     \\  migrate verify --from A --to B Verify bit-for-bit SHA-256 store parity between A and B
     \\  status                         Print nodes and status summary from the GraphStore
+    \\  locks                          Show active subgraph leases (run_id, node_id, fence, remaining TTL)
+    \\  state <list|show|rm> [node_id] Inspect or safely forget tracked nodes in GraphStore
+    \\  output <dir|file> [name]       Evaluate and print root HCL outputs from tracked live state (--json)
     \\
     \\Global Options:
     \\  --db <path|url>                GraphStore path (SQLite) or postgres:// / postgresql:// URL (default: substate.db)
@@ -38,13 +41,17 @@ const usage_text =
     \\  --shadow                       Strict read-only shadow mode (never acquires locks or mutates)
     \\  --refresh                      Force live refresh on all nodes during plan/apply
     \\  --no-refresh                   Trust cached state without requiring an active `substate observe` heartbeat
-    \\  --refresh-mode <mode>          Plan refresh policy: auto (default: observer fast-path + stale dep cone), deps, always, cached
+    \\  --refresh-mode <mode>          Plan refresh policy: auto (default: scoped observer fast-path + stale dep cone), deps, always, cached
     \\  --data-refresh <mode>          Data source policy: impure (default: re-read external/http/local), all, cached
-    \\  --max-age <sec>                Per-node fleet staleness ceiling in seconds (default: 3600 = 1h; 0 = disable)
+    \\  --max-age <sec>                Per-node fleet staleness ceiling in seconds (default: 3600 = 1h poll / 86400 = 24h event-only; 0 = disable)
     \\  --dep-max-age <sec>            Upstream dependency staleness ceiling in auto mode (default: 300 = 5m; 0 = disable)
+    \\  --target <addr>                Restrict plan/apply to matching node(s) plus upstream dependencies (repeatable)
+    \\  --replace <addr>               Force REPLACE on a specific resource node ID (repeatable)
+    \\  --parallelism <n>              Max concurrent provider RPC workers per DAG wave in plan (default: 8)
+    \\  --json                         Emit JSON output (for `substate output` / `substate locks`)
     \\  --account <id>                 Cloud account / Azure subscription ID for import-tfstate / export-tfstate filter
     \\  --region <region>              Default AWS region (default: eu-north-1)
-    \\  --prefix <str>                 Node ID prefix for import-tfstate / export-tfstate / observe-pause / observe-resume
+    \\  --prefix <str>                 Node ID prefix for import-tfstate / export-tfstate / state list / observe-pause / observe-resume
     \\  --max-accounts <n>             Blast-radius guardrail: max cloud accounts per apply (0 = unlimited)
     \\  --max-mutations <n>            Blast-radius guardrail: max total mutations per run (0 = unlimited)
     \\  --max-deletes <n>              Blast-radius guardrail: max DELETE mutations (0 = forbid all deletes)
@@ -128,7 +135,10 @@ const CliConfig = struct {
     force_refresh: bool = false,
     refresh_mode: substate.planner.RefreshMode = .auto,
     max_age_sec: i64 = substate.planner.DEFAULT_MAX_AGE_SEC,
+    max_age_explicit: bool = false,
     dep_max_age_sec: i64 = substate.planner.DEFAULT_DEP_MAX_AGE_SEC,
+    parallelism: usize = substate.planner.DEFAULT_PLAN_PARALLELISM,
+    json_output: bool = false,
     data_refresh: substate.planner.DataRefreshMode = .impure,
     account_id: []const u8 = "111122223333",
     account_filter: ?[]const u8 = null,
@@ -182,6 +192,8 @@ const CliConfig = struct {
     out_path: ?[]const u8 = null,
     protected_types: std.ArrayList([]const u8) = .empty,
     allowed_prefixes: std.ArrayList([]const u8) = .empty,
+    targets: std.ArrayList([]const u8) = .empty,
+    replace_targets: std.ArrayList([]const u8) = .empty,
     ignore_principals: std.ArrayList([]const u8) = .empty,
     reconcile_prefixes: std.ArrayList([]const u8) = .empty,
     reconcile_types: std.ArrayList([]const u8) = .empty,
@@ -312,9 +324,21 @@ fn runCli(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--max-age") and i + 1 < args.len) {
             i += 1;
             cfg.max_age_sec = try std.fmt.parseInt(i64, args[i], 10);
+            cfg.max_age_explicit = true;
         } else if (std.mem.eql(u8, arg, "--dep-max-age") and i + 1 < args.len) {
             i += 1;
             cfg.dep_max_age_sec = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--target") and i + 1 < args.len) {
+            i += 1;
+            try cfg.targets.append(alloc, args[i]);
+        } else if (std.mem.eql(u8, arg, "--replace") and i + 1 < args.len) {
+            i += 1;
+            try cfg.replace_targets.append(alloc, args[i]);
+        } else if (std.mem.eql(u8, arg, "--parallelism") and i + 1 < args.len) {
+            i += 1;
+            cfg.parallelism = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            cfg.json_output = true;
         } else if (std.mem.eql(u8, arg, "--account") and i + 1 < args.len) {
             i += 1;
             cfg.account_id = args[i];
@@ -653,6 +677,117 @@ fn runCli(init: std.process.Init) !void {
             });
         }
         return;
+    }
+
+    if (std.mem.eql(u8, cmd, "locks")) {
+        const now_sec = substate.executor.nowUnixSeconds(io);
+        const leases = try store.listActiveLeases(alloc, now_sec);
+        if (cfg.json_output) {
+            try out.writeByte('[');
+            for (leases, 0..) |l, idx| {
+                if (idx > 0) try out.writeByte(',');
+                const nid_s = try substate.graph_ir.stringifyValue(alloc, .{ .string = l.node_id });
+                const rid_s = try substate.graph_ir.stringifyValue(alloc, .{ .string = l.run_id });
+                const rem: i64 = @max(l.expires_at - now_sec, 0);
+                try out.print("{{\"node_id\":{s},\"run_id\":{s},\"fencing_token\":{d},\"expires_at\":{d},\"expires_in_sec\":{d}}}", .{
+                    nid_s,
+                    rid_s,
+                    l.fencing_token,
+                    l.expires_at,
+                    rem,
+                });
+            }
+            try out.writeAll("]\n");
+        } else if (leases.len == 0) {
+            try out.writeAll("No active subgraph leases.\n");
+        } else {
+            try out.print("Active subgraph leases ({d}):\n", .{leases.len});
+            for (leases) |l| {
+                const rem: i64 = @max(l.expires_at - now_sec, 0);
+                try out.print("  run={s}  fence={d}  expires_in={d}s  node={s}\n", .{
+                    l.run_id,
+                    l.fencing_token,
+                    rem,
+                    l.node_id,
+                });
+            }
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, cmd, "state")) {
+        if (cfg.positionals.items.len < 1) {
+            try out.writeAll("Usage: substate state <list|show|rm> [node_id] [--prefix <str>]\n");
+            return error.MissingArgument;
+        }
+        const sub = cfg.positionals.items[0];
+        if (std.mem.eql(u8, sub, "list")) {
+            const nodes = try store.listNodes(alloc);
+            for (nodes) |n| {
+                if (n.live_state_json == null) continue;
+                if (cfg.prefix_set and !std.mem.startsWith(u8, n.node_id, cfg.prefix)) continue;
+                try out.print("{s}\n", .{n.node_id});
+            }
+            return;
+        } else if (std.mem.eql(u8, sub, "show")) {
+            if (cfg.positionals.items.len < 2) {
+                try out.writeAll("Usage: substate state show <node_id>\n");
+                return error.MissingArgument;
+            }
+            const target_id = cfg.positionals.items[1];
+            const rec_opt = try store.getNode(alloc, target_id);
+            if (rec_opt == null) {
+                try out.print("Node not found in GraphStore: {s}\n", .{target_id});
+                return error.NodeNotFound;
+            }
+            const n = rec_opt.?;
+            try out.print("# {s}\n", .{n.node_id});
+            try out.print("type             = {s}\n", .{n.type_name});
+            try out.print("account_id       = {s}\n", .{n.account_id});
+            try out.print("region           = {s}\n", .{n.region});
+            try out.print("provider_key     = {s}\n", .{n.provider_key});
+            try out.print("provider_version = {s}\n", .{n.provider_version orelse "-"});
+            try out.print("status           = {s}\n", .{n.status.toString()});
+            try out.print("fencing_token    = {d}\n", .{n.fencing_token});
+            try out.print("last_observed_at = {d}\n", .{n.last_observed_at});
+            try out.print("live_state       = {s}\n", .{n.live_state_json orelse "null"});
+            return;
+        } else if (std.mem.eql(u8, sub, "rm")) {
+            if (cfg.positionals.items.len < 2) {
+                try out.writeAll("Usage: substate state rm <node_id>\n");
+                return error.MissingArgument;
+            }
+            const target_id = cfg.positionals.items[1];
+            const now_sec = substate.executor.nowUnixSeconds(io);
+            const rec_opt = try store.getNode(alloc, target_id);
+            if (rec_opt == null) {
+                try out.print("Node not found in GraphStore: {s}\n", .{target_id});
+                return error.NodeNotFound;
+            }
+            if (rec_opt.?.status == .IN_FLIGHT) {
+                try out.print("Refusing to remove IN_FLIGHT node '{s}'; run `substate reconcile` first.\n", .{target_id});
+                return error.SubgraphLocked;
+            }
+            const active_leases = try store.listActiveLeases(alloc, now_sec);
+            for (active_leases) |l| {
+                if (std.mem.eql(u8, l.node_id, target_id)) {
+                    const rem: i64 = @max(l.expires_at - now_sec, 0);
+                    try out.print("Refusing to remove leased node '{s}' (held by run={s}, fence={d}, expires_in={d}s).\n", .{
+                        target_id,
+                        l.run_id,
+                        l.fencing_token,
+                        rem,
+                    });
+                    return error.SubgraphLocked;
+                }
+            }
+            try store.forgetNode(target_id);
+            try out.print("Removed '{s}' from GraphStore (cloud resource was NOT destroyed).\n", .{target_id});
+            return;
+        } else {
+            try out.print("Unknown state subcommand '{s}'. Expected: list, show, rm\n", .{sub});
+            return error.UnknownCommand;
+        }
     }
 
     if (std.mem.eql(u8, cmd, "observe-pause")) {
@@ -1099,6 +1234,55 @@ fn runCli(init: std.process.Init) !void {
     }
     const graph_ir = &maybe_ir.?;
 
+    if (std.mem.eql(u8, cmd, "output")) {
+        const stored_nodes = try store.listNodes(alloc);
+        var eval_states: std.StringHashMapUnmanaged([]const u8) = .{};
+        for (stored_nodes) |n| {
+            if (n.live_state_json) |ls| {
+                try eval_states.put(alloc, n.node_id, ls);
+            }
+        }
+        const filter_name: ?[]const u8 = if (cfg.positionals.items.len >= 2) cfg.positionals.items[1] else null;
+        if (filter_name) |want| {
+            for (graph_ir.outputs) |o| {
+                if (!std.mem.eql(u8, o.name, want)) continue;
+                const resolved = try substate.hcl_runtime.resolveConfigFull(alloc, o.value_json, &eval_states, &providers);
+                if (cfg.json_output) {
+                    try out.print("{s}\n", .{resolved});
+                } else if (o.sensitive) {
+                    try out.writeAll("(sensitive value)\n");
+                } else {
+                    try out.print("{s}\n", .{resolved});
+                }
+                return;
+            }
+            try out.print("Output not found: {s}\n", .{want});
+            return error.OutputNotFound;
+        }
+        if (cfg.json_output) {
+            try out.writeByte('{');
+            for (graph_ir.outputs, 0..) |o, idx| {
+                if (idx > 0) try out.writeByte(',');
+                const resolved = try substate.hcl_runtime.resolveConfigFull(alloc, o.value_json, &eval_states, &providers);
+                const name_s = try substate.graph_ir.stringifyValue(alloc, .{ .string = o.name });
+                try out.print("{s}:{{\"sensitive\":{},\"value\":{s}}}", .{ name_s, o.sensitive, resolved });
+            }
+            try out.writeAll("}\n");
+        } else if (graph_ir.outputs.len == 0) {
+            try out.writeAll("No outputs defined.\n");
+        } else {
+            for (graph_ir.outputs) |o| {
+                if (o.sensitive) {
+                    try out.print("{s} = (sensitive value)\n", .{o.name});
+                } else {
+                    const resolved = try substate.hcl_runtime.resolveConfigFull(alloc, o.value_json, &eval_states, &providers);
+                    try out.print("{s} = {s}\n", .{ o.name, resolved });
+                }
+            }
+        }
+        return;
+    }
+
     const policy = substate.planner.BlastRadiusPolicy{
         .max_accounts = cfg.max_accounts,
         .max_mutations = cfg.max_mutations,
@@ -1117,8 +1301,12 @@ fn runCli(init: std.process.Init) !void {
             .force_refresh = cfg.force_refresh or std.mem.eql(u8, cmd, "refresh"),
             .refresh_mode = if (std.mem.eql(u8, cmd, "refresh")) .always else cfg.refresh_mode,
             .max_age_sec = cfg.max_age_sec,
+            .max_age_explicit = cfg.max_age_explicit,
             .dep_max_age_sec = cfg.dep_max_age_sec,
             .data_refresh = cfg.data_refresh,
+            .targets = cfg.targets.items,
+            .replace_targets = cfg.replace_targets.items,
+            .parallelism = cfg.parallelism,
             .policy = policy,
         }) catch |err| {
             if (cfg.metrics_out) |mpath| {
@@ -1200,8 +1388,12 @@ fn runCli(init: std.process.Init) !void {
             .force_refresh = cfg.force_refresh,
             .refresh_mode = cfg.refresh_mode,
             .max_age_sec = cfg.max_age_sec,
+            .max_age_explicit = cfg.max_age_explicit,
             .dep_max_age_sec = cfg.dep_max_age_sec,
             .data_refresh = cfg.data_refresh,
+            .targets = cfg.targets.items,
+            .replace_targets = cfg.replace_targets.items,
+            .parallelism = cfg.parallelism,
             .destroy_all = is_destroy,
             .policy = policy,
         }) catch |err| {
@@ -1268,6 +1460,18 @@ fn runCli(init: std.process.Init) !void {
             },
             .chaos_kill_after_apply = chaos_kill,
         }) catch |err| {
+            if (err == error.SubgraphLocked) {
+                const lock_now = substate.executor.nowUnixSeconds(io);
+                if (store.listActiveLeases(alloc, lock_now)) |leases| {
+                    if (leases.len > 0) {
+                        out.print("Subgraph locked by active lease(s) (inspect with `substate locks`):\n", .{}) catch {};
+                        for (leases) |l| {
+                            const rem: i64 = @max(l.expires_at - lock_now, 0);
+                            out.print("  run={s}  fence={d}  expires_in={d}s  node={s}\n", .{ l.run_id, l.fencing_token, rem, l.node_id }) catch {};
+                        }
+                    }
+                } else |_| {}
+            }
             if (cfg.metrics_out) |mpath| {
                 const dur_ms: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds - start_ns, 1_000_000));
                 substate.metrics.writeMetrics(alloc, io, mpath, .{
@@ -1398,7 +1602,7 @@ fn printPlan(alloc: Allocator, out: anytype, plan: *const substate.planner.Graph
     if (plan.check_warnings > 0) {
         try out.print("  [WARN] {d} check assertion(s) failed\n", .{plan.check_warnings});
     }
-    for (plan.items) |item| {
+    for (plan.items) |*item| {
         if (item.action == .NOOP and !item.drifted and !item.imported) continue;
         const data_tag: []const u8 = if (item.kind == .data) switch (item.data_status) {
             .changed => " [re-read: CHANGED]",
@@ -1422,6 +1626,13 @@ fn printPlan(alloc: Allocator, out: anytype, plan: *const substate.planner.Graph
             data_tag,
             unknown_tag,
         });
+        if (item.action.isMutation()) {
+            const diff_text = try substate.planner.formatNodeDiff(alloc, item);
+            defer alloc.free(diff_text);
+            if (diff_text.len > 0) {
+                try out.writeAll(diff_text);
+            }
+        }
     }
 }
 

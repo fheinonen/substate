@@ -3765,3 +3765,432 @@ test "Verification Gate 16: Dependency-Cone Refresh in auto and deps modes" {
         try std.testing.expectEqual(@as(usize, 1), p_del_leaf.deleteCount());
     }
 }
+
+// ============================================================================
+// Verification Gate 17: Scoped Observer Coverage, Event-Only Max-Age, Parallel
+// Wave Planning, Attribute-Level Diffs + Sensitive Masking, Targets, Replaces,
+// Leases/State Inspection, and Root HCL Outputs
+// ============================================================================
+test "Verification Gate 17: Scoped Observers, Parallel Plan, Sensitive Diff, Targets, Locks, State, Outputs" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = Io.Clock.real.now(io).nanoseconds;
+    const db_path = try std.fmt.allocPrint(alloc, "/tmp/substate-gate17-{d}.db", .{tag});
+    defer alloc.free(db_path);
+    defer Io.Dir.cwd().deleteFile(io, db_path) catch {};
+
+    const cloud_file = try std.fmt.allocPrint(alloc, "/tmp/substate-gate17-cloud-{d}.json", .{tag});
+    defer alloc.free(cloud_file);
+    defer Io.Dir.cwd().deleteFile(io, cloud_file) catch {};
+
+    const sq = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sq.graphStore();
+    defer store.deinit();
+
+    // 1. Unit assertions on scoped observer coverage & target pattern matching.
+    {
+        const aws_hbs = [_]gs.ObserverHeartbeatRecord{.{
+            .observer_id = "lambda-acct-a",
+            .mode = "sqs",
+            .sqs_enabled = true,
+            .last_heartbeat_at = 1000,
+            .last_sweep_at = 0,
+            .expires_at = 2000,
+            .scope_provider = "aws",
+            .scope_account = "111122223333",
+            .scope_region = "",
+        }};
+        const aws_a = ir_mod.NodeSpec{
+            .id = "aws_s3_bucket.a",
+            .kind = .resource,
+            .account_id = "111122223333",
+            .region = "eu-north-1",
+            .provider_key = "aws:111122223333",
+            .type_name = "aws_s3_bucket",
+            .config_json = "{}",
+            .depends_on = &.{},
+        };
+        const aws_b = ir_mod.NodeSpec{
+            .id = "aws_s3_bucket.b",
+            .kind = .resource,
+            .account_id = "222233334444",
+            .region = "eu-north-1",
+            .provider_key = "aws:222233334444",
+            .type_name = "aws_s3_bucket",
+            .config_json = "{}",
+            .depends_on = &.{},
+        };
+        const cf_a = ir_mod.NodeSpec{
+            .id = "cloudflare_record.dns",
+            .kind = .resource,
+            .account_id = "111122223333",
+            .region = "global",
+            .provider_key = "cloudflare:default",
+            .type_name = "cloudflare_record",
+            .config_json = "{}",
+            .depends_on = &.{},
+        };
+        const cov_a = planner.evaluateObserverCoverage(&aws_a, &aws_hbs);
+        try std.testing.expect(cov_a.covered);
+        try std.testing.expect(cov_a.event_only);
+        const cov_b = planner.evaluateObserverCoverage(&aws_b, &aws_hbs);
+        try std.testing.expect(!cov_b.covered);
+        const cov_cf = planner.evaluateObserverCoverage(&cf_a, &aws_hbs);
+        try std.testing.expect(!cov_cf.covered);
+
+        try std.testing.expect(planner.matchesTargetPattern("module.net.aws_vpc.main", "module.net"));
+        try std.testing.expect(planner.matchesTargetPattern("aws_subnet.pub[\"a\"]", "aws_subnet.pub"));
+        try std.testing.expect(!planner.matchesTargetPattern("module.network.aws_vpc.main", "module.net"));
+    }
+
+    // 2. Multi-account graph + sensitive attribute + parallel wave planning (6 independent buckets).
+    const makeIr = struct {
+        fn build(a: std.mem.Allocator, cloud: []const u8, env_a: []const u8, secret_a: []const u8, env_b: []const u8) ![]u8 {
+            return std.fmt.allocPrint(a,
+                \\{{
+                \\  "ir_version": 1,
+                \\  "providers": {{
+                \\    "aws:111122223333": {{
+                \\      "binary": "{s}",
+                \\      "args": ["--protocol=6"],
+                \\      "env": {{ "TESTPROVIDER_STATE_FILE": "{s}" }},
+                \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333" }}
+                \\    }},
+                \\    "aws:222233334444": {{
+                \\      "binary": "{s}",
+                \\      "args": ["--protocol=6"],
+                \\      "env": {{ "TESTPROVIDER_STATE_FILE": "{s}" }},
+                \\      "config": {{ "region": "eu-north-1", "account_id": "222233334444" }}
+                \\    }}
+                \\  }},
+                \\  "nodes": [
+                \\    {{
+                \\      "id": "aws_s3_bucket.acct_a",
+                \\      "account_id": "111122223333",
+                \\      "region": "eu-north-1",
+                \\      "provider_key": "aws:111122223333",
+                \\      "type": "aws_s3_bucket",
+                \\      "config": {{ "bucket": "gate17-a", "secret_token": "{s}", "tags": {{ "Env": "{s}" }} }}
+                \\    }},
+                \\    {{
+                \\      "id": "aws_s3_bucket.acct_b",
+                \\      "account_id": "222233334444",
+                \\      "region": "eu-north-1",
+                \\      "provider_key": "aws:222233334444",
+                \\      "type": "aws_s3_bucket",
+                \\      "config": {{ "bucket": "gate17-b", "tags": {{ "Env": "{s}" }} }}
+                \\    }},
+                \\    {{
+                \\      "id": "aws_s3_bucket.w1",
+                \\      "account_id": "111122223333",
+                \\      "region": "eu-north-1",
+                \\      "provider_key": "aws:111122223333",
+                \\      "type": "aws_s3_bucket",
+                \\      "config": {{ "bucket": "gate17-w1" }}
+                \\    }},
+                \\    {{
+                \\      "id": "aws_s3_bucket.w2",
+                \\      "account_id": "111122223333",
+                \\      "region": "eu-north-1",
+                \\      "provider_key": "aws:111122223333",
+                \\      "type": "aws_s3_bucket",
+                \\      "config": {{ "bucket": "gate17-w2" }}
+                \\    }},
+                \\    {{
+                \\      "id": "aws_s3_bucket.w3",
+                \\      "account_id": "111122223333",
+                \\      "region": "eu-north-1",
+                \\      "provider_key": "aws:111122223333",
+                \\      "type": "aws_s3_bucket",
+                \\      "config": {{ "bucket": "gate17-w3" }}
+                \\    }},
+                \\    {{
+                \\      "id": "aws_s3_bucket.w4",
+                \\      "account_id": "111122223333",
+                \\      "region": "eu-north-1",
+                \\      "provider_key": "aws:111122223333",
+                \\      "type": "aws_s3_bucket",
+                \\      "config": {{ "bucket": "gate17-w4" }}
+                \\    }}
+                \\  ]
+                \\}}
+            , .{ testproviderBin(), cloud, testproviderBin(), cloud, secret_a, env_a, env_b });
+        }
+    }.build;
+
+    const ir1_json = try makeIr(alloc, cloud_file, "v1", "top-secret-v1", "v1");
+    defer alloc.free(ir1_json);
+    var ir1 = try ir_mod.parseGraphIR(alloc, ir1_json);
+    defer ir1.deinit();
+
+    const ir2_json = try makeIr(alloc, cloud_file, "v2", "top-secret-v2", "v2");
+    defer alloc.free(ir2_json);
+    var ir2 = try ir_mod.parseGraphIR(alloc, ir2_json);
+    defer ir2.deinit();
+
+    const client = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer client.deinit();
+
+    var pm1 = planner.ProviderManager.init(alloc, io, client, &ir1, null);
+    defer pm1.deinit();
+
+    // Bootstrap apply (all 6 resources created cleanly in parallel wave 0).
+    var p_init = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{ .parallelism = 4 });
+    defer p_init.deinit();
+    const s_init = try executor.applyPlan(alloc, io, store, &pm1, &ir1, &p_init, .{ .run_id = "gate17-init" });
+    try std.testing.expectEqual(@as(usize, 6), s_init.created);
+
+    // 3. Parallel wave refresh (parallelism=4) produces the exact same SHA-256 digest as sequential (parallelism=1).
+    {
+        var p_par = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{ .refresh_mode = .always, .parallelism = 4 });
+        defer p_par.deinit();
+        var p_seq = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{ .refresh_mode = .always, .parallelism = 1 });
+        defer p_seq.deinit();
+        try std.testing.expectEqual(@as(usize, 6), p_par.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 6), p_seq.refreshed_count);
+        const d_par = try p_par.computeDigestHex(alloc);
+        const d_seq = try p_seq.computeDigestHex(alloc);
+        try std.testing.expectEqualStrings(&d_seq, &d_par);
+    }
+
+    // 4. Scoped event-only observer for account 111122223333 ONLY (last_sweep_at=0):
+    //    Backdate all 6 nodes to 67m ago (> 1h polling default, < 24h event-only default).
+    //    - Account 111122223333 nodes stay on fast-path (event-only 24h ceiling!).
+    //    - Account 222233334444 (uninstrumented!) refreshes live (1 refreshed)!
+    const now = executor.nowUnixSeconds(io);
+    try store.recordObserverHeartbeatScoped("lambda-acct-a", "sqs", true, now, 0, 1800, "aws", "111122223333", "");
+    const all_ids = [_][]const u8{
+        "aws_s3_bucket.acct_a",
+        "aws_s3_bucket.acct_b",
+        "aws_s3_bucket.w1",
+        "aws_s3_bucket.w2",
+        "aws_s3_bucket.w3",
+        "aws_s3_bucket.w4",
+    };
+    for (all_ids) |id| {
+        var rec = (try store.getNode(alloc, id)).?;
+        defer rec.deinit(alloc);
+        try store.updateObservedState(id, rec.live_state_json, rec.private_state_blob, rec.identity_json, .CLEAN, now - 4000);
+    }
+    {
+        var p_scoped = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{});
+        defer p_scoped.deinit();
+        try std.testing.expectEqual(@as(usize, 1), p_scoped.refreshed_count);
+    }
+    // Explicit --max-age 600 overrides event-only 24h default and refreshes all 6!
+    for (all_ids) |id| {
+        var rec = (try store.getNode(alloc, id)).?;
+        defer rec.deinit(alloc);
+        try store.updateObservedState(id, rec.live_state_json, rec.private_state_blob, rec.identity_json, .CLEAN, now - 4000);
+    }
+    {
+        var p_explicit = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{ .max_age_sec = 600, .max_age_explicit = true });
+        defer p_explicit.deinit();
+        try std.testing.expectEqual(@as(usize, 6), p_explicit.refreshed_count);
+    }
+
+    // 5. Attribute-level diff + provider-schema sensitive masking + --target + --replace!
+    var pm2 = planner.ProviderManager.init(alloc, io, client, &ir2, null);
+    defer pm2.deinit();
+    {
+        // `--target aws_s3_bucket.acct_a` mutates ONLY acct_a (ignoring acct_b's edit!).
+        const targets = [_][]const u8{"aws_s3_bucket.acct_a"};
+        var p_tgt = try planner.planGraph(alloc, io, store, &pm2, &ir2, .{ .targets = &targets });
+        defer p_tgt.deinit();
+        try std.testing.expectEqual(@as(usize, 1), p_tgt.mutationCount());
+        var saw_a = false;
+        for (p_tgt.items) |*item| {
+            if (std.mem.eql(u8, item.node_id, "aws_s3_bucket.acct_a")) {
+                saw_a = true;
+                try std.testing.expectEqual(planner.PlanAction.UPDATE, item.action);
+                try std.testing.expect(item.sensitive_attrs.len > 0);
+                const diff = try planner.formatNodeDiff(alloc, item);
+                defer alloc.free(diff);
+                try std.testing.expect(std.mem.indexOf(u8, diff, "~ tags.Env = \"v1\" -> \"v2\"") != null);
+                try std.testing.expect(std.mem.indexOf(u8, diff, "~ secret_token = (sensitive value) -> (sensitive value)") != null);
+                try std.testing.expect(std.mem.indexOf(u8, diff, "top-secret-v1") == null);
+                try std.testing.expect(std.mem.indexOf(u8, diff, "top-secret-v2") == null);
+            } else if (std.mem.eql(u8, item.node_id, "aws_s3_bucket.acct_b")) {
+                try std.testing.expectEqual(planner.PlanAction.NOOP, item.action);
+            }
+        }
+        try std.testing.expect(saw_a);
+    }
+    {
+        // `--replace aws_s3_bucket.w1` forces REPLACE even when w1 config is unchanged!
+        const rep = [_][]const u8{"aws_s3_bucket.w1"};
+        var p_rep = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{ .replace_targets = &rep });
+        defer p_rep.deinit();
+        try std.testing.expectEqual(@as(usize, 1), p_rep.replaceCount());
+        for (p_rep.items) |*item| {
+            if (std.mem.eql(u8, item.node_id, "aws_s3_bucket.w1")) {
+                try std.testing.expectEqual(planner.PlanAction.REPLACE, item.action);
+                const diff = try planner.formatNodeDiff(alloc, item);
+                defer alloc.free(diff);
+                try std.testing.expect(std.mem.indexOf(u8, diff, "cli.--replace") != null);
+            }
+        }
+    }
+
+    // 6. Active lease inspection (`listActiveLeases`) + CLI `substate locks`, `state`, and `output`!
+    {
+        const seed = [_][]const u8{"aws_s3_bucket.w2"};
+        var lr = try store.acquireSubgraphLease(alloc, &seed, "gate17-lock-holder", now, 120);
+        defer lr.deinit(alloc);
+
+        const active = try store.listActiveLeases(alloc, now);
+        defer {
+            for (active) |*l| l.deinit(alloc);
+            alloc.free(active);
+        }
+        try std.testing.expectEqual(@as(usize, 1), active.len);
+        try std.testing.expectEqualStrings("gate17-lock-holder", active[0].run_id);
+        try std.testing.expectEqualStrings("aws_s3_bucket.w2", active[0].node_id);
+
+        try store.releaseLease("gate17-lock-holder");
+    }
+
+    // 7. End-to-end CLI `substate apply` + `substate output` (sensitive masked vs --json) + `substate state list/show/rm`!
+    const hcl_dir = try std.fmt.allocPrint(alloc, "/tmp/substate-gate17-hcl-{d}", .{tag});
+    defer alloc.free(hcl_dir);
+    defer Io.Dir.cwd().deleteTree(io, hcl_dir) catch {};
+    try Io.Dir.cwd().createDirPath(io, hcl_dir);
+
+    const hcl_main = try std.fmt.allocPrint(alloc, "{s}/main.tf", .{hcl_dir});
+    defer alloc.free(hcl_main);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = hcl_main,
+        .data =
+        \\resource "aws_s3_bucket" "demo" {
+        \\  bucket       = "gate17-hcl-out"
+        \\  secret_token = "never-print-me"
+        \\}
+        \\
+        \\output "bucket_id" {
+        \\  value = aws_s3_bucket.demo.id
+        \\}
+        \\
+        \\output "api_secret" {
+        \\  value     = "super-secret-output-99"
+        \\  sensitive = true
+        \\}
+        \\
+        ,
+    });
+
+    const cli_db = try std.fmt.allocPrint(alloc, "/tmp/substate-gate17-cli-{d}.db", .{tag});
+    defer alloc.free(cli_db);
+    defer Io.Dir.cwd().deleteFile(io, cli_db) catch {};
+    const cloud_env = try std.fmt.allocPrint(alloc, "TESTPROVIDER_STATE_FILE={s}", .{cloud_file});
+    defer alloc.free(cloud_env);
+
+    const runCliCapture = struct {
+        fn exec(a: std.mem.Allocator, io_ctx: Io, argv: []const []const u8) ![]u8 {
+            var child = try std.process.spawn(io_ctx, .{
+                .argv = argv,
+                .stdin = .ignore,
+                .stdout = .pipe,
+                .stderr = .pipe,
+            });
+            var out_b: std.ArrayList(u8) = .empty;
+            errdefer out_b.deinit(a);
+            if (child.stdout) |sf| {
+                var tmp_b: [4096]u8 = undefined;
+                while (true) {
+                    var sl = [_][]u8{&tmp_b};
+                    const n = sf.readStreaming(io_ctx, &sl) catch break;
+                    if (n == 0) break;
+                    try out_b.appendSlice(a, tmp_b[0..n]);
+                }
+                sf.close(io_ctx);
+                child.stdout = null;
+            }
+            if (child.stderr) |ef| {
+                var tmp_b: [4096]u8 = undefined;
+                while (true) {
+                    var sl = [_][]u8{&tmp_b};
+                    const n = ef.readStreaming(io_ctx, &sl) catch break;
+                    if (n == 0) break;
+                }
+                ef.close(io_ctx);
+                child.stderr = null;
+            }
+            const term = try child.wait(io_ctx);
+            switch (term) {
+                .exited => |code| try std.testing.expectEqual(@as(u8, 0), code),
+                else => return error.TestUnexpectedResult,
+            }
+            return try out_b.toOwnedSlice(a);
+        }
+    }.exec;
+
+    // 7a. `substate plan` shows attribute diff with secret_token masked!
+    {
+        const plan_out = try runCliCapture(alloc, io, &.{
+            "/usr/bin/env",    cloud_env,      substateBin(), "plan",      hcl_dir,
+            "--db",            cli_db,         "--tfshim",    tfshimBin(), "--provider",
+            testproviderBin(), "--no-refresh",
+        });
+        defer alloc.free(plan_out);
+        try std.testing.expect(std.mem.indexOf(u8, plan_out, "+ bucket = \"gate17-hcl-out\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, plan_out, "+ secret_token = (sensitive value)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, plan_out, "never-print-me") == null);
+    }
+
+    // 7b. `substate apply`
+    {
+        const apply_out = try runCliCapture(alloc, io, &.{
+            "/usr/bin/env",    cloud_env,      substateBin(), "apply",     hcl_dir,
+            "--db",            cli_db,         "--tfshim",    tfshimBin(), "--provider",
+            testproviderBin(), "--no-refresh",
+        });
+        defer alloc.free(apply_out);
+        try std.testing.expect(std.mem.indexOf(u8, apply_out, "created=1") != null);
+    }
+
+    // 7c. `substate output` masks sensitive output in text mode and exposes structured JSON with --json!
+    {
+        const text_out = try runCliCapture(alloc, io, &.{
+            "/usr/bin/env",    cloud_env, substateBin(), "output",    hcl_dir,
+            "--db",            cli_db,    "--tfshim",    tfshimBin(), "--provider",
+            testproviderBin(),
+        });
+        defer alloc.free(text_out);
+        try std.testing.expect(std.mem.indexOf(u8, text_out, "bucket_id = \"gate17-hcl-out\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text_out, "api_secret = (sensitive value)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text_out, "super-secret-output-99") == null);
+
+        const json_out = try runCliCapture(alloc, io, &.{
+            "/usr/bin/env",    cloud_env, substateBin(), "output",    hcl_dir,
+            "--db",            cli_db,    "--tfshim",    tfshimBin(), "--provider",
+            testproviderBin(), "--json",
+        });
+        defer alloc.free(json_out);
+        try std.testing.expect(std.mem.indexOf(u8, json_out, "\"bucket_id\":{\"sensitive\":false,\"value\":\"gate17-hcl-out\"}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, json_out, "\"api_secret\":{\"sensitive\":true,\"value\":\"super-secret-output-99\"}") != null);
+    }
+
+    // 7d. `substate state list`, `state show`, `locks`, and `state rm`!
+    {
+        const list_out = try runCliCapture(alloc, io, &.{ substateBin(), "state", "list", "--db", cli_db });
+        defer alloc.free(list_out);
+        try std.testing.expect(std.mem.indexOf(u8, list_out, "aws_s3_bucket.demo") != null);
+
+        const show_out = try runCliCapture(alloc, io, &.{ substateBin(), "state", "show", "aws_s3_bucket.demo", "--db", cli_db });
+        defer alloc.free(show_out);
+        try std.testing.expect(std.mem.indexOf(u8, show_out, "type             = aws_s3_bucket") != null);
+
+        const locks_out = try runCliCapture(alloc, io, &.{ substateBin(), "locks", "--db", cli_db });
+        defer alloc.free(locks_out);
+        try std.testing.expect(std.mem.indexOf(u8, locks_out, "No active subgraph leases.") != null);
+
+        const rm_out = try runCliCapture(alloc, io, &.{ substateBin(), "state", "rm", "aws_s3_bucket.demo", "--db", cli_db });
+        defer alloc.free(rm_out);
+        try std.testing.expect(std.mem.indexOf(u8, rm_out, "Removed 'aws_s3_bucket.demo'") != null);
+
+        const list_after = try runCliCapture(alloc, io, &.{ substateBin(), "state", "list", "--db", cli_db });
+        defer alloc.free(list_after);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.trim(u8, list_after, " \t\r\n").len);
+    }
+}

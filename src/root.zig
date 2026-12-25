@@ -11,6 +11,7 @@ pub const dag = @import("engine/dag.zig");
 pub const scheduler = @import("engine/scheduler.zig");
 pub const resilience = @import("engine/resilience.zig");
 pub const metrics = @import("engine/metrics.zig");
+pub const hcl_runtime = @import("engine/hcl_runtime.zig");
 pub const planner = @import("engine/planner.zig");
 pub const executor = @import("engine/executor.zig");
 pub const observer = @import("engine/observer.zig");
