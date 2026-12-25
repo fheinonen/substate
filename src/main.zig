@@ -38,9 +38,10 @@ const usage_text =
     \\  --shadow                       Strict read-only shadow mode (never acquires locks or mutates)
     \\  --refresh                      Force live refresh on all nodes during plan/apply
     \\  --no-refresh                   Trust cached state without requiring an active `substate observe` heartbeat
-    \\  --refresh-mode <mode>          Plan refresh policy: auto (default: full refresh unless observer active), always, cached
+    \\  --refresh-mode <mode>          Plan refresh policy: auto (default: observer fast-path + stale dep cone), deps, always, cached
     \\  --data-refresh <mode>          Data source policy: impure (default: re-read external/http/local), all, cached
-    \\  --max-age <sec>                Per-node staleness ceiling in seconds (default: 3600 = 1h; 0 = disable)
+    \\  --max-age <sec>                Per-node fleet staleness ceiling in seconds (default: 3600 = 1h; 0 = disable)
+    \\  --dep-max-age <sec>            Upstream dependency staleness ceiling in auto mode (default: 300 = 5m; 0 = disable)
     \\  --account <id>                 Cloud account / Azure subscription ID for import-tfstate / export-tfstate filter
     \\  --region <region>              Default AWS region (default: eu-north-1)
     \\  --prefix <str>                 Node ID prefix for import-tfstate / export-tfstate / observe-pause / observe-resume
@@ -127,6 +128,7 @@ const CliConfig = struct {
     force_refresh: bool = false,
     refresh_mode: substate.planner.RefreshMode = .auto,
     max_age_sec: i64 = substate.planner.DEFAULT_MAX_AGE_SEC,
+    dep_max_age_sec: i64 = substate.planner.DEFAULT_DEP_MAX_AGE_SEC,
     data_refresh: substate.planner.DataRefreshMode = .impure,
     account_id: []const u8 = "111122223333",
     account_filter: ?[]const u8 = null,
@@ -310,6 +312,9 @@ fn runCli(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--max-age") and i + 1 < args.len) {
             i += 1;
             cfg.max_age_sec = try std.fmt.parseInt(i64, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "--dep-max-age") and i + 1 < args.len) {
+            i += 1;
+            cfg.dep_max_age_sec = try std.fmt.parseInt(i64, args[i], 10);
         } else if (std.mem.eql(u8, arg, "--account") and i + 1 < args.len) {
             i += 1;
             cfg.account_id = args[i];
@@ -1112,6 +1117,7 @@ fn runCli(init: std.process.Init) !void {
             .force_refresh = cfg.force_refresh or std.mem.eql(u8, cmd, "refresh"),
             .refresh_mode = if (std.mem.eql(u8, cmd, "refresh")) .always else cfg.refresh_mode,
             .max_age_sec = cfg.max_age_sec,
+            .dep_max_age_sec = cfg.dep_max_age_sec,
             .data_refresh = cfg.data_refresh,
             .policy = policy,
         }) catch |err| {
@@ -1194,6 +1200,7 @@ fn runCli(init: std.process.Init) !void {
             .force_refresh = cfg.force_refresh,
             .refresh_mode = cfg.refresh_mode,
             .max_age_sec = cfg.max_age_sec,
+            .dep_max_age_sec = cfg.dep_max_age_sec,
             .data_refresh = cfg.data_refresh,
             .destroy_all = is_destroy,
             .policy = policy,
@@ -1362,18 +1369,32 @@ fn printPlan(alloc: Allocator, out: anytype, plan: *const substate.planner.Graph
     const eval_ms = @divTrunc(plan.local_eval_ns, 1_000_000);
     const mode_label: []const u8 = if (shadow_mode)
         "shadow-readonly"
+    else if (plan.refresh_mode == .deps)
+        "deps-refresh"
     else if (plan.fast_path_enabled)
         (if (plan.observer_active) "fast-path, observer active" else "fast-path, --no-refresh")
     else
         (if (plan.observer_active) "full-refresh, --refresh" else "full-refresh, no active observer");
-    try out.print("Plan ({s}): {d} nodes, {d} mutations, {d} drifted, {d} refreshed ({d}ms)\n", .{
-        mode_label,
-        plan.items.len,
-        plan.mutationCount(),
-        plan.driftCount(),
-        plan.refreshed_count,
-        eval_ms,
-    });
+    if (plan.dep_refreshed_count > 0) {
+        try out.print("Plan ({s}): {d} nodes, {d} mutations, {d} drifted, {d} refreshed ({d} upstream deps) ({d}ms)\n", .{
+            mode_label,
+            plan.items.len,
+            plan.mutationCount(),
+            plan.driftCount(),
+            plan.refreshed_count,
+            plan.dep_refreshed_count,
+            eval_ms,
+        });
+    } else {
+        try out.print("Plan ({s}): {d} nodes, {d} mutations, {d} drifted, {d} refreshed ({d}ms)\n", .{
+            mode_label,
+            plan.items.len,
+            plan.mutationCount(),
+            plan.driftCount(),
+            plan.refreshed_count,
+            eval_ms,
+        });
+    }
     if (plan.check_warnings > 0) {
         try out.print("  [WARN] {d} check assertion(s) failed\n", .{plan.check_warnings});
     }

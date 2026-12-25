@@ -183,9 +183,16 @@ pub fn computeNodeStateHash(rec: ?*const gs.NodeRecord) [32]u8 {
 }
 
 pub const RefreshMode = enum {
-    /// Safe default: use 0 ms local fast-path ONLY when an active `substate observe` heartbeat
-    /// exists in GraphStore (and node age <= max_age_sec); otherwise refresh all tracked nodes live.
+    /// Safe default: when an active `substate observe` heartbeat exists in GraphStore,
+    /// fast-path unrelated CLEAN nodes (capped by `max_age_sec`), while automatically
+    /// refreshing any transitive upstream dependency of a changed/deleted node whose
+    /// `last_observed_at` is older than `dep_max_age_sec` (default 5m). When no active
+    /// observer exists, fail safe to full live refresh.
     auto,
+    /// Refresh changed/dirty/drifted nodes plus their transitive upstream dependency cone
+    /// (`--refresh-mode deps`), keeping unrelated CLEAN nodes on the 0 ms fast path even
+    /// without an active observer.
+    deps,
     /// Always refresh all tracked nodes live (`--refresh`).
     always,
     /// Explicitly trust cached state without requiring an active observer (`--no-refresh`).
@@ -193,6 +200,7 @@ pub const RefreshMode = enum {
 
     pub fn parse(raw: []const u8) !RefreshMode {
         if (std.mem.eql(u8, raw, "auto")) return .auto;
+        if (std.mem.eql(u8, raw, "deps")) return .deps;
         if (std.mem.eql(u8, raw, "always")) return .always;
         if (std.mem.eql(u8, raw, "cached")) return .cached;
         return error.InvalidRefreshMode;
@@ -206,6 +214,8 @@ pub const GraphPlan = struct {
     touched_accounts: [][]const u8,
     existing_tracked_count: usize = 0,
     refreshed_count: usize,
+    dep_refreshed_count: usize = 0,
+    refresh_mode: RefreshMode = .auto,
     observer_active: bool = false,
     fast_path_enabled: bool = false,
     check_warnings: usize = 0,
@@ -494,20 +504,30 @@ pub const ProviderManager = struct {
 };
 
 pub const DEFAULT_MAX_AGE_SEC: i64 = 3600; // 1 hour
+pub const DEFAULT_DEP_MAX_AGE_SEC: i64 = 300; // 5 minutes
 
 pub const PlanOptions = struct {
     shadow_mode: bool = false,
     force_refresh: bool = false,
     /// Safe default `.auto`: refreshes tracked nodes live unless an active `substate observe`
-    /// heartbeat is present in GraphStore. Set `.cached` (`--no-refresh`) to explicitly trust
-    /// cached state without an observer, or `.always` (`--refresh`) to force full refresh.
+    /// heartbeat is present in GraphStore, and refreshes transitive upstream dependencies of
+    /// changed/deleted nodes when their `last_observed_at` exceeds `dep_max_age_sec`.
+    /// Set `.deps` (`--refresh-mode deps`) to refresh only changed nodes + their upstream
+    /// dependency cone, `.cached` (`--no-refresh`) to trust cached state, or `.always` (`--refresh`)
+    /// to force full refresh.
     refresh_mode: RefreshMode = .auto,
     refresh_dirty: bool = true,
     destroy_all: bool = false,
-    /// Staleness fail-safe in seconds (default: 3600 = 1h; 0 = disabled). Clean nodes whose
-    /// `last_observed_at` is older than `max_age_sec` are refreshed automatically via `resource.read`
-    /// even when an observer heartbeat is active.
+    /// Staleness fail-safe in seconds for the whole fleet (default: 3600 = 1h; 0 = disabled).
+    /// Clean nodes whose `last_observed_at` is older than `max_age_sec` are refreshed
+    /// automatically via `resource.read` even when an observer heartbeat is active.
     max_age_sec: i64 = DEFAULT_MAX_AGE_SEC,
+    /// Staleness ceiling in seconds for transitive upstream dependencies of changed/deleted nodes
+    /// in `.auto` mode (default: 300 = 5m; 0 = disabled). When an active observer has not
+    /// background-refreshed an upstream dependency within `dep_max_age_sec` (e.g. event-only
+    /// `observe-lambda` or slow backup sweeps), `planGraph` refreshes that upstream dependency
+    /// live before planning the change while keeping unrelated nodes on the 0 ms fast path.
+    dep_max_age_sec: i64 = DEFAULT_DEP_MAX_AGE_SEC,
     /// Controls when read-only `data` sources are re-evaluated during `plan`:
     /// `.impure` (default) always re-runs unobservable external/script/HTTP/local data sources
     /// while fast-path caching observable cloud data sources.
@@ -531,8 +551,9 @@ pub fn isImpureDataSource(type_name: []const u8) bool {
 
 /// Computes a topological DAG plan comparing the desired Graph IR against live state in `store`.
 /// By default (`.auto`), clean unchanged nodes use the 0 ms local fast path ONLY when an active
-/// `substate observe` heartbeat is present in `store`; otherwise `planGraph` fails safe and
-/// refreshes tracked resources live via `resource.read`.
+/// `substate observe` heartbeat is present in `store`; upstream dependencies of changed/deleted
+/// nodes are refreshed automatically whenever their `last_observed_at` exceeds `dep_max_age_sec`.
+/// Without an active observer, `.auto` fails safe and refreshes tracked resources live.
 pub fn planGraph(
     alloc: Allocator,
     io: Io,
@@ -544,9 +565,10 @@ pub fn planGraph(
     const start_ns = Io.Clock.awake.now(io).nanoseconds;
     const plan_now_sec: i64 = @intCast(@divTrunc(Io.Clock.real.now(io).nanoseconds, std.time.ns_per_s));
     const observer_active = try store.hasActiveObserver(plan_now_sec);
+    const effective_refresh_mode: RefreshMode = if (opts.force_refresh) .always else opts.refresh_mode;
     const effective_force_refresh = opts.force_refresh or switch (opts.refresh_mode) {
         .always => true,
-        .cached => false,
+        .cached, .deps => false,
         .auto => providers != null and !observer_active,
     };
     const fast_path_enabled = !opts.shadow_mode and !effective_force_refresh;
@@ -734,6 +756,115 @@ pub fn planGraph(
     defer touched_accounts_set.deinit(alloc);
 
     var refreshed_count: usize = 0;
+    var dep_refreshed_count: usize = 0;
+
+    // Lazily cached stored edges (loaded only when deletes exist; reused in Step 4).
+    var cached_stored_edges: ?[]gs.EdgeRecord = null;
+    defer if (cached_stored_edges) |se| {
+        for (se) |*e| e.deinit(alloc);
+        alloc.free(se);
+    };
+
+    // 3b. Pre-pass: compute transitive upstream dependency cone (`upstream_of_change`) of all
+    //     directly changed, newly added, deleted, drifted, or provider-upgraded nodes so that
+    //     in `.auto` mode (when an upstream dependency hasn't been background-refreshed within
+    //     `dep_max_age_sec`) or `.deps` mode, upstream dependencies are refreshed BEFORE planning
+    //     the change — catching out-of-band upstream drift/deletion while keeping unrelated
+    //     CLEAN nodes on the 0 ms fast path.
+    var upstream_of_change: std.StringHashMapUnmanaged(void) = .{};
+    defer upstream_of_change.deinit(alloc);
+
+    const dep_cone_enabled = !opts.destroy_all and !opts.shadow_mode and !effective_force_refresh and
+        providers != null and
+        (effective_refresh_mode == .deps or (effective_refresh_mode == .auto and opts.dep_max_age_sec > 0));
+
+    if (dep_cone_enabled) {
+        var bfs_queue: std.ArrayList([]const u8) = .empty;
+        defer bfs_queue.deinit(alloc);
+        var expanded: std.StringHashMapUnmanaged(void) = .{};
+        defer expanded.deinit(alloc);
+
+        // Seed 1: directly changed / new / drifted / reconcile-needed / provider-upgraded IR nodes.
+        for (graph_ir.nodes) |*spec| {
+            if (spec.kind == .ephemeral) continue;
+            const st = stored_map.get(spec.id);
+            const cfg_same = if (st) |s|
+                if (s.desired_config_json) |pc|
+                    std.mem.eql(u8, pc, spec.config_json) or ir_mod.jsonEqual(alloc, pc, spec.config_json)
+                else
+                    false
+            else
+                false;
+            const desired_pv = resolveDesiredProviderVersion(graph_ir, spec.provider_key);
+            const pv_same = if (desired_pv) |dv|
+                if (st) |s|
+                    if (s.provider_version) |pv| std.mem.eql(u8, pv, dv) else false
+                else
+                    false
+            else
+                true;
+            const is_direct_change = (st == null) or (st.?.live_state_json == null) or
+                (st.?.status != .CLEAN) or !cfg_same or !pv_same;
+            if (is_direct_change) {
+                const gop = try expanded.getOrPut(alloc, spec.id);
+                if (!gop.found_existing) try bfs_queue.append(alloc, spec.id);
+            }
+        }
+
+        // Seed 2: deleted nodes (tracked in store, absent from IR, and not `removed { destroy = false }`).
+        var has_delete_seeds = false;
+        for (existing_nodes) |*n| {
+            if (isDataNode(n.node_id, &ir_map)) continue;
+            if (!ir_map.contains(n.node_id) and n.live_state_json != null and !removed_forget_set.contains(n.node_id)) {
+                has_delete_seeds = true;
+                const gop = try expanded.getOrPut(alloc, n.node_id);
+                if (!gop.found_existing) try bfs_queue.append(alloc, n.node_id);
+            }
+        }
+
+        var stored_incoming: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .{};
+        defer {
+            var it = stored_incoming.valueIterator();
+            while (it.next()) |l| l.deinit(alloc);
+            stored_incoming.deinit(alloc);
+        }
+        if (has_delete_seeds) {
+            cached_stored_edges = try store.listEdges(alloc);
+            for (cached_stored_edges.?) |e| {
+                const gop = try stored_incoming.getOrPut(alloc, e.to_node_id);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(alloc, e.from_node_id);
+            }
+        }
+
+        // Reverse-BFS from all change seeds over IR incoming edges, replace_triggered_by,
+        // and stored edges (for deleted nodes).
+        var q_idx: usize = 0;
+        while (q_idx < bfs_queue.items.len) : (q_idx += 1) {
+            const cur = bfs_queue.items[q_idx];
+            if (incoming_edges.get(cur)) |elist| {
+                for (elist.items) |e| {
+                    try upstream_of_change.put(alloc, e.from_node_id, {});
+                    const gop = try expanded.getOrPut(alloc, e.from_node_id);
+                    if (!gop.found_existing) try bfs_queue.append(alloc, e.from_node_id);
+                }
+            }
+            if (ir_map.get(cur)) |spec| {
+                for (spec.lifecycle.replace_triggered_by) |trig_id| {
+                    try upstream_of_change.put(alloc, trig_id, {});
+                    const gop = try expanded.getOrPut(alloc, trig_id);
+                    if (!gop.found_existing) try bfs_queue.append(alloc, trig_id);
+                }
+            }
+            if (stored_incoming.get(cur)) |slist| {
+                for (slist.items) |from_id| {
+                    try upstream_of_change.put(alloc, from_id, {});
+                    const gop = try expanded.getOrPut(alloc, from_id);
+                    if (!gop.found_existing) try bfs_queue.append(alloc, from_id);
+                }
+            }
+        }
+    }
 
     if (!opts.destroy_all) {
         for (sorted_ids) |nid| {
@@ -814,8 +945,16 @@ pub fn planGraph(
             else
                 true;
 
-            const is_stale = opts.max_age_sec > 0 and stored != null and
+            const is_stale = effective_refresh_mode != .deps and opts.max_age_sec > 0 and stored != null and
                 (stored.?.last_observed_at <= 0 or (plan_now_sec - stored.?.last_observed_at) > opts.max_age_sec);
+
+            const in_dep_cone = upstream_of_change.contains(nid);
+            const is_dep_stale = in_dep_cone and stored != null and stored.?.live_state_json != null and switch (effective_refresh_mode) {
+                .always, .cached => false,
+                .deps => true,
+                .auto => opts.dep_max_age_sec > 0 and
+                    (stored.?.last_observed_at <= 0 or (plan_now_sec - stored.?.last_observed_at) > opts.dep_max_age_sec),
+            };
 
             if (spec.kind == .data) {
                 const policy_refresh = switch (opts.data_refresh) {
@@ -823,9 +962,10 @@ pub fn planGraph(
                     .cached => false,
                     .impure => isImpureDataSource(spec.type_name),
                 };
-                const needs_read = effective_force_refresh or opts.shadow_mode or policy_refresh or
+                const base_needs_read = effective_force_refresh or opts.shadow_mode or policy_refresh or
                     stored == null or stored.?.live_state_json == null or stored.?.status != .CLEAN or
                     !config_unchanged or !provider_version_unchanged or is_stale or has_dirty_dep;
+                const needs_read = base_needs_read or is_dep_stale;
 
                 var data_state: ?[]const u8 = null;
                 var resolved_data_cfg: ?[]const u8 = null;
@@ -853,6 +993,7 @@ pub fn planGraph(
                             if (dres.has_error_diag) return error.ProviderDiagnosticError;
                             data_state = try alloc.dupe(u8, dres.state_json);
                             refreshed_count += 1;
+                            if (is_dep_stale and !base_needs_read) dep_refreshed_count += 1;
 
                             const output_changed = stored == null or stored.?.live_state_json == null or
                                 !ir_mod.jsonEqual(alloc, stored.?.live_state_json.?, data_state.?);
@@ -861,6 +1002,9 @@ pub fn planGraph(
                                 try dirty_upstream.put(alloc, nid, {});
                             } else {
                                 data_status = .unchanged;
+                                if (!opts.shadow_mode and stored != null and stored.?.status == .CLEAN) {
+                                    store.markNodeStatus(nid, .CLEAN, plan_now_sec) catch {};
+                                }
                             }
                             try eval_states.put(alloc, nid, try alloc.dupe(u8, data_state.?));
                         }
@@ -927,7 +1071,7 @@ pub fn planGraph(
             const has_preconditions = spec.lifecycle.preconditions.len > 0;
 
             const is_clean_local = !effective_force_refresh and !opts.shadow_mode and !has_dirty_dep and !is_stale and
-                !force_replace_trigger and !has_pending_import and !has_preconditions and
+                !is_dep_stale and !force_replace_trigger and !has_pending_import and !has_preconditions and
                 provider_version_unchanged and
                 stored != null and stored.?.status == .CLEAN and stored.?.live_state_json != null and config_unchanged;
 
@@ -982,6 +1126,7 @@ pub fn planGraph(
 
             var drifted = (stored != null and stored.?.status == .DRIFTED);
             var imported = false;
+            var remote_changed_live = false;
 
             // Resolve config references + deferred `$hcl_expr` (injecting per-resource region if needed).
             const base_resolved = try hcl_runtime.resolveConfigFull(alloc, spec.config_json, &eval_states, providers);
@@ -1015,8 +1160,10 @@ pub fn planGraph(
             }
 
             // Refresh live state when requested.
+            const base_should_refresh = opts.shadow_mode or effective_force_refresh or is_stale or !provider_version_unchanged or
+                (opts.refresh_dirty and (drifted or !config_unchanged or stored.?.status == .RECONCILE_NEEDED));
             const should_refresh = !imported and prior_state != null and providers != null and
-                (opts.shadow_mode or effective_force_refresh or is_stale or !provider_version_unchanged or (opts.refresh_dirty and (drifted or !config_unchanged or stored.?.status == .RECONCILE_NEEDED)));
+                (base_should_refresh or is_dep_stale);
 
             if (should_refresh) {
                 const pm = providers.?;
@@ -1031,6 +1178,7 @@ pub fn planGraph(
                 defer rres.deinit();
                 if (rres.has_error_diag) return error.ProviderDiagnosticError;
                 refreshed_count += 1;
+                if (is_dep_stale and !base_should_refresh) dep_refreshed_count += 1;
 
                 const remote_changed = if (rres.new_state_json) |ns|
                     !ir_mod.jsonEqual(alloc, prior_state.?, ns)
@@ -1039,6 +1187,7 @@ pub fn planGraph(
 
                 if (remote_changed) {
                     drifted = true;
+                    remote_changed_live = true;
                 } else if (!opts.shadow_mode and stored != null and stored.?.status == .CLEAN) {
                     store.markNodeStatus(nid, .CLEAN, plan_now_sec) catch {};
                 }
@@ -1197,6 +1346,8 @@ pub fn planGraph(
                 try dirty_upstream.put(alloc, nid, {});
                 try dirty_ids.append(alloc, try alloc.dupe(u8, nid));
                 try touched_accounts_set.put(alloc, spec.account_id, {});
+            } else if (remote_changed_live) {
+                try dirty_upstream.put(alloc, nid, {});
             }
 
             try planned_items.append(alloc, .{
@@ -1240,11 +1391,10 @@ pub fn planGraph(
         }
     }
     if (del_ids.items.len > 0) {
-        const stored_edges = try store.listEdges(alloc);
-        defer {
-            for (stored_edges) |*e| e.deinit(alloc);
-            alloc.free(stored_edges);
+        if (cached_stored_edges == null) {
+            cached_stored_edges = try store.listEdges(alloc);
         }
+        const stored_edges = cached_stored_edges.?;
         var del_edges: std.ArrayList(dag.Edge) = .empty;
         defer del_edges.deinit(alloc);
         for (stored_edges) |e| {
@@ -1318,6 +1468,8 @@ pub fn planGraph(
         .touched_accounts = try touched_accounts.toOwnedSlice(alloc),
         .existing_tracked_count = existing_tracked,
         .refreshed_count = refreshed_count,
+        .dep_refreshed_count = dep_refreshed_count,
+        .refresh_mode = effective_refresh_mode,
         .observer_active = observer_active,
         .fast_path_enabled = fast_path_enabled,
         .check_warnings = check_warnings,

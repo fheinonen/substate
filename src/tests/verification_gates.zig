@@ -3427,3 +3427,341 @@ test "HCL Parity Tier 2 & 3: two-phase data for_each, deferred $hcl_expr, provid
     // Ephemeral node MUST NEVER be persisted to GraphStore!
     try std.testing.expect((try store.getNode(alloc, "ephemeral.aws_ephemeral_token.tok")) == null);
 }
+
+// ============================================================================
+// Verification Gate 16: Transitive Dependency-Cone Refresh (auto + deps modes)
+// ============================================================================
+test "Verification Gate 16: Dependency-Cone Refresh in auto and deps modes" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const tag = Io.Clock.real.now(io).nanoseconds;
+    const db_path = try std.fmt.allocPrint(alloc, "/tmp/substate-gate16-{d}.db", .{tag});
+    defer alloc.free(db_path);
+    defer Io.Dir.cwd().deleteFile(io, db_path) catch {};
+
+    const cloud_file = try std.fmt.allocPrint(alloc, "/tmp/substate-gate16-cloud-{d}.json", .{tag});
+    defer alloc.free(cloud_file);
+    defer Io.Dir.cwd().deleteFile(io, cloud_file) catch {};
+
+    const sq = try sqlite_mod.SqliteStore.open(alloc, io, db_path);
+    const store = sq.graphStore();
+    defer store.deinit();
+
+    // Helper to build the 5-node IR (chain A -> B -> C + unrelated X, Y), optionally editing C or omitting C.
+    const buildIr = struct {
+        fn make(a: std.mem.Allocator, cloud: []const u8, leaf_env: ?[]const u8) ![]u8 {
+            if (leaf_env) |env_val| {
+                return std.fmt.allocPrint(a,
+                    \\{{
+                    \\  "ir_version": 1,
+                    \\  "providers": {{
+                    \\    "aws:111122223333": {{
+                    \\      "binary": "{s}",
+                    \\      "args": ["--protocol=6"],
+                    \\      "env": {{ "TESTPROVIDER_STATE_FILE": "{s}" }},
+                    \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333" }}
+                    \\    }}
+                    \\  }},
+                    \\  "nodes": [
+                    \\    {{
+                    \\      "id": "aws_vpc.base",
+                    \\      "account_id": "111122223333",
+                    \\      "region": "eu-north-1",
+                    \\      "provider_key": "aws:111122223333",
+                    \\      "type": "aws_vpc",
+                    \\      "config": {{ "cidr_block": "10.61.0.0/16", "tags": {{ "Name": "gate16-vpc" }} }}
+                    \\    }},
+                    \\    {{
+                    \\      "id": "aws_subnet.mid",
+                    \\      "account_id": "111122223333",
+                    \\      "region": "eu-north-1",
+                    \\      "provider_key": "aws:111122223333",
+                    \\      "type": "aws_subnet",
+                    \\      "config": {{
+                    \\        "vpc_id": {{ "$ref": "aws_vpc.base", "attr": "id" }},
+                    \\        "cidr_block": "10.61.1.0/24",
+                    \\        "tags": {{ "Name": "gate16-sub" }}
+                    \\      }}
+                    \\    }},
+                    \\    {{
+                    \\      "id": "aws_s3_bucket.leaf",
+                    \\      "account_id": "111122223333",
+                    \\      "region": "eu-north-1",
+                    \\      "provider_key": "aws:111122223333",
+                    \\      "type": "aws_s3_bucket",
+                    \\      "config": {{
+                    \\        "bucket": "gate16-leaf",
+                    \\        "tags": {{ "Subnet": {{ "$ref": "aws_subnet.mid", "attr": "id" }}, "Env": "{s}" }}
+                    \\      }}
+                    \\    }},
+                    \\    {{
+                    \\      "id": "aws_s3_bucket.unrelated_x",
+                    \\      "account_id": "111122223333",
+                    \\      "region": "eu-north-1",
+                    \\      "provider_key": "aws:111122223333",
+                    \\      "type": "aws_s3_bucket",
+                    \\      "config": {{ "bucket": "gate16-unrelated-x", "tags": {{ "Owner": "team-x" }} }}
+                    \\    }},
+                    \\    {{
+                    \\      "id": "aws_s3_bucket.unrelated_y",
+                    \\      "account_id": "111122223333",
+                    \\      "region": "eu-north-1",
+                    \\      "provider_key": "aws:111122223333",
+                    \\      "type": "aws_s3_bucket",
+                    \\      "config": {{ "bucket": "gate16-unrelated-y", "tags": {{ "Owner": "team-y" }} }}
+                    \\    }}
+                    \\  ]
+                    \\}}
+                , .{ testproviderBin(), cloud, env_val });
+            } else {
+                return std.fmt.allocPrint(a,
+                    \\{{
+                    \\  "ir_version": 1,
+                    \\  "providers": {{
+                    \\    "aws:111122223333": {{
+                    \\      "binary": "{s}",
+                    \\      "args": ["--protocol=6"],
+                    \\      "env": {{ "TESTPROVIDER_STATE_FILE": "{s}" }},
+                    \\      "config": {{ "region": "eu-north-1", "account_id": "111122223333" }}
+                    \\    }}
+                    \\  }},
+                    \\  "nodes": [
+                    \\    {{
+                    \\      "id": "aws_vpc.base",
+                    \\      "account_id": "111122223333",
+                    \\      "region": "eu-north-1",
+                    \\      "provider_key": "aws:111122223333",
+                    \\      "type": "aws_vpc",
+                    \\      "config": {{ "cidr_block": "10.61.0.0/16", "tags": {{ "Name": "gate16-vpc" }} }}
+                    \\    }},
+                    \\    {{
+                    \\      "id": "aws_subnet.mid",
+                    \\      "account_id": "111122223333",
+                    \\      "region": "eu-north-1",
+                    \\      "provider_key": "aws:111122223333",
+                    \\      "type": "aws_subnet",
+                    \\      "config": {{
+                    \\        "vpc_id": {{ "$ref": "aws_vpc.base", "attr": "id" }},
+                    \\        "cidr_block": "10.61.1.0/24",
+                    \\        "tags": {{ "Name": "gate16-sub" }}
+                    \\      }}
+                    \\    }},
+                    \\    {{
+                    \\      "id": "aws_s3_bucket.unrelated_x",
+                    \\      "account_id": "111122223333",
+                    \\      "region": "eu-north-1",
+                    \\      "provider_key": "aws:111122223333",
+                    \\      "type": "aws_s3_bucket",
+                    \\      "config": {{ "bucket": "gate16-unrelated-x", "tags": {{ "Owner": "team-x" }} }}
+                    \\    }},
+                    \\    {{
+                    \\      "id": "aws_s3_bucket.unrelated_y",
+                    \\      "account_id": "111122223333",
+                    \\      "region": "eu-north-1",
+                    \\      "provider_key": "aws:111122223333",
+                    \\      "type": "aws_s3_bucket",
+                    \\      "config": {{ "bucket": "gate16-unrelated-y", "tags": {{ "Owner": "team-y" }} }}
+                    \\    }}
+                    \\  ]
+                    \\}}
+                , .{ testproviderBin(), cloud });
+            }
+        }
+    }.make;
+
+    const all_ids = [_][]const u8{
+        "aws_vpc.base",
+        "aws_subnet.mid",
+        "aws_s3_bucket.leaf",
+        "aws_s3_bucket.unrelated_x",
+        "aws_s3_bucket.unrelated_y",
+    };
+
+    const backdateAll = struct {
+        fn run(a: std.mem.Allocator, st: gs.GraphStore, ids: []const []const u8, ts: i64) !void {
+            for (ids) |id| {
+                var rec = (try st.getNode(a, id)).?;
+                defer rec.deinit(a);
+                try st.updateObservedState(id, rec.live_state_json, rec.private_state_blob, rec.identity_json, .CLEAN, ts);
+            }
+        }
+    }.run;
+
+    const ir1_json = try buildIr(alloc, cloud_file, "v1");
+    defer alloc.free(ir1_json);
+    var ir1 = try ir_mod.parseGraphIR(alloc, ir1_json);
+    defer ir1.deinit();
+
+    const ir2_json = try buildIr(alloc, cloud_file, "v2");
+    defer alloc.free(ir2_json);
+    var ir2 = try ir_mod.parseGraphIR(alloc, ir2_json);
+    defer ir2.deinit();
+
+    const ir3_del_json = try buildIr(alloc, cloud_file, null);
+    defer alloc.free(ir3_del_json);
+    var ir3_del = try ir_mod.parseGraphIR(alloc, ir3_del_json);
+    defer ir3_del.deinit();
+
+    const client = try shim_mod.Client.init(alloc, io, tfshimBin());
+    defer client.deinit();
+
+    // 1. Initial apply creates all 5 nodes cleanly.
+    var pm1 = planner.ProviderManager.init(alloc, io, client, &ir1, null);
+    defer pm1.deinit();
+    var p_init = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{});
+    defer p_init.deinit();
+    const sum1 = try executor.applyPlan(alloc, io, store, &pm1, &ir1, &p_init, .{ .run_id = "gate16-init" });
+    try std.testing.expectEqual(@as(usize, 5), sum1.created);
+
+    // Register an active observer heartbeat (e.g. event-driven observe-lambda or slow-sweep observer).
+    const now = executor.nowUnixSeconds(io);
+    try store.recordObserverHeartbeat("gate16-obs", "sqs", true, now, 0, 300);
+
+    var pm2 = planner.ProviderManager.init(alloc, io, client, &ir2, null);
+    defer pm2.deinit();
+
+    // 2. Edit leaf C while upstream A & B were JUST observed (< dep_max_age_sec=300):
+    //    auto mode refreshes ONLY C (1 refreshed, 0 dep refreshes).
+    {
+        var p_fresh_deps = try planner.planGraph(alloc, io, store, &pm2, &ir2, .{});
+        defer p_fresh_deps.deinit();
+        try std.testing.expect(p_fresh_deps.observer_active);
+        try std.testing.expect(p_fresh_deps.fast_path_enabled);
+        try std.testing.expectEqual(@as(usize, 1), p_fresh_deps.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 0), p_fresh_deps.dep_refreshed_count);
+        try std.testing.expectEqual(@as(usize, 1), p_fresh_deps.mutationCount());
+    }
+
+    // 3. Backdate all 5 nodes to 10 minutes ago (> dep_max_age_sec=300, < fleet max_age_sec=3600):
+    try backdateAll(alloc, store, &all_ids, now - 600);
+
+    // 3a. Zero-edit plan stays 0 ms fast-path (0 refreshed).
+    {
+        var p_noop = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{});
+        defer p_noop.deinit();
+        try std.testing.expectEqual(@as(usize, 0), p_noop.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 0), p_noop.dep_refreshed_count);
+        try std.testing.expectEqual(@as(usize, 0), p_noop.mutationCount());
+    }
+
+    // 3b. Edit leaf C -> auto mode automatically refreshes stale upstream cone A & B (plus C = 3 total,
+    //     2 upstream deps), leaving unrelated X & Y untouched!
+    {
+        var p_stale_deps = try planner.planGraph(alloc, io, store, &pm2, &ir2, .{});
+        defer p_stale_deps.deinit();
+        try std.testing.expectEqual(@as(usize, 3), p_stale_deps.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 2), p_stale_deps.dep_refreshed_count);
+        try std.testing.expectEqual(@as(usize, 1), p_stale_deps.mutationCount());
+    }
+
+    // 3c. Clean refresh bumped A & B's last_observed_at -> immediate repeat plan refreshes ONLY C!
+    {
+        var p_repeat = try planner.planGraph(alloc, io, store, &pm2, &ir2, .{});
+        defer p_repeat.deinit();
+        try std.testing.expectEqual(@as(usize, 1), p_repeat.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 0), p_repeat.dep_refreshed_count);
+    }
+
+    // 4. `--dep-max-age 0` disables extra dependency-cone refresh in auto mode.
+    try backdateAll(alloc, store, &all_ids, now - 600);
+    {
+        var p_dep_disabled = try planner.planGraph(alloc, io, store, &pm2, &ir2, .{ .dep_max_age_sec = 0 });
+        defer p_dep_disabled.deinit();
+        try std.testing.expectEqual(@as(usize, 1), p_dep_disabled.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 0), p_dep_disabled.dep_refreshed_count);
+    }
+
+    // 5. Out-of-band upstream VPC deletion while A & B haven't been background-refreshed for >5m:
+    //    auto mode refreshes A & B before planning C, catches deleted A (CREATE [DRIFTED]),
+    //    cascades to B & C, while still leaving unrelated X & Y untouched!
+    {
+        const raw_cloud = try Io.Dir.cwd().readFileAlloc(io, cloud_file, alloc, .limited(8 * 1024 * 1024));
+        defer alloc.free(raw_cloud);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw_cloud, .{});
+        defer parsed.deinit();
+        var del_key: ?[]const u8 = null;
+        var it = parsed.value.object.iterator();
+        while (it.next()) |e| {
+            if (std.mem.indexOf(u8, e.key_ptr.*, ":aws_vpc:") != null) {
+                del_key = e.key_ptr.*;
+                break;
+            }
+        }
+        try std.testing.expect(del_key != null);
+        _ = parsed.value.object.orderedRemove(del_key.?);
+        const mutated_cloud = try ir_mod.stringifyValue(alloc, parsed.value);
+        defer alloc.free(mutated_cloud);
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = cloud_file, .data = mutated_cloud });
+
+        var p_oob_del = try planner.planGraph(alloc, io, store, &pm2, &ir2, .{});
+        defer p_oob_del.deinit();
+        try std.testing.expectEqual(@as(usize, 3), p_oob_del.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 2), p_oob_del.dep_refreshed_count);
+        try std.testing.expect(p_oob_del.driftCount() >= 1);
+        var vpc_create = false;
+        var leaf_mut = false;
+        for (p_oob_del.items) |item| {
+            if (std.mem.eql(u8, item.node_id, "aws_vpc.base")) {
+                try std.testing.expectEqual(planner.PlanAction.CREATE, item.action);
+                try std.testing.expect(item.drifted);
+                vpc_create = true;
+            }
+            if (std.mem.eql(u8, item.node_id, "aws_s3_bucket.leaf")) {
+                try std.testing.expect(item.action.isMutation());
+                leaf_mut = true;
+            }
+            if (std.mem.eql(u8, item.node_id, "aws_s3_bucket.unrelated_x") or
+                std.mem.eql(u8, item.node_id, "aws_s3_bucket.unrelated_y"))
+            {
+                try std.testing.expectEqual(planner.PlanAction.NOOP, item.action);
+            }
+        }
+        try std.testing.expect(vpc_create);
+        try std.testing.expect(leaf_mut);
+
+        // Restore VPC back via apply of v1 so subsequent sub-tests start clean.
+        var p_restore = try planner.planGraph(alloc, io, store, &pm1, &ir1, .{ .refresh_mode = .always });
+        defer p_restore.deinit();
+        _ = try executor.applyPlan(alloc, io, store, &pm1, &ir1, &p_restore, .{ .run_id = "gate16-restore" });
+    }
+
+    // 6. Expired observer + >2h stale fleet:
+    //    - `.auto` fails safe to full refresh (all 5 nodes).
+    //    - `.deps` (`--refresh-mode deps`) refreshes ONLY changed C + upstream A & B (3 total, 2 deps),
+    //      leaving unrelated X & Y untouched even without an observer!
+    try store.recordObserverHeartbeat("gate16-obs", "sqs", true, now - 600, 0, 60);
+    try backdateAll(alloc, store, &all_ids, now - 7200);
+    {
+        var p_auto_dead = try planner.planGraph(alloc, io, store, &pm2, &ir2, .{});
+        defer p_auto_dead.deinit();
+        try std.testing.expect(!p_auto_dead.observer_active);
+        try std.testing.expect(!p_auto_dead.fast_path_enabled);
+        try std.testing.expectEqual(@as(usize, 5), p_auto_dead.refreshed_count);
+    }
+
+    try backdateAll(alloc, store, &all_ids, now - 7200);
+    {
+        var p_deps_mode = try planner.planGraph(alloc, io, store, &pm2, &ir2, .{ .refresh_mode = .deps });
+        defer p_deps_mode.deinit();
+        try std.testing.expectEqual(planner.RefreshMode.deps, p_deps_mode.refresh_mode);
+        try std.testing.expect(p_deps_mode.fast_path_enabled);
+        try std.testing.expectEqual(@as(usize, 3), p_deps_mode.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 2), p_deps_mode.dep_refreshed_count);
+        try std.testing.expectEqual(@as(usize, 1), p_deps_mode.mutationCount());
+    }
+
+    // 7. DELETE seed: removing leaf C from IR refreshes stale upstream A & B via stored edges
+    //    while keeping unrelated X & Y untouched.
+    try store.recordObserverHeartbeat("gate16-obs", "sqs", true, now, 0, 300);
+    try backdateAll(alloc, store, &all_ids, now - 600);
+    var pm3 = planner.ProviderManager.init(alloc, io, client, &ir3_del, null);
+    defer pm3.deinit();
+    {
+        var p_del_leaf = try planner.planGraph(alloc, io, store, &pm3, &ir3_del, .{});
+        defer p_del_leaf.deinit();
+        try std.testing.expectEqual(@as(usize, 2), p_del_leaf.refreshed_count);
+        try std.testing.expectEqual(@as(usize, 2), p_del_leaf.dep_refreshed_count);
+        try std.testing.expectEqual(@as(usize, 1), p_del_leaf.deleteCount());
+    }
+}
