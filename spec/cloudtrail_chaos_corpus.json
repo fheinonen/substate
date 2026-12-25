@@ -1,0 +1,194 @@
+{
+  "version": 1,
+  "description": "Golden real-world AWS CloudTrail chaos corpus covering all userIdentity variants, errorCode failures, service-specific payload shapes, timing causality, account isolation, and malformed inputs. Executed by both Go (observe-lambda/chaos_fuzz_test.go) and Zig (src/engine/observer.zig).",
+  "commit_timestamp": 1766253610,
+  "ignore_principals": [
+    "arn:aws:iam::111122223333:role/deploy"
+  ],
+  "nodes": [
+    {"node_id": "s3/prod-logs", "account_id": "111122223333", "type": "aws_s3_bucket", "status": "CLEAN", "external_ids": ["prod-logs-bucket", "arn:aws:s3:::prod-logs-bucket"]},
+    {"node_id": "s3/sibling", "account_id": "111122223333", "type": "aws_s3_bucket", "status": "CLEAN", "external_ids": ["sibling-bucket", "arn:aws:s3:::sibling-bucket"]},
+    {"node_id": "iam/human-admin", "account_id": "111122223333", "type": "aws_iam_role", "status": "CLEAN", "external_ids": ["human-admin", "arn:aws:iam::111122223333:role/human-admin"]},
+    {"node_id": "iam/app-worker", "account_id": "111122223333", "type": "aws_iam_role", "status": "CLEAN", "external_ids": ["app-worker", "arn:aws:iam::111122223333:role/app-worker"]},
+    {"node_id": "ec2/app-sg", "account_id": "111122223333", "type": "aws_security_group", "status": "CLEAN", "external_ids": ["sg-0abc12345def67890", "arn:aws:ec2:eu-north-1:111122223333:security-group/sg-0abc12345def67890"]},
+    {"node_id": "ssm/db-host", "account_id": "111122223333", "type": "aws_ssm_parameter", "status": "CLEAN", "external_ids": ["/prod/app/db-host", "arn:aws:ssm:eu-north-1:111122223333:parameter/prod/app/db-host"]},
+    {"node_id": "sqs/orders", "account_id": "111122223333", "type": "aws_sqs_queue", "status": "CLEAN", "external_ids": ["https://sqs.eu-north-1.amazonaws.com/111122223333/prod-orders", "arn:aws:sqs:eu-north-1:111122223333:prod-orders"]},
+    {"node_id": "rds/main-cluster", "account_id": "111122223333", "type": "aws_rds_cluster", "status": "CLEAN", "external_ids": ["prod-aurora-main", "arn:aws:rds:eu-north-1:111122223333:cluster:prod-aurora-main"]},
+    {"node_id": "kms/app-cmk", "account_id": "111122223333", "type": "aws_kms_key", "status": "CLEAN", "external_ids": ["1234abcd-12ab-34cd-56ef-1234567890ab", "arn:aws:kms:eu-north-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"]},
+    {"node_id": "route53/zone", "account_id": "111122223333", "type": "aws_route53_zone", "status": "CLEAN", "external_ids": ["Z0123456789ABCDEF", "arn:aws:route53:::hostedzone/Z0123456789ABCDEF"]},
+    {"node_id": "ddb/sessions", "account_id": "111122223333", "type": "aws_dynamodb_table", "status": "CLEAN", "external_ids": ["prod-sessions-tbl", "arn:aws:dynamodb:eu-north-1:111122223333:table/prod-sessions-tbl"]},
+    {"node_id": "lambda/api", "account_id": "111122223333", "type": "aws_lambda_function", "status": "CLEAN", "external_ids": ["prod-api-handler", "arn:aws:lambda:eu-north-1:111122223333:function:prod-api-handler"]},
+    {"node_id": "cf/cdn", "account_id": "111122223333", "type": "aws_cloudfront_distribution", "status": "CLEAN", "external_ids": ["E1234567890ABC", "arn:aws:cloudfront::111122223333:distribution/E1234567890ABC"]},
+    {"node_id": "s3/inflight-node", "account_id": "111122223333", "type": "aws_s3_bucket", "status": "IN_FLIGHT", "external_ids": ["inflight-bucket", "arn:aws:s3:::inflight-bucket"]}
+  ],
+  "cases": [
+    {
+      "name": "iam_user_s3_put_bucket_tagging",
+      "expect_error": false,
+      "expect_drifted": ["s3/prod-logs"],
+      "event": {"version":"0","id":"c-01","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"PutBucketTagging","readOnly":false,"managementEvent":true,"userIdentity":{"type":"IAMUser","arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"bucketName":"prod-logs-bucket","Host":"prod-logs-bucket.s3.eu-north-1.amazonaws.com"},"resources":[{"type":"AWS::S3::Bucket","ARN":"arn:aws:s3:::prod-logs-bucket"}]}}
+    },
+    {
+      "name": "assumed_role_actor_not_marked_drifted",
+      "expect_error": false,
+      "expect_drifted": ["s3/prod-logs"],
+      "event": {"version":"0","id":"c-02","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"PutBucketTagging","readOnly":false,"userIdentity":{"type":"AssumedRole","arn":"arn:aws:sts::111122223333:assumed-role/human-admin/console","sessionContext":{"sessionIssuer":{"type":"Role","arn":"arn:aws:iam::111122223333:role/human-admin"}}},"requestParameters":{"bucketName":"prod-logs-bucket"}}}
+    },
+    {
+      "name": "deployer_assumed_role_suppressed",
+      "expect_error": false,
+      "expect_drifted": [],
+      "event": {"version":"0","id":"c-03","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"PutBucketTagging","readOnly":false,"userIdentity":{"type":"AssumedRole","arn":"arn:aws:sts::111122223333:assumed-role/deploy/gha-run-42","sessionContext":{"sessionIssuer":{"type":"Role","arn":"arn:aws:iam::111122223333:role/deploy"}}},"requestParameters":{"bucketName":"prod-logs-bucket"}}}
+    },
+    {
+      "name": "deployer_prefix_boundary_deploy_admin_not_suppressed",
+      "expect_error": false,
+      "expect_drifted": ["s3/prod-logs"],
+      "event": {"version":"0","id":"c-04","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"PutBucketTagging","readOnly":false,"userIdentity":{"type":"AssumedRole","arn":"arn:aws:sts::111122223333:assumed-role/deploy-admin/bob","sessionContext":{"sessionIssuer":{"type":"Role","arn":"arn:aws:iam::111122223333:role/deploy-admin"}}},"requestParameters":{"bucketName":"prod-logs-bucket"}}}
+    },
+    {
+      "name": "aws_service_without_user_identity_arn",
+      "expect_error": false,
+      "expect_drifted": ["ec2/app-sg"],
+      "event": {"version":"0","id":"c-05","detail-type":"AWS API Call via CloudTrail","source":"aws.ec2","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"ec2.amazonaws.com","eventName":"AuthorizeSecurityGroupIngress","readOnly":false,"userIdentity":{"type":"AWSService","invokedBy":"ecs.amazonaws.com"},"requestParameters":{"groupId":"sg-0abc12345def67890"}}}
+    },
+    {
+      "name": "root_account_edit_caught",
+      "expect_error": false,
+      "expect_drifted": ["s3/prod-logs"],
+      "event": {"version":"0","id":"c-06","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"DeleteBucket","readOnly":false,"userIdentity":{"type":"Root","arn":"arn:aws:iam::111122223333:root"},"requestParameters":{"bucketName":"prod-logs-bucket"}}}
+    },
+    {
+      "name": "federated_user_edit_caught",
+      "expect_error": false,
+      "expect_drifted": ["s3/prod-logs"],
+      "event": {"version":"0","id":"c-07","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"PutBucketVersioning","readOnly":false,"userIdentity":{"type":"FederatedUser","arn":"arn:aws:sts::111122223333:federated-user/ops-admin"},"requestParameters":{"bucketName":"prod-logs-bucket"}}}
+    },
+    {
+      "name": "cross_account_isolation_blocks_other_account",
+      "expect_error": false,
+      "expect_drifted": [],
+      "event": {"version":"0","id":"c-08","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"222233334444","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"PutBucketTagging","readOnly":false,"userIdentity":{"type":"AWSAccount","accountId":"222233334444"},"requestParameters":{"bucketName":"prod-logs-bucket"}}}
+    },
+    {
+      "name": "readonly_call_dropped",
+      "expect_error": false,
+      "expect_drifted": [],
+      "event": {"version":"0","id":"c-09","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"GetBucketTagging","readOnly":true,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"bucketName":"prod-logs-bucket"}}}
+    },
+    {
+      "name": "error_code_access_denied_dropped",
+      "expect_error": false,
+      "expect_drifted": [],
+      "event": {"version":"0","id":"c-10","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"PutBucketTagging","readOnly":false,"errorCode":"AccessDenied","errorMessage":"Access Denied","userIdentity":{"arn":"arn:aws:iam::111122223333:user/eve"},"requestParameters":{"bucketName":"prod-logs-bucket"}}}
+    },
+    {
+      "name": "error_code_invalid_tag_dropped",
+      "expect_error": false,
+      "expect_drifted": [],
+      "event": {"version":"0","id":"c-11","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"PutBucketTagging","readOnly":false,"errorCode":"InvalidTag","userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"bucketName":"prod-logs-bucket"}}}
+    },
+    {
+      "name": "error_code_ec2_unauthorized_operation_dropped",
+      "expect_error": false,
+      "expect_drifted": [],
+      "event": {"version":"0","id":"c-12","detail-type":"AWS API Call via CloudTrail","source":"aws.ec2","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"ec2.amazonaws.com","eventName":"AuthorizeSecurityGroupIngress","readOnly":false,"errorCode":"Client.UnauthorizedOperation","userIdentity":{"arn":"arn:aws:iam::111122223333:user/eve"},"requestParameters":{"groupId":"sg-0abc12345def67890"}}}
+    },
+    {
+      "name": "ec2_create_tags_nested_resources_set",
+      "expect_error": false,
+      "expect_drifted": ["ec2/app-sg"],
+      "event": {"version":"0","id":"c-13","detail-type":"AWS API Call via CloudTrail","source":"aws.ec2","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"ec2.amazonaws.com","eventName":"CreateTags","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"resourcesSet":{"items":[{"resourceId":"sg-0abc12345def67890"}]},"tagSet":{"items":[{"key":"drift","value":"manual"}]}}}}
+    },
+    {
+      "name": "ssm_put_parameter_and_delete_parameter",
+      "expect_error": false,
+      "expect_drifted": ["ssm/db-host"],
+      "event": {"version":"0","id":"c-14","detail-type":"AWS API Call via CloudTrail","source":"aws.ssm","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"ssm.amazonaws.com","eventName":"DeleteParameter","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"name":"/prod/app/db-host"}}}
+    },
+    {
+      "name": "ssm_add_tags_to_resource_uses_resource_id",
+      "expect_error": false,
+      "expect_drifted": ["ssm/db-host"],
+      "event": {"version":"0","id":"c-15","detail-type":"AWS API Call via CloudTrail","source":"aws.ssm","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"ssm.amazonaws.com","eventName":"AddTagsToResource","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"resourceType":"Parameter","resourceId":"/prod/app/db-host","tags":[{"key":"k","value":"v"}]}}}
+    },
+    {
+      "name": "sqs_set_queue_attributes_queue_url",
+      "expect_error": false,
+      "expect_drifted": ["sqs/orders"],
+      "event": {"version":"0","id":"c-16","detail-type":"AWS API Call via CloudTrail","source":"aws.sqs","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"sqs.amazonaws.com","eventName":"SetQueueAttributes","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"queueUrl":"https://sqs.eu-north-1.amazonaws.com/111122223333/prod-orders","attributes":{"VisibilityTimeout":"120"}}}}
+    },
+    {
+      "name": "rds_modify_db_cluster_weird_camelcase",
+      "expect_error": false,
+      "expect_drifted": ["rds/main-cluster"],
+      "event": {"version":"0","id":"c-17","detail-type":"AWS API Call via CloudTrail","source":"aws.rds","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"rds.amazonaws.com","eventName":"ModifyDBCluster","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"dBClusterIdentifier":"prod-aurora-main","backupRetentionPeriod":7}}}
+    },
+    {
+      "name": "kms_disable_key_uppercase_resources_arn",
+      "expect_error": false,
+      "expect_drifted": ["kms/app-cmk"],
+      "event": {"version":"0","id":"c-18","detail-type":"AWS API Call via CloudTrail","source":"aws.kms","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"kms.amazonaws.com","eventName":"DisableKey","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"keyId":"1234abcd-12ab-34cd-56ef-1234567890ab"},"resources":[{"accountId":"111122223333","type":"AWS::KMS::Key","ARN":"arn:aws:kms:eu-north-1:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"}]}}
+    },
+    {
+      "name": "route53_change_resource_record_sets",
+      "expect_error": false,
+      "expect_drifted": ["route53/zone"],
+      "event": {"version":"0","id":"c-19","detail-type":"AWS API Call via CloudTrail","source":"aws.route53","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"us-east-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"route53.amazonaws.com","eventName":"ChangeResourceRecordSets","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"hostedZoneId":"Z0123456789ABCDEF"}}}
+    },
+    {
+      "name": "dynamodb_update_ttl",
+      "expect_error": false,
+      "expect_drifted": ["ddb/sessions"],
+      "event": {"version":"0","id":"c-20","detail-type":"AWS API Call via CloudTrail","source":"aws.dynamodb","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"dynamodb.amazonaws.com","eventName":"UpdateTimeToLive","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"tableName":"prod-sessions-tbl"}}}
+    },
+    {
+      "name": "lambda_update_function_configuration",
+      "expect_error": false,
+      "expect_drifted": ["lambda/api"],
+      "event": {"version":"0","id":"c-21","detail-type":"AWS API Call via CloudTrail","source":"aws.lambda","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"lambda.amazonaws.com","eventName":"UpdateFunctionConfiguration","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"functionName":"prod-api-handler","timeout":30}}}
+    },
+    {
+      "name": "cloudfront_update_distribution_id",
+      "expect_error": false,
+      "expect_drifted": ["cf/cdn"],
+      "event": {"version":"0","id":"c-22","detail-type":"AWS API Call via CloudTrail","source":"aws.cloudfront","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"us-east-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"cloudfront.amazonaws.com","eventName":"UpdateDistribution","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"id":"E1234567890ABC"}}}
+    },
+    {
+      "name": "iam_update_role_description_marks_target_not_actor",
+      "expect_error": false,
+      "expect_drifted": ["iam/app-worker"],
+      "event": {"version":"0","id":"c-23","detail-type":"AWS API Call via CloudTrail","source":"aws.iam","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"us-east-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"iam.amazonaws.com","eventName":"UpdateRoleDescription","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:role/human-admin"},"requestParameters":{"roleName":"app-worker","description":"console edit"}}}
+    },
+    {
+      "name": "null_request_and_response_parameters_safe_noop",
+      "expect_error": false,
+      "expect_drifted": [],
+      "event": {"version":"0","id":"c-24","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"PutAccountPublicAccessBlock","readOnly":false,"requestParameters":null,"responseElements":null}}
+    },
+    {
+      "name": "delayed_self_echo_older_than_commit_ts_suppressed",
+      "expect_error": false,
+      "expect_drifted": [],
+      "event": {"version":"0","id":"c-25","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:00:05Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:00:05Z","eventSource":"s3.amazonaws.com","eventName":"PutBucketTagging","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"bucketName":"prod-logs-bucket"}}}
+    },
+    {
+      "name": "same_second_human_edit_caught_with_ignore_principals",
+      "expect_error": false,
+      "expect_drifted": ["s3/prod-logs"],
+      "event": {"version":"0","id":"c-26","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:00:10Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:00:10Z","eventSource":"s3.amazonaws.com","eventName":"PutBucketTagging","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"bucketName":"prod-logs-bucket"}}}
+    },
+    {
+      "name": "inflight_node_never_clobbered",
+      "expect_error": false,
+      "expect_drifted": [],
+      "event": {"version":"0","id":"c-27","detail-type":"AWS API Call via CloudTrail","source":"aws.s3","account":"111122223333","time":"2025-12-20T18:01:00Z","region":"eu-north-1","resources":[],"detail":{"eventTime":"2025-12-20T18:01:00Z","eventSource":"s3.amazonaws.com","eventName":"PutBucketTagging","readOnly":false,"userIdentity":{"arn":"arn:aws:iam::111122223333:user/alice"},"requestParameters":{"bucketName":"inflight-bucket"}}}
+    },
+    {
+      "name": "malformed_json_returns_error_for_sqs_retry",
+      "expect_error": true,
+      "expect_drifted": [],
+      "raw_body": "{\"detail\": {\"eventName\": \"PutBucketTagging\", truncated"
+    }
+  ]
+}

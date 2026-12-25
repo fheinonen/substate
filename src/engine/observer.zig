@@ -3100,3 +3100,113 @@ test "generateObservePatternJson derives minimal EventBridge & Lambda ESM filter
     try std.testing.expect(std.mem.indexOf(u8, esm, "exists\\\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, esm, "substate.observe.canary") != null);
 }
+
+test "CloudTrail chaos corpus parity (spec/cloudtrail_chaos_corpus.json)" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const sqlite_store = @import("../store/sqlite.zig");
+
+    const raw = try std.Io.Dir.cwd().readFileAlloc(io, "spec/cloudtrail_chaos_corpus.json", alloc, .limited(2 * 1024 * 1024));
+    defer alloc.free(raw);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+
+    const commit_ts: i64 = root.get("commit_timestamp").?.integer;
+    const ig_arr = root.get("ignore_principals").?.array.items;
+    var ignore_list = try alloc.alloc([]const u8, ig_arr.len);
+    defer alloc.free(ignore_list);
+    for (ig_arr, 0..) |v, i| ignore_list[i] = v.string;
+
+    const nodes_arr = root.get("nodes").?.array.items;
+    const cases_arr = root.get("cases").?.array.items;
+    try std.testing.expect(cases_arr.len >= 25);
+
+    for (cases_arr) |tc_val| {
+        const tc = tc_val.object;
+        const expect_error = tc.get("expect_error").?.bool;
+        const expect_drifted = tc.get("expect_drifted").?.array.items;
+
+        const sqlite = try sqlite_store.SqliteStore.open(alloc, io, ":memory:");
+        const store = sqlite.graphStore();
+        defer store.deinit();
+
+        for (nodes_arr) |nv| {
+            const no = nv.object;
+            const nid = no.get("node_id").?.string;
+            const acct = no.get("account_id").?.string;
+            const tname = no.get("type").?.string;
+            const status_s = no.get("status").?.string;
+            const status = try gs.NodeStatus.fromString(status_s);
+            const eids = no.get("external_ids").?.array.items;
+            // Construct minimal live_state_json containing primary `id` and `arn` from external_ids.
+            var st_buf: std.Io.Writer.Allocating = .init(alloc);
+            defer st_buf.deinit();
+            const sw = &st_buf.writer;
+            try sw.writeAll("{\"id\":");
+            try std.json.Stringify.value(eids[0].string, .{}, sw);
+            if (eids.len > 1) {
+                try sw.writeAll(",\"arn\":");
+                try std.json.Stringify.value(eids[1].string, .{}, sw);
+            }
+            try sw.writeByte('}');
+
+            try store.upsertNode(.{
+                .node_id = nid,
+                .account_id = acct,
+                .region = "eu-north-1",
+                .provider_key = "aws:111122223333",
+                .type_name = tname,
+                .live_state_json = st_buf.written(),
+                .status = status,
+                .last_observed_at = commit_ts,
+            });
+        }
+
+        var ev_owned: ?[]u8 = null;
+        defer if (ev_owned) |b| alloc.free(b);
+        const body: []const u8 = if (tc.get("raw_body")) |rb|
+            rb.string
+        else blk: {
+            var eb: std.Io.Writer.Allocating = .init(alloc);
+            errdefer eb.deinit();
+            try std.json.Stringify.value(tc.get("event").?, .{}, &eb.writer);
+            ev_owned = try eb.toOwnedSlice();
+            break :blk ev_owned.?;
+        };
+
+        const res = ingestCloudTrailEventWithOptions(alloc, io, store, body, .{
+            .ignore_principals = ignore_list,
+        });
+        if (expect_error) {
+            try std.testing.expectError(error.InvalidEventJson, res);
+            continue;
+        }
+        _ = try res;
+
+        var actual_drifted: usize = 0;
+        for (nodes_arr) |nv| {
+            const no = nv.object;
+            const nid = no.get("node_id").?.string;
+            const init_status = no.get("status").?.string;
+            var got = (try store.getNode(alloc, nid)).?;
+            defer got.deinit(alloc);
+
+            if (std.mem.eql(u8, init_status, "IN_FLIGHT")) {
+                try std.testing.expectEqual(gs.NodeStatus.IN_FLIGHT, got.status);
+            }
+            var should_drift = false;
+            for (expect_drifted) |ed| {
+                if (std.mem.eql(u8, ed.string, nid)) should_drift = true;
+            }
+            if (should_drift) {
+                try std.testing.expectEqual(gs.NodeStatus.DRIFTED, got.status);
+                actual_drifted += 1;
+            } else if (!std.mem.eql(u8, init_status, "IN_FLIGHT")) {
+                try std.testing.expectEqual(gs.NodeStatus.CLEAN, got.status);
+            }
+        }
+        try std.testing.expectEqual(expect_drifted.len, actual_drifted);
+    }
+}

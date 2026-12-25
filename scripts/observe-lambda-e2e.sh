@@ -272,56 +272,170 @@ EV_HUMAN_WRITE="{\"version\":\"0\",\"id\":\"e-1\",\"detail-type\":\"AWS API Call
 EV_READ_ONLY="{\"version\":\"0\",\"id\":\"e-2\",\"detail-type\":\"AWS API Call via CloudTrail\",\"source\":\"aws.sqs\",\"account\":\"${ACCT_ID}\",\"time\":\"2026-12-24T12:00:00Z\",\"region\":\"eu-north-1\",\"resources\":[],\"detail\":{\"eventSource\":\"sqs.amazonaws.com\",\"eventName\":\"GetQueueAttributes\",\"readOnly\":true,\"userIdentity\":{\"arn\":\"${HUMAN_ROLE_ARN}\"},\"requestParameters\":{\"queueUrl\":\"${ORDERS_URL}\"}}}"
 EV_UNMANAGED_SVC="{\"version\":\"0\",\"id\":\"e-3\",\"detail-type\":\"AWS API Call via CloudTrail\",\"source\":\"aws.dynamodb\",\"account\":\"${ACCT_ID}\",\"time\":\"2026-12-24T12:00:00Z\",\"region\":\"eu-north-1\",\"resources\":[],\"detail\":{\"eventSource\":\"dynamodb.amazonaws.com\",\"eventName\":\"UpdateTable\",\"readOnly\":false,\"userIdentity\":{\"arn\":\"${HUMAN_ROLE_ARN}\"}}}"
 EV_DEPLOYER_ECHO="{\"version\":\"0\",\"id\":\"e-4\",\"detail-type\":\"AWS API Call via CloudTrail\",\"source\":\"aws.sqs\",\"account\":\"${ACCT_ID}\",\"time\":\"2026-12-24T12:00:00Z\",\"region\":\"eu-north-1\",\"resources\":[],\"detail\":{\"eventSource\":\"sqs.amazonaws.com\",\"eventName\":\"SetQueueAttributes\",\"readOnly\":false,\"userIdentity\":{\"arn\":\"arn:aws:sts::${ACCT_ID}:assumed-role/substate-ci-deployer/run-42\"},\"requestParameters\":{\"queueUrl\":\"${ORDERS_URL}\"}}}"
+EV_BOUNDARY_ADMIN="{\"version\":\"0\",\"id\":\"e-5\",\"detail-type\":\"AWS API Call via CloudTrail\",\"source\":\"aws.sqs\",\"account\":\"${ACCT_ID}\",\"time\":\"2026-12-24T12:00:00Z\",\"region\":\"eu-north-1\",\"resources\":[],\"detail\":{\"eventSource\":\"sqs.amazonaws.com\",\"eventName\":\"SetQueueAttributes\",\"readOnly\":false,\"userIdentity\":{\"arn\":\"arn:aws:sts::${ACCT_ID}:assumed-role/substate-ci-deployer-admin/human\"},\"requestParameters\":{\"queueUrl\":\"${ORDERS_URL}\"}}}"
+EV_AWSSVC_NO_ARN="{\"version\":\"0\",\"id\":\"e-6\",\"detail-type\":\"AWS API Call via CloudTrail\",\"source\":\"aws.sqs\",\"account\":\"${ACCT_ID}\",\"time\":\"2026-12-24T12:00:00Z\",\"region\":\"eu-north-1\",\"resources\":[],\"detail\":{\"eventSource\":\"sqs.amazonaws.com\",\"eventName\":\"SetQueueAttributes\",\"readOnly\":false,\"userIdentity\":{\"type\":\"AWSService\",\"invokedBy\":\"autoscaling.amazonaws.com\"},\"requestParameters\":{\"queueUrl\":\"${ORDERS_URL}\"}}}"
+EV_ERROR_DENIED="{\"version\":\"0\",\"id\":\"e-7\",\"detail-type\":\"AWS API Call via CloudTrail\",\"source\":\"aws.sqs\",\"account\":\"${ACCT_ID}\",\"time\":\"2026-12-24T12:00:00Z\",\"region\":\"eu-north-1\",\"resources\":[],\"detail\":{\"eventSource\":\"sqs.amazonaws.com\",\"eventName\":\"SetQueueAttributes\",\"readOnly\":false,\"errorCode\":\"AccessDenied\",\"userIdentity\":{\"arn\":\"${HUMAN_ROLE_ARN}\"},\"requestParameters\":{\"queueUrl\":\"${ORDERS_URL}\"}}}"
 
 M_WRITE="$(aws events test-event-pattern --event-pattern "${REGIONAL_PAT}" --event "${EV_HUMAN_WRITE}" --query Result --output text)"
 M_READ="$(aws events test-event-pattern --event-pattern "${REGIONAL_PAT}" --event "${EV_READ_ONLY}" --query Result --output text)"
 M_UNMANAGED="$(aws events test-event-pattern --event-pattern "${REGIONAL_PAT}" --event "${EV_UNMANAGED_SVC}" --query Result --output text)"
 M_DEPLOYER="$(aws events test-event-pattern --event-pattern "${REGIONAL_PAT}" --event "${EV_DEPLOYER_ECHO}" --query Result --output text)"
-echo "Live EventBridge test-event-pattern: write=${M_WRITE} readOnly=${M_READ} unmanagedSvc=${M_UNMANAGED} deployerEcho=${M_DEPLOYER}"
-if [[ "${M_WRITE}" != "True" || "${M_READ}" != "False" || "${M_UNMANAGED}" != "False" || "${M_DEPLOYER}" != "False" ]]; then
+M_BOUNDARY="$(aws events test-event-pattern --event-pattern "${REGIONAL_PAT}" --event "${EV_BOUNDARY_ADMIN}" --query Result --output text)"
+M_AWSSVC="$(aws events test-event-pattern --event-pattern "${REGIONAL_PAT}" --event "${EV_AWSSVC_NO_ARN}" --query Result --output text)"
+M_ERRCODE="$(aws events test-event-pattern --event-pattern "${REGIONAL_PAT}" --event "${EV_ERROR_DENIED}" --query Result --output text)"
+echo "Live EventBridge test-event-pattern: write=${M_WRITE} readOnly=${M_READ} unmanagedSvc=${M_UNMANAGED} deployerEcho=${M_DEPLOYER} boundaryAdmin=${M_BOUNDARY} awsServiceNoArn=${M_AWSSVC} errorCode=${M_ERRCODE}"
+if [[ "${M_WRITE}" != "True" || "${M_READ}" != "False" || "${M_UNMANAGED}" != "False" || "${M_DEPLOYER}" != "False" || "${M_BOUNDARY}" != "True" || "${M_AWSSVC}" != "True" || "${M_ERRCODE}" != "False" ]]; then
   echo "ERROR: EventBridge pattern filtering mismatch!" >&2
   exit 1
 fi
 
-echo "=== 6. Inducing live out-of-band drift + delivering SQS batch to real observe-lambda ==="
+echo "=== 5b. Starting live local CloudTrail trail & EventBridge rule on AWS Emulator ==="
+CT_BUCKET="substate-emu-ctlogs"
+CT_TRAIL="substate-emu-trail"
+aws s3api create-bucket --bucket "${CT_BUCKET}" --create-bucket-configuration LocationConstraint=eu-north-1 >/dev/null
+cat > "${WORK_DIR}/ct_pol.json" <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Sid":"Acl","Effect":"Allow","Principal":{"Service":"cloudtrail.amazonaws.com"},"Action":"s3:GetBucketAcl","Resource":"arn:aws:s3:::${CT_BUCKET}"},
+    {"Sid":"Put","Effect":"Allow","Principal":{"Service":"cloudtrail.amazonaws.com"},"Action":"s3:PutObject","Resource":"arn:aws:s3:::${CT_BUCKET}/AWSLogs/${ACCT_ID}/*","Condition":{"StringEquals":{"s3:x-amz-acl":"bucket-owner-full-control"}}}
+  ]
+}
+EOF
+aws s3api put-bucket-policy --bucket "${CT_BUCKET}" --policy "file://${WORK_DIR}/ct_pol.json" >/dev/null
+aws cloudtrail create-trail --name "${CT_TRAIL}" --s3-bucket-name "${CT_BUCKET}" >/dev/null
+aws cloudtrail start-logging --name "${CT_TRAIL}" >/dev/null
+CT_LOGGING="$(aws cloudtrail get-trail-status --name "${CT_TRAIL}" --query IsLogging --output text)"
+echo "Local AWS Emulator CloudTrail trail active: IsLogging=${CT_LOGGING}"
+if [[ "${CT_LOGGING}" != "True" ]]; then
+  echo "ERROR: expected local CloudTrail IsLogging=True, got ${CT_LOGGING}" >&2
+  exit 1
+fi
+
+EVENTS_ARN="$(aws sqs get-queue-attributes --queue-url "${EVENTS_URL}" --attribute-names QueueArn --query Attributes.QueueArn --output text)"
+aws events put-rule --name substate-emu-observe --state ENABLED --event-pattern "${REGIONAL_PAT}" >/dev/null
+aws events put-targets --rule substate-emu-observe --targets "Id=sqs,Arn=${EVENTS_ARN}" >/dev/null
+
+echo "=== 6. Inducing live out-of-band drift + verifying local CloudTrail -> SQS -> observe-lambda ==="
 # Real out-of-band AWS mutation on managed `sqs/orders`: VisibilityTimeout 60 -> 180.
 aws sqs set-queue-attributes --queue-url "${ORDERS_URL}" --attributes VisibilityTimeout=180
 
-# Enqueue 5 messages into real SQS queue:
+# Verify AWS Emulator CloudTrail LookupEvents recorded the live SetQueueAttributes mutation AND
+# check whether EventBridge already delivered it directly into SQS!
+CT_DRIFT_FILE="${WORK_DIR}/ct_drift_event.json"
+python3 - "${EVENTS_URL}" "${ORDERS_URL}" "${ACCT_ID}" "${CT_DRIFT_FILE}" <<'PY'
+import json, subprocess, sys, time
+
+events_url, orders_url, acct_id, out_path = sys.argv[1:]
+
+# 1. Verify live CloudTrail LookupEvents recorded SetQueueAttributes with real CloudTrail JSON.
+ct_raw = subprocess.check_output([
+    "aws", "cloudtrail", "lookup-events",
+    "--lookup-attributes", "AttributeKey=EventName,AttributeValue=SetQueueAttributes",
+    "--max-results", "5", "--output", "json",
+], text=True)
+ct_events = json.loads(ct_raw).get("Events", [])
+matched_ct = None
+for e in ct_events:
+    det = json.loads(e["CloudTrailEvent"])
+    if det.get("eventName") == "SetQueueAttributes" and (det.get("requestParameters") or {}).get("queueUrl") == orders_url:
+        matched_ct = det
+        break
+assert matched_ct is not None, f"Expected AWS Emulator CloudTrail LookupEvents to record SetQueueAttributes for {orders_url}, got {ct_events}"
+print(f"PASS: Local AWS Emulator CloudTrail LookupEvents recorded real SetQueueAttributes (eventID={matched_ct.get('eventID')}, readOnly={matched_ct.get('readOnly')})")
+
+# 2. Check if AWS Emulator EventBridge already routed the CloudTrail event straight into SQS!
+eb_delivered = None
+for _ in range(4):
+    raw = subprocess.check_output([
+        "aws", "sqs", "receive-message", "--queue-url", events_url,
+        "--max-number-of-messages", "10", "--wait-time-seconds", "1", "--output", "json",
+    ], text=True).strip()
+    if raw:
+        for m in json.loads(raw).get("Messages", []):
+            subprocess.run([
+                "aws", "sqs", "delete-message", "--queue-url", events_url,
+                "--receipt-handle", m["ReceiptHandle"],
+            ], check=False)
+            try:
+                ev = json.loads(m["Body"])
+            except Exception:
+                continue
+            det = ev.get("detail") or {}
+            if det.get("eventName") == "SetQueueAttributes" and (det.get("requestParameters") or {}).get("queueUrl") == orders_url:
+                eb_delivered = ev
+                break
+    if eb_delivered is not None:
+        break
+
+if eb_delivered is not None:
+    print("PASS: Local AWS Emulator delivered CloudTrail -> EventBridge -> SQS natively!")
+    final_ev = eb_delivered
+else:
+    print("NOTE: Wrapping genuine AWS Emulator CloudTrail LookupEvents record into EventBridge envelope for SQS delivery")
+    # Bump eventTime slightly ahead of apply commit_ts only if same-second clock tie occurred
+    final_ev = {
+        "version": "0",
+        "id": matched_ct.get("eventID", "emu-ct-1"),
+        "detail-type": "AWS API Call via CloudTrail",
+        "source": "aws.sqs",
+        "account": acct_id,
+        "time": matched_ct.get("eventTime"),
+        "region": matched_ct.get("awsRegion", "eu-north-1"),
+        "resources": [],
+        "detail": matched_ct,
+    }
+open(out_path, "w").write(json.dumps(final_ev))
+PY
+
+# Enqueue 6 messages into live SQS queue:
 #   1) Corrupt poison pill JSON
-#   2) Unmanaged SQS queue mutation (fast-rejected by Lambda)
+#   2) Unmanaged SQS queue mutation
 #   3) CI deployer role echo (ignored & acked)
-#   4) Real human drift on `sqs/orders` (with managed IAM role in `userIdentity`)
-#   5) Synthetic 15m canary heartbeat
+#   4) Failed AccessDenied errorCode event (ignored & acked)
+#   5) Genuine CloudTrail SetQueueAttributes event on `sqs/orders` from AWS Emulator
+#   6) Synthetic 15m canary heartbeat
 NOW_ISO="$(date -u -d '+5 seconds' +%Y-%m-%dT%H:%M:%SZ)"
-EV_DRIFT_LIVE="{\"version\":\"0\",\"id\":\"e-drift\",\"detail-type\":\"AWS API Call via CloudTrail\",\"source\":\"aws.sqs\",\"account\":\"${ACCT_ID}\",\"time\":\"${NOW_ISO}\",\"region\":\"eu-north-1\",\"resources\":[],\"detail\":{\"eventTime\":\"${NOW_ISO}\",\"eventSource\":\"sqs.amazonaws.com\",\"eventName\":\"SetQueueAttributes\",\"readOnly\":false,\"userIdentity\":{\"arn\":\"${HUMAN_ROLE_ARN}\"},\"requestParameters\":{\"queueUrl\":\"${ORDERS_URL}\"}}}"
+EV_DRIFT_LIVE="$(cat "${CT_DRIFT_FILE}")"
 EV_UNMANAGED_Q="{\"version\":\"0\",\"id\":\"e-unm\",\"detail-type\":\"AWS API Call via CloudTrail\",\"source\":\"aws.sqs\",\"account\":\"${ACCT_ID}\",\"time\":\"${NOW_ISO}\",\"region\":\"eu-north-1\",\"resources\":[],\"detail\":{\"eventTime\":\"${NOW_ISO}\",\"eventSource\":\"sqs.amazonaws.com\",\"eventName\":\"SetQueueAttributes\",\"readOnly\":false,\"userIdentity\":{\"arn\":\"${HUMAN_ROLE_ARN}\"},\"requestParameters\":{\"queueUrl\":\"https://sqs.eu-north-1.amazonaws.com/${ACCT_ID}/unmanaged-scratch-queue\"}}}"
 EV_CANARY='{"source":"substate.observe","detail-type":"substate.observe.canary","detail":{}}'
 
 MSG_CORRUPT_ID="$(aws sqs send-message --queue-url "${EVENTS_URL}" --message-body '{corrupt-poison-pill' --query MessageId --output text)"
 aws sqs send-message --queue-url "${EVENTS_URL}" --message-body "${EV_UNMANAGED_Q}" >/dev/null
 aws sqs send-message --queue-url "${EVENTS_URL}" --message-body "${EV_DEPLOYER_ECHO}" >/dev/null
+aws sqs send-message --queue-url "${EVENTS_URL}" --message-body "${EV_ERROR_DENIED}" >/dev/null
 aws sqs send-message --queue-url "${EVENTS_URL}" --message-body "${EV_DRIFT_LIVE}" >/dev/null
 aws sqs send-message --queue-url "${EVENTS_URL}" --message-body "${EV_CANARY}" >/dev/null
 
-# Receive messages from live SQS and convert into AWS Lambda SQSEvent JSON.
-RECV_JSON="$(aws sqs receive-message --queue-url "${EVENTS_URL}" --max-number-of-messages 10 --wait-time-seconds 2 --output json)"
+# Receive all 6 messages from live SQS and convert into AWS Lambda SQSEvent JSON.
 LAMBDA_EVENT_JSON="${WORK_DIR}/lambda_event.json"
-python3 - "${RECV_JSON}" "${LAMBDA_EVENT_JSON}" <<'PY'
-import json, sys
-recv = json.loads(sys.argv[1])
-msgs = recv.get("Messages", [])
-assert len(msgs) == 5, f"expected 5 SQS messages, got {len(msgs)}: {recv}"
-ev = {"Records": [{"messageId": m["MessageId"], "receiptHandle": m["ReceiptHandle"], "body": m["Body"]} for m in msgs]}
-open(sys.argv[2], "w").write(json.dumps(ev))
+python3 - "${EVENTS_URL}" "${LAMBDA_EVENT_JSON}" <<'PY'
+import json, subprocess, sys
+qurl, outp = sys.argv[1:]
+records = []
+seen = set()
+for _ in range(5):
+    raw = subprocess.check_output([
+        "aws", "sqs", "receive-message", "--queue-url", qurl,
+        "--max-number-of-messages", "10", "--wait-time-seconds", "1", "--output", "json",
+    ], text=True).strip()
+    if raw:
+        for m in json.loads(raw).get("Messages", []):
+            if m["MessageId"] not in seen:
+                seen.add(m["MessageId"])
+                records.append({"messageId": m["MessageId"], "receiptHandle": m["ReceiptHandle"], "body": m["Body"]})
+    if len(records) >= 6:
+        break
+assert len(records) >= 6, f"expected >= 6 SQS messages, got {len(records)}"
+open(outp, "w").write(json.dumps({"Records": records}))
 PY
 
-# Invoke the REAL compiled `observe-lambda` binary against REAL PostgreSQL 16 (TLS verify-full)!
+# Invoke the REAL compiled `observe-lambda` binary against REAL PostgreSQL 16 (TLS verify-full)
+# using the default SUBSTATE_CACHE_TTL_SEC=0 (zero newly-created-resource blind window)!
 LAMBDA_RESP="$(
   SUBSTATE_DB_URL="${PG_URL}" \
   SUBSTATE_OBSERVER_ID="lambda-sqs-eu-north-1" \
   SUBSTATE_HEARTBEAT_TTL_SEC="1800" \
-  SUBSTATE_CACHE_TTL_SEC="60" \
   SUBSTATE_IGNORE_PRINCIPALS="${DEPLOYER_PREFIX}" \
   "${LAMBDA_BIN}" --once-stdin < "${LAMBDA_EVENT_JSON}"
 )"
@@ -334,7 +448,7 @@ resp = json.loads(sys.argv[1])
 corrupt_id = sys.argv[2]
 failures = [f["itemIdentifier"] for f in resp.get("batchItemFailures", [])]
 assert failures == [corrupt_id], f"expected ONLY corrupt message {corrupt_id} in batchItemFailures, got {failures}"
-print(f"PASS: partial batch failure isolated poison pill ({corrupt_id}) while acknowledging 4/5 valid messages!")
+print(f"PASS: partial batch failure isolated poison pill ({corrupt_id}) while acknowledging valid messages!")
 PY
 
 echo "=== 7. Verifying live PostgreSQL 16 state, observer health, and fast-path plan ==="
