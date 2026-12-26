@@ -578,13 +578,14 @@ type PlannedAction struct {
 	Risk            risk.ActionRisk `json:"risk"`
 	PlannedState    map[string]any  `json:"planned_state,omitempty"` // sensitive-masked
 	// Unmasked internal fields (not serialized in JSON responses!)
-	rawDesired  map[string]any
-	rawPrior    map[string]any
-	rawPlanned  map[string]any
-	rawPrivate  []byte
-	rawIdentity map[string]any
-	schemaVer   int64
-	sensAttrs   []string
+	rawDesired        map[string]any
+	rawPrior          map[string]any
+	rawPlanned        map[string]any
+	rawPrivate        []byte
+	rawIdentity       map[string]any
+	priorFencingToken int64
+	schemaVer         int64
+	sensAttrs         []string
 }
 
 type SimulationResult struct {
@@ -931,29 +932,37 @@ func (e *Engine) simulateInternal(ctx context.Context, branch *store.TxBranch, r
 					action = "UPDATE"
 				}
 
-				ar := risk.ClassifyAction(nid, on.TypeName, action, planResp.RequiresReplace, changedAttrs, annsByNode[nid])
+				reqReplace := append([]string(nil), planResp.RequiresReplace...)
+				sort.Strings(reqReplace)
+				var priorTok int64
+				if on.Persisted != nil {
+					priorTok = on.Persisted.FencingToken
+				}
+
+				ar := risk.ClassifyAction(nid, on.TypeName, action, reqReplace, changedAttrs, annsByNode[nid])
 				pa := PlannedAction{
-					NodeID:          nid,
-					ProviderKey:     on.ProviderKey,
-					TypeName:        on.TypeName,
-					AccountID:       on.AccountID,
-					Region:          on.Region,
-					Action:          action,
-					Wave:            waveIdx,
-					Refreshed:       refreshTargets[nid] != "",
-					RefreshReason:   refreshTargets[nid],
-					Diffs:           diffs,
-					DiffText:        diffText,
-					RequiresReplace: planResp.RequiresReplace,
-					Risk:            ar,
-					PlannedState:    MaskMap(planResp.PlannedState, sens),
-					rawDesired:      on.DesiredConfig,
-					rawPrior:        priorLive,
-					rawPlanned:      planResp.PlannedState,
-					rawPrivate:      planResp.PlannedPrivate,
-					rawIdentity:     planResp.PlannedIdentity,
-					schemaVer:       planResp.SchemaVersion,
-					sensAttrs:       sens,
+					NodeID:            nid,
+					ProviderKey:       on.ProviderKey,
+					TypeName:          on.TypeName,
+					AccountID:         on.AccountID,
+					Region:            on.Region,
+					Action:            action,
+					Wave:              waveIdx,
+					Refreshed:         refreshTargets[nid] != "",
+					RefreshReason:     refreshTargets[nid],
+					Diffs:             diffs,
+					DiffText:          diffText,
+					RequiresReplace:   reqReplace,
+					Risk:              ar,
+					PlannedState:      MaskMap(planResp.PlannedState, sens),
+					rawDesired:        on.DesiredConfig,
+					rawPrior:          priorLive,
+					rawPlanned:        planResp.PlannedState,
+					rawPrivate:        planResp.PlannedPrivate,
+					rawIdentity:       planResp.PlannedIdentity,
+					priorFencingToken: priorTok,
+					schemaVer:         planResp.SchemaVersion,
+					sensAttrs:         sens,
 				}
 				actionsByID[nid] = pa
 				if on.Deleted {
@@ -1850,16 +1859,34 @@ func (e *Engine) rollbackRunWithLease(ctx context.Context, runID string, leaseTo
 				return nil, err
 			}
 			if cur != nil && cur.LiveState != nil {
-				if _, err := e.Providers.Apply(ctx, provider.ApplyRequest{
+				delPlan, err := e.Providers.Plan(ctx, provider.PlanRequest{
+					ProviderKey:   snap.ProviderKey,
+					TypeName:      snap.TypeName,
+					PriorState:    cur.LiveState,
+					Config:        nil,
+					PriorPrivate:  cur.PrivateState,
+					PriorIdentity: cur.Identity,
+				})
+				if err != nil {
+					return nil, err
+				}
+				if hasErr, d := provider.HasErrorDiag(delPlan.Diagnostics); hasErr {
+					return nil, protocol.NewError(protocol.ErrProviderDiagnostic, fmt.Sprintf("rollback delete-plan %s failed: %s (%s)", nid, d.Summary, d.Detail), false, "inspect provider diagnostics", d)
+				}
+				delResp, err := e.Providers.Apply(ctx, provider.ApplyRequest{
 					ProviderKey:     snap.ProviderKey,
 					TypeName:        snap.TypeName,
 					PriorState:      cur.LiveState,
 					PlannedState:    nil,
 					Config:          nil,
-					PlannedPrivate:  cur.PrivateState,
-					PlannedIdentity: cur.Identity,
-				}); err != nil {
+					PlannedPrivate:  delPlan.PlannedPrivate,
+					PlannedIdentity: delPlan.PlannedIdentity,
+				})
+				if err != nil {
 					return nil, err
+				}
+				if hasErr, d := provider.HasErrorDiag(delResp.Diagnostics); hasErr {
+					return nil, protocol.NewError(protocol.ErrProviderDiagnostic, fmt.Sprintf("rollback delete %s failed: %s (%s)", nid, d.Summary, d.Detail), false, "inspect provider diagnostics", d)
 				}
 			}
 			if err := e.Store.DeleteNode(ctx, nid); err != nil {
@@ -1904,6 +1931,9 @@ func (e *Engine) rollbackRunWithLease(ctx context.Context, runID string, leaseTo
 			if err != nil {
 				return nil, err
 			}
+			if hasErr, d := provider.HasErrorDiag(planResp.Diagnostics); hasErr {
+				return nil, protocol.NewError(protocol.ErrProviderDiagnostic, fmt.Sprintf("rollback restore-plan %s failed: %s (%s)", nid, d.Summary, d.Detail), false, "inspect provider diagnostics", d)
+			}
 			applyResp, err := e.Providers.Apply(ctx, provider.ApplyRequest{
 				ProviderKey:     snap.ProviderKey,
 				TypeName:        snap.TypeName,
@@ -1915,6 +1945,9 @@ func (e *Engine) rollbackRunWithLease(ctx context.Context, runID string, leaseTo
 			})
 			if err != nil {
 				return nil, err
+			}
+			if hasErr, d := provider.HasErrorDiag(applyResp.Diagnostics); hasErr {
+				return nil, protocol.NewError(protocol.ErrProviderDiagnostic, fmt.Sprintf("rollback restore %s failed: %s (%s)", nid, d.Summary, d.Detail), false, "inspect provider diagnostics", d)
 			}
 			nowTs := e.now()
 			tok := leaseTokens[nid]
@@ -2146,22 +2179,28 @@ func resolveVal(v any, states map[string]map[string]any) any {
 
 func computePlanDigest(txID string, actions []PlannedAction) string {
 	type canonicalAction struct {
-		NodeID          string         `json:"node_id"`
-		ProviderKey     string         `json:"provider_key"`
-		TypeName        string         `json:"type_name"`
-		Action          string         `json:"action"`
-		RequiresReplace []string       `json:"requires_replace,omitempty"`
-		PlannedState    map[string]any `json:"planned_state,omitempty"`
+		NodeID            string         `json:"node_id"`
+		ProviderKey       string         `json:"provider_key"`
+		TypeName          string         `json:"type_name"`
+		Action            string         `json:"action"`
+		RequiresReplace   []string       `json:"requires_replace,omitempty"`
+		PriorFencingToken int64          `json:"prior_fencing_token"`
+		DesiredConfig     map[string]any `json:"desired_config,omitempty"`
+		PriorState        map[string]any `json:"prior_state,omitempty"`
 	}
 	canon := make([]canonicalAction, 0, len(actions))
 	for _, a := range actions {
+		rr := append([]string(nil), a.RequiresReplace...)
+		sort.Strings(rr)
 		canon = append(canon, canonicalAction{
-			NodeID:          a.NodeID,
-			ProviderKey:     a.ProviderKey,
-			TypeName:        a.TypeName,
-			Action:          a.Action,
-			RequiresReplace: a.RequiresReplace,
-			PlannedState:    a.rawPlanned,
+			NodeID:            a.NodeID,
+			ProviderKey:       a.ProviderKey,
+			TypeName:          a.TypeName,
+			Action:            a.Action,
+			RequiresReplace:   rr,
+			PriorFencingToken: a.priorFencingToken,
+			DesiredConfig:     a.rawDesired,
+			PriorState:        a.rawPrior,
 		})
 	}
 	sort.Slice(canon, func(i, j int) bool { return canon[i].NodeID < canon[j].NodeID })

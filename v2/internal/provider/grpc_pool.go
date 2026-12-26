@@ -2,13 +2,10 @@ package provider
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"math/big"
 	"os"
 	"os/exec"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,10 +14,10 @@ import (
 	"github.com/fheinonen/substate/v2/internal/provider/tfplugin6"
 	"github.com/hashicorp/go-hclog"
 	"github.com/hashicorp/go-plugin"
-	"github.com/zclconf/go-cty/cty"
-	ctymsgpack "github.com/zclconf/go-cty/cty/msgpack"
 	"google.golang.org/grpc"
 )
+
+const maxGRPCMsgBytes = 256 * 1024 * 1024 // 256 MiB for large providers like terraform-provider-aws (~30 MiB schema)
 
 var providerHandshake = plugin.HandshakeConfig{
 	MagicCookieKey:   "TF_PLUGIN_MAGIC_COOKIE",
@@ -43,7 +40,7 @@ func (p *pluginV6) GRPCClient(_ context.Context, _ *plugin.GRPCBroker, c *grpc.C
 
 type grpcSchema struct {
 	info    ResourceSchema
-	ctyType cty.Type
+	unified *unifiedSchema
 }
 
 type grpcInstance struct {
@@ -133,6 +130,12 @@ func spawnProviderPlugin(ctx context.Context, cfg OpenConfig) (*grpcInstance, er
 		AllowedProtocols: []plugin.Protocol{plugin.ProtocolGRPC},
 		Logger:           hclog.NewNullLogger(),
 		AutoMTLS:         true,
+		GRPCDialOptions: []grpc.DialOption{
+			grpc.WithDefaultCallOptions(
+				grpc.MaxCallRecvMsgSize(maxGRPCMsgBytes),
+				grpc.MaxCallSendMsgSize(maxGRPCMsgBytes),
+			),
+		},
 	})
 	rpcClient, err := client.Client()
 	if err != nil {
@@ -151,6 +154,11 @@ func spawnProviderPlugin(ctx context.Context, cfg OpenConfig) (*grpcInstance, er
 		resSchemas: make(map[string]*grpcSchema),
 	}
 
+	provCfg := cfg.Config
+	if provCfg == nil {
+		provCfg = map[string]any{}
+	}
+
 	if v6, ok := raw.(tfplugin6.ProviderClient); ok {
 		inst.protoVer = 6
 		inst.v6 = v6
@@ -160,26 +168,37 @@ func spawnProviderPlugin(ctx context.Context, cfg OpenConfig) (*grpcInstance, er
 			return nil, fmt.Errorf("v6 GetProviderSchema: %w", err)
 		}
 		for rname, rs := range sr.ResourceSchemas {
-			gs, err := convertSchemaV6(cfg.ProviderKey, rname, rs)
+			us, err := schemaFromV6(rs)
 			if err != nil {
 				client.Kill()
-				return nil, err
+				return nil, fmt.Errorf("v6 schema %s: %w", rname, err)
 			}
-			inst.resSchemas[rname] = gs
+			inst.resSchemas[rname] = &grpcSchema{
+				info:    us.toResourceSchema(cfg.ProviderKey, rname),
+				unified: us,
+			}
 		}
 		if sr.Provider != nil {
-			ps, err := convertSchemaV6(cfg.ProviderKey, "__provider__", sr.Provider)
-			if err == nil {
-				cfgVal := mapToCty(cfg.Config, ps.ctyType)
-				if mp, err := ctymsgpack.Marshal(cfgVal, ps.ctyType); err == nil {
-					_, err = v6.ConfigureProvider(ctx, &tfplugin6.ConfigureProvider_Request{
-						Config: &tfplugin6.DynamicValue{Msgpack: mp},
-					})
-					if err != nil {
-						client.Kill()
-						return nil, fmt.Errorf("v6 ConfigureProvider: %w", err)
-					}
-				}
+			ps, err := schemaFromV6(sr.Provider)
+			if err != nil {
+				client.Kill()
+				return nil, fmt.Errorf("v6 provider schema: %w", err)
+			}
+			mp, err := encodeBlockMsgPack(provCfg, ps)
+			if err != nil {
+				client.Kill()
+				return nil, fmt.Errorf("v6 encode provider config: %w", err)
+			}
+			resp, err := v6.ConfigureProvider(ctx, &tfplugin6.ConfigureProvider_Request{
+				Config: &tfplugin6.DynamicValue{Msgpack: mp},
+			})
+			if err != nil {
+				client.Kill()
+				return nil, fmt.Errorf("v6 ConfigureProvider: %w", err)
+			}
+			if hasErr, d := HasErrorDiag(diagsV6(resp.GetDiagnostics())); hasErr {
+				client.Kill()
+				return nil, fmt.Errorf("v6 ConfigureProvider diagnostic: %s (%s)", d.Summary, d.Detail)
 			}
 		}
 		return inst, nil
@@ -194,26 +213,37 @@ func spawnProviderPlugin(ctx context.Context, cfg OpenConfig) (*grpcInstance, er
 			return nil, fmt.Errorf("v5 GetSchema: %w", err)
 		}
 		for rname, rs := range sr.ResourceSchemas {
-			gs, err := convertSchemaV5(cfg.ProviderKey, rname, rs)
+			us, err := schemaFromV5(rs)
 			if err != nil {
 				client.Kill()
-				return nil, err
+				return nil, fmt.Errorf("v5 schema %s: %w", rname, err)
 			}
-			inst.resSchemas[rname] = gs
+			inst.resSchemas[rname] = &grpcSchema{
+				info:    us.toResourceSchema(cfg.ProviderKey, rname),
+				unified: us,
+			}
 		}
 		if sr.Provider != nil {
-			ps, err := convertSchemaV5(cfg.ProviderKey, "__provider__", sr.Provider)
-			if err == nil {
-				cfgVal := mapToCty(cfg.Config, ps.ctyType)
-				if mp, err := ctymsgpack.Marshal(cfgVal, ps.ctyType); err == nil {
-					_, err = v5.Configure(ctx, &tfplugin5.Configure_Request{
-						Config: &tfplugin5.DynamicValue{Msgpack: mp},
-					})
-					if err != nil {
-						client.Kill()
-						return nil, fmt.Errorf("v5 Configure: %w", err)
-					}
-				}
+			ps, err := schemaFromV5(sr.Provider)
+			if err != nil {
+				client.Kill()
+				return nil, fmt.Errorf("v5 provider schema: %w", err)
+			}
+			mp, err := encodeBlockMsgPack(provCfg, ps)
+			if err != nil {
+				client.Kill()
+				return nil, fmt.Errorf("v5 encode provider config: %w", err)
+			}
+			resp, err := v5.Configure(ctx, &tfplugin5.Configure_Request{
+				Config: &tfplugin5.DynamicValue{Msgpack: mp},
+			})
+			if err != nil {
+				client.Kill()
+				return nil, fmt.Errorf("v5 Configure: %w", err)
+			}
+			if hasErr, d := HasErrorDiag(diagsV5(resp.GetDiagnostics())); hasErr {
+				client.Kill()
+				return nil, fmt.Errorf("v5 Configure diagnostic: %s (%s)", d.Summary, d.Detail)
 			}
 		}
 		return inst, nil
@@ -280,7 +310,7 @@ func (m *GRPCManager) Read(ctx context.Context, req ReadRequest) (*ReadResponse,
 	if !ok {
 		return nil, fmt.Errorf("unknown resource type %q", req.TypeName)
 	}
-	mp, err := ctymsgpack.Marshal(mapToCty(req.CurrentState, gs.ctyType), gs.ctyType)
+	mp, err := encodeBlockMsgPack(req.CurrentState, gs.unified)
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +323,7 @@ func (m *GRPCManager) Read(ctx context.Context, req ReadRequest) (*ReadResponse,
 		if err != nil {
 			return nil, err
 		}
-		ns, err := decodeMsgPackMap(resp.NewState.GetMsgpack(), gs.ctyType)
+		ns, err := decodeMsgPackMap(resp.NewState.GetMsgpack(), gs.unified.ty)
 		if err != nil {
 			return nil, err
 		}
@@ -307,7 +337,7 @@ func (m *GRPCManager) Read(ctx context.Context, req ReadRequest) (*ReadResponse,
 	if err != nil {
 		return nil, err
 	}
-	ns, err := decodeMsgPackMap(resp.NewState.GetMsgpack(), gs.ctyType)
+	ns, err := decodeMsgPackMap(resp.NewState.GetMsgpack(), gs.unified.ty)
 	if err != nil {
 		return nil, err
 	}
@@ -324,16 +354,16 @@ func (m *GRPCManager) Plan(ctx context.Context, req PlanRequest) (*PlanResponse,
 	if !ok {
 		return nil, fmt.Errorf("unknown resource type %q", req.TypeName)
 	}
-	proposed := computeProposed(req.PriorState, req.Config, &gs.info)
-	priorMP, err := ctymsgpack.Marshal(mapToCty(req.PriorState, gs.ctyType), gs.ctyType)
+	proposed := computeProposedUnified(req.PriorState, req.Config, gs.unified)
+	priorMP, err := encodeBlockMsgPack(req.PriorState, gs.unified)
 	if err != nil {
 		return nil, err
 	}
-	propMP, err := ctymsgpack.Marshal(mapToCty(proposed, gs.ctyType), gs.ctyType)
+	propMP, err := encodeBlockMsgPack(proposed, gs.unified)
 	if err != nil {
 		return nil, err
 	}
-	cfgMP, err := ctymsgpack.Marshal(mapToCty(req.Config, gs.ctyType), gs.ctyType)
+	cfgMP, err := encodeBlockMsgPack(req.Config, gs.unified)
 	if err != nil {
 		return nil, err
 	}
@@ -348,13 +378,13 @@ func (m *GRPCManager) Plan(ctx context.Context, req PlanRequest) (*PlanResponse,
 		if err != nil {
 			return nil, err
 		}
-		ps, err := decodeMsgPackMap(resp.PlannedState.GetMsgpack(), gs.ctyType)
+		ps, err := decodeMsgPackMap(resp.PlannedState.GetMsgpack(), gs.unified.ty)
 		if err != nil {
 			return nil, err
 		}
 		var rr []string
 		for _, ap := range resp.RequiresReplace {
-			rr = append(rr, attrPathV6(ap))
+			rr = append(rr, formatAttrPathV6(ap))
 		}
 		return &PlanResponse{
 			PlannedState:    ps,
@@ -375,13 +405,13 @@ func (m *GRPCManager) Plan(ctx context.Context, req PlanRequest) (*PlanResponse,
 	if err != nil {
 		return nil, err
 	}
-	ps, err := decodeMsgPackMap(resp.PlannedState.GetMsgpack(), gs.ctyType)
+	ps, err := decodeMsgPackMap(resp.PlannedState.GetMsgpack(), gs.unified.ty)
 	if err != nil {
 		return nil, err
 	}
 	var rr []string
 	for _, ap := range resp.RequiresReplace {
-		rr = append(rr, attrPathV5(ap))
+		rr = append(rr, formatAttrPathV5(ap))
 	}
 	return &PlanResponse{
 		PlannedState:    ps,
@@ -403,15 +433,15 @@ func (m *GRPCManager) Apply(ctx context.Context, req ApplyRequest) (*ApplyRespon
 	if !ok {
 		return nil, fmt.Errorf("unknown resource type %q", req.TypeName)
 	}
-	priorMP, err := ctymsgpack.Marshal(mapToCty(req.PriorState, gs.ctyType), gs.ctyType)
+	priorMP, err := encodeBlockMsgPack(req.PriorState, gs.unified)
 	if err != nil {
 		return nil, err
 	}
-	planMP, err := ctymsgpack.Marshal(mapToCty(req.PlannedState, gs.ctyType), gs.ctyType)
+	planMP, err := encodeBlockMsgPack(req.PlannedState, gs.unified)
 	if err != nil {
 		return nil, err
 	}
-	cfgMP, err := ctymsgpack.Marshal(mapToCty(req.Config, gs.ctyType), gs.ctyType)
+	cfgMP, err := encodeBlockMsgPack(req.Config, gs.unified)
 	if err != nil {
 		return nil, err
 	}
@@ -426,7 +456,7 @@ func (m *GRPCManager) Apply(ctx context.Context, req ApplyRequest) (*ApplyRespon
 		if err != nil {
 			return nil, err
 		}
-		ns, err := decodeMsgPackMap(resp.NewState.GetMsgpack(), gs.ctyType)
+		ns, err := decodeMsgPackMap(resp.NewState.GetMsgpack(), gs.unified.ty)
 		if err != nil {
 			return nil, err
 		}
@@ -442,7 +472,7 @@ func (m *GRPCManager) Apply(ctx context.Context, req ApplyRequest) (*ApplyRespon
 	if err != nil {
 		return nil, err
 	}
-	ns, err := decodeMsgPackMap(resp.NewState.GetMsgpack(), gs.ctyType)
+	ns, err := decodeMsgPackMap(resp.NewState.GetMsgpack(), gs.unified.ty)
 	if err != nil {
 		return nil, err
 	}
@@ -471,246 +501,6 @@ func (m *GRPCManager) Close(ctx context.Context) error {
 	return nil
 }
 
-// --- Schema & MsgPack helpers ---
-
-func convertSchemaV6(pk, typeName string, s *tfplugin6.Schema) (*grpcSchema, error) {
-	info := ResourceSchema{ProviderKey: pk, TypeName: typeName, Version: s.GetVersion(), Attributes: map[string]AttrSchema{}}
-	attrTypes := map[string]cty.Type{}
-	if b := s.GetBlock(); b != nil {
-		for _, a := range b.GetAttributes() {
-			var ty cty.Type
-			if len(a.GetType()) > 0 {
-				_ = ty.UnmarshalJSON(a.GetType())
-			}
-			if ty == cty.NilType {
-				ty = cty.DynamicPseudoType
-			}
-			attrTypes[a.GetName()] = ty
-			info.Attributes[a.GetName()] = AttrSchema{
-				Name:        a.GetName(),
-				Type:        ty.FriendlyName(),
-				Required:    a.GetRequired(),
-				Optional:    a.GetOptional(),
-				Computed:    a.GetComputed(),
-				Sensitive:   a.GetSensitive(),
-				Description: a.GetDescription(),
-			}
-			if a.GetSensitive() {
-				info.Sensitive = append(info.Sensitive, a.GetName())
-			}
-			if a.GetRequired() {
-				info.Required = append(info.Required, a.GetName())
-			}
-		}
-	}
-	sort.Strings(info.Sensitive)
-	sort.Strings(info.Required)
-	return &grpcSchema{info: info, ctyType: cty.Object(attrTypes)}, nil
-}
-
-func convertSchemaV5(pk, typeName string, s *tfplugin5.Schema) (*grpcSchema, error) {
-	info := ResourceSchema{ProviderKey: pk, TypeName: typeName, Version: s.GetVersion(), Attributes: map[string]AttrSchema{}}
-	attrTypes := map[string]cty.Type{}
-	if b := s.GetBlock(); b != nil {
-		for _, a := range b.GetAttributes() {
-			var ty cty.Type
-			if len(a.GetType()) > 0 {
-				_ = ty.UnmarshalJSON(a.GetType())
-			}
-			if ty == cty.NilType {
-				ty = cty.DynamicPseudoType
-			}
-			attrTypes[a.GetName()] = ty
-			info.Attributes[a.GetName()] = AttrSchema{
-				Name:        a.GetName(),
-				Type:        ty.FriendlyName(),
-				Required:    a.GetRequired(),
-				Optional:    a.GetOptional(),
-				Computed:    a.GetComputed(),
-				Sensitive:   a.GetSensitive(),
-				Description: a.GetDescription(),
-			}
-			if a.GetSensitive() {
-				info.Sensitive = append(info.Sensitive, a.GetName())
-			}
-			if a.GetRequired() {
-				info.Required = append(info.Required, a.GetName())
-			}
-		}
-	}
-	sort.Strings(info.Sensitive)
-	sort.Strings(info.Required)
-	return &grpcSchema{info: info, ctyType: cty.Object(attrTypes)}, nil
-}
-
-func computeProposed(prior, cfg map[string]any, sc *ResourceSchema) map[string]any {
-	if cfg == nil {
-		return nil
-	}
-	out := make(map[string]any, len(sc.Attributes))
-	for name, attr := range sc.Attributes {
-		cv, hasCfg := cfg[name]
-		if hasCfg && cv != nil {
-			out[name] = cv
-			continue
-		}
-		if prior != nil && attr.Computed {
-			if pv, hasPrior := prior[name]; hasPrior {
-				out[name] = pv
-				continue
-			}
-		}
-		if attr.Computed && !attr.Optional && !attr.Required {
-			out[name] = map[string]any{UnknownSentinelKey: true}
-		} else {
-			out[name] = nil
-		}
-	}
-	return out
-}
-
-func mapToCty(m map[string]any, ty cty.Type) cty.Value {
-	if m == nil {
-		return cty.NullVal(ty)
-	}
-	if !ty.IsObjectType() {
-		return anyToCty(m, ty)
-	}
-	vals := make(map[string]cty.Value, len(ty.AttributeTypes()))
-	for k, at := range ty.AttributeTypes() {
-		vals[k] = anyToCty(m[k], at)
-	}
-	return cty.ObjectVal(vals)
-}
-
-func anyToCty(v any, ty cty.Type) cty.Value {
-	if v == nil {
-		return cty.NullVal(ty)
-	}
-	if mp, ok := v.(map[string]any); ok {
-		if u, ok := mp[UnknownSentinelKey].(bool); ok && u {
-			return cty.UnknownVal(ty)
-		}
-	}
-	switch {
-	case ty == cty.String:
-		if s, ok := v.(string); ok {
-			return cty.StringVal(s)
-		}
-		return cty.StringVal(fmt.Sprintf("%v", v))
-	case ty == cty.Bool:
-		if b, ok := v.(bool); ok {
-			return cty.BoolVal(b)
-		}
-		return cty.NullVal(cty.Bool)
-	case ty == cty.Number:
-		switch n := v.(type) {
-		case int:
-			return cty.NumberIntVal(int64(n))
-		case int64:
-			return cty.NumberIntVal(n)
-		case float64:
-			return cty.NumberFloatVal(n)
-		case json.Number:
-			if f, _, err := big.ParseFloat(n.String(), 10, 512, big.ToNearestEven); err == nil {
-				return cty.NumberVal(f)
-			}
-		}
-		return cty.NullVal(cty.Number)
-	case ty.IsMapType():
-		mp, ok := v.(map[string]any)
-		if !ok {
-			return cty.NullVal(ty)
-		}
-		if len(mp) == 0 {
-			return cty.MapValEmpty(ty.ElementType())
-		}
-		out := make(map[string]cty.Value, len(mp))
-		for k, ev := range mp {
-			out[k] = anyToCty(ev, ty.ElementType())
-		}
-		return cty.MapVal(out)
-	case ty.IsListType() || ty.IsSetType():
-		arr, ok := v.([]any)
-		if !ok {
-			return cty.NullVal(ty)
-		}
-		if len(arr) == 0 {
-			if ty.IsSetType() {
-				return cty.SetValEmpty(ty.ElementType())
-			}
-			return cty.ListValEmpty(ty.ElementType())
-		}
-		elems := make([]cty.Value, len(arr))
-		for i, ev := range arr {
-			elems[i] = anyToCty(ev, ty.ElementType())
-		}
-		if ty.IsSetType() {
-			return cty.SetVal(elems)
-		}
-		return cty.ListVal(elems)
-	case ty.IsObjectType():
-		if mp, ok := v.(map[string]any); ok {
-			return mapToCty(mp, ty)
-		}
-	}
-	return cty.NullVal(ty)
-}
-
-func decodeMsgPackMap(raw []byte, ty cty.Type) (map[string]any, error) {
-	if len(raw) == 0 {
-		return nil, nil
-	}
-	val, err := ctymsgpack.Unmarshal(raw, ty)
-	if err != nil {
-		return nil, err
-	}
-	if val.IsNull() {
-		return nil, nil
-	}
-	res, ok := ctyToAny(val).(map[string]any)
-	if !ok {
-		return nil, nil
-	}
-	return res, nil
-}
-
-func ctyToAny(v cty.Value) any {
-	if !v.IsKnown() {
-		return map[string]any{UnknownSentinelKey: true}
-	}
-	if v.IsNull() {
-		return nil
-	}
-	ty := v.Type()
-	switch {
-	case ty == cty.String:
-		return v.AsString()
-	case ty == cty.Bool:
-		return v.True()
-	case ty == cty.Number:
-		f, _ := v.AsBigFloat().Float64()
-		return f
-	case ty.IsObjectType() || ty.IsMapType():
-		out := make(map[string]any)
-		it := v.ElementIterator()
-		for it.Next() {
-			k, ev := it.Element()
-			out[k.AsString()] = ctyToAny(ev)
-		}
-		return out
-	case ty.IsListType() || ty.IsSetType() || ty.IsTupleType():
-		var out []any
-		it := v.ElementIterator()
-		for it.Next() {
-			_, ev := it.Element()
-			out = append(out, ctyToAny(ev))
-		}
-		return out
-	}
-	return nil
-}
-
 func diagsV6(in []*tfplugin6.Diagnostic) []Diagnostic {
 	var out []Diagnostic
 	for _, d := range in {
@@ -718,7 +508,7 @@ func diagsV6(in []*tfplugin6.Diagnostic) []Diagnostic {
 		if d.GetSeverity() == tfplugin6.Diagnostic_ERROR {
 			sev = "error"
 		}
-		out = append(out, Diagnostic{Severity: sev, Summary: d.GetSummary(), Detail: d.GetDetail(), AttrPath: attrPathV6(d.GetAttribute())})
+		out = append(out, Diagnostic{Severity: sev, Summary: d.GetSummary(), Detail: d.GetDetail(), AttrPath: formatAttrPathV6(d.GetAttribute())})
 	}
 	return out
 }
@@ -730,43 +520,7 @@ func diagsV5(in []*tfplugin5.Diagnostic) []Diagnostic {
 		if d.GetSeverity() == tfplugin5.Diagnostic_ERROR {
 			sev = "error"
 		}
-		out = append(out, Diagnostic{Severity: sev, Summary: d.GetSummary(), Detail: d.GetDetail(), AttrPath: attrPathV5(d.GetAttribute())})
+		out = append(out, Diagnostic{Severity: sev, Summary: d.GetSummary(), Detail: d.GetDetail(), AttrPath: formatAttrPathV5(d.GetAttribute())})
 	}
 	return out
-}
-
-func attrPathV6(ap *tfplugin6.AttributePath) string {
-	if ap == nil {
-		return ""
-	}
-	var parts []string
-	for _, s := range ap.GetSteps() {
-		switch sel := s.Selector.(type) {
-		case *tfplugin6.AttributePath_Step_AttributeName:
-			parts = append(parts, sel.AttributeName)
-		case *tfplugin6.AttributePath_Step_ElementKeyString:
-			parts = append(parts, sel.ElementKeyString)
-		case *tfplugin6.AttributePath_Step_ElementKeyInt:
-			parts = append(parts, fmt.Sprintf("%d", sel.ElementKeyInt))
-		}
-	}
-	return strings.Join(parts, ".")
-}
-
-func attrPathV5(ap *tfplugin5.AttributePath) string {
-	if ap == nil {
-		return ""
-	}
-	var parts []string
-	for _, s := range ap.GetSteps() {
-		switch sel := s.Selector.(type) {
-		case *tfplugin5.AttributePath_Step_AttributeName:
-			parts = append(parts, sel.AttributeName)
-		case *tfplugin5.AttributePath_Step_ElementKeyString:
-			parts = append(parts, sel.ElementKeyString)
-		case *tfplugin5.AttributePath_Step_ElementKeyInt:
-			parts = append(parts, fmt.Sprintf("%d", sel.ElementKeyInt))
-		}
-	}
-	return strings.Join(parts, ".")
 }

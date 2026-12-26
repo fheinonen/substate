@@ -31,7 +31,9 @@ func main() {
 	dbDSN := global.String("db", "substate-v2.db", "GraphStore DSN (SQLite file path, :memory:, or postgres://...)")
 	providerMode := global.String("provider-mode", "memory", "Provider backend: memory | grpc")
 	var providerBins multiFlag
+	var providerCfgs multiFlag
 	global.Var(&providerBins, "provider-bin", "Real Terraform provider plugin mapping key=/path/to/binary (repeatable)")
+	global.Var(&providerCfgs, "provider-config", "Optional provider ConfigureProvider JSON mapping key={...} (repeatable)")
 
 	if err := global.Parse(os.Args[1:]); err != nil {
 		os.Exit(2)
@@ -50,13 +52,25 @@ func main() {
 
 	var pm provider.Manager
 	if *providerMode == "grpc" || len(providerBins) > 0 {
+		cfgByKey := make(map[string]map[string]any)
+		for _, spec := range providerCfgs {
+			parts := strings.SplitN(spec, "=", 2)
+			if len(parts) != 2 {
+				emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, fmt.Sprintf("invalid --provider-config %q (expected key={...})", spec), false, "use --provider-config aws='{\"region\":\"us-east-1\"}'", nil))
+			}
+			var m map[string]any
+			if err := json.Unmarshal([]byte(parts[1]), &m); err != nil {
+				emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, fmt.Sprintf("invalid JSON for --provider-config %s: %v", parts[0], err), false, "provide valid JSON object", nil))
+			}
+			cfgByKey[parts[0]] = m
+		}
 		gm := provider.NewGRPCManager()
 		for _, spec := range providerBins {
 			parts := strings.SplitN(spec, "=", 2)
 			if len(parts) != 2 {
 				emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, fmt.Sprintf("invalid --provider-bin %q (expected key=/path)", spec), false, "use --provider-bin aws=/path/to/terraform-provider-aws", nil))
 			}
-			if err := gm.Open(ctx, provider.OpenConfig{ProviderKey: parts[0], BinaryPath: parts[1]}); err != nil {
+			if err := gm.Open(ctx, provider.OpenConfig{ProviderKey: parts[0], BinaryPath: parts[1], Config: cfgByKey[parts[0]]}); err != nil {
 				emitAndExit(nil, err)
 			}
 		}

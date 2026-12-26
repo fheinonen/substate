@@ -61,6 +61,9 @@ BEGIN (CoW branch) ─▶ PATCH (live schema-validated) ─▶ SIMULATE (paralle
 cd v2
 go test -race -v ./...
 go build -o bin/substate ./cmd/substate
+
+# Live crucible against real hashicorp/aws v6.75.0 + isolated AWS Emulator ($0.00 cost):
+SUBSTATE_LIVE_EMU_TEST=1 go test -v -run TestLivePracticeRealTerraformProviderAWS ./internal/tx/...
 ```
 
 ### Run as Native MCP Server (20 Agentic Tools)
@@ -74,6 +77,7 @@ With real Terraform providers (Protocol v5 or v6):
   --db postgres://user:pass@host:5432/substate?sslmode=require \
   --provider-mode grpc \
   --provider-bin aws=/path/to/terraform-provider-aws \
+  --provider-config aws='{"region":"us-east-1"}' \
   mcp
 ```
 
