@@ -37,7 +37,9 @@ type ImportReq struct {
 	AccountID    string         `json:"account_id,omitempty"`
 	Region       string         `json:"region,omitempty"`
 	Variables    map[string]any `json:"variables,omitempty"`
+	NodePrefix   string         `json:"node_prefix,omitempty"`
 	PruneMissing bool           `json:"prune_missing,omitempty"`
+	PrunePrefix  string         `json:"prune_prefix,omitempty"`
 }
 
 // ImportResult reports the patches emitted into the CoW transaction branch.
@@ -247,33 +249,62 @@ func ImportIntoBranch(ctx context.Context, eng *tx.Engine, req ImportReq) (*Impo
 		existingByID[n.NodeID] = n
 	}
 
+	parsedSet := make(map[string]bool, len(parsed))
+	for _, pr := range parsed {
+		parsedSet[pr.NodeID] = true
+	}
+
 	res := &ImportResult{
 		TxID:        txID,
 		ParsedCount: len(parsed),
 	}
 	seenIDs := make(map[string]bool, len(parsed))
 	for _, pr := range parsed {
-		seenIDs[pr.NodeID] = true
+		nodeID := req.NodePrefix + pr.NodeID
+		seenIDs[nodeID] = true
+		cfg := pr.Config
+		deps := pr.ExplicitDeps
+		if req.NodePrefix != "" {
+			cfg = prefixInternalRefs(cfg, req.NodePrefix, parsedSet)
+			if len(deps) > 0 {
+				pDeps := make([]string, len(deps))
+				for i, d := range deps {
+					if parsedSet[d] {
+						pDeps[i] = req.NodePrefix + d
+					} else {
+						pDeps[i] = d
+					}
+				}
+				deps = pDeps
+			}
+		}
 		if _, err := eng.Patch(ctx, tx.PatchReq{
 			TxID:         txID,
 			Op:           store.PatchUpsert,
-			NodeID:       pr.NodeID,
+			NodeID:       nodeID,
 			AccountID:    req.AccountID,
 			Region:       req.Region,
 			ProviderKey:  pr.ProviderKey,
 			TypeName:     pr.TypeName,
-			Config:       pr.Config,
-			ExplicitDeps: pr.ExplicitDeps,
+			Config:       cfg,
+			ExplicitDeps: deps,
 		}); err != nil {
 			return nil, err
 		}
 		res.PatchesApplied++
-		res.Upserted = append(res.Upserted, pr.NodeID)
+		res.Upserted = append(res.Upserted, nodeID)
 	}
 
 	if req.PruneMissing {
+		prunePrefix := req.PrunePrefix
+		if prunePrefix == "" {
+			prunePrefix = req.NodePrefix
+		}
 		var toDelete []string
 		for id := range existingByID {
+			if prunePrefix != "" && !strings.HasPrefix(id, prunePrefix) {
+				continue
+			}
 			if !seenIDs[id] {
 				toDelete = append(toDelete, id)
 			}
@@ -293,6 +324,40 @@ func ImportIntoBranch(ctx context.Context, eng *tx.Engine, req ImportReq) (*Impo
 	}
 
 	return res, nil
+}
+
+func prefixInternalRefs(cfg map[string]any, prefix string, parsedSet map[string]bool) map[string]any {
+	if cfg == nil {
+		return nil
+	}
+	var walk func(v any) any
+	walk = func(v any) any {
+		switch tv := v.(type) {
+		case map[string]any:
+			if ref, ok := tv["$ref"].(string); ok && parsedSet[ref] {
+				cp := make(map[string]any, len(tv))
+				for k, val := range tv {
+					cp[k] = val
+				}
+				cp["$ref"] = prefix + ref
+				return cp
+			}
+			out := make(map[string]any, len(tv))
+			for k, val := range tv {
+				out[k] = walk(val)
+			}
+			return out
+		case []any:
+			out := make([]any, len(tv))
+			for i, item := range tv {
+				out[i] = walk(item)
+			}
+			return out
+		default:
+			return v
+		}
+	}
+	return walk(cfg).(map[string]any)
 }
 
 func inferProviderKey(typeName string) string {

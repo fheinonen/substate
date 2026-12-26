@@ -153,6 +153,9 @@ func main() {
 	case "hcl":
 		handleHCL(ctx, eng, args[1:])
 
+	case "state":
+		handleState(ctx, eng, args[1:])
+
 	default:
 		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, fmt.Sprintf("unknown command %q", args[0]), false, "run 'substate help' for valid commands", nil))
 	}
@@ -498,10 +501,13 @@ func handleHCL(ctx context.Context, eng *tx.Engine, args []string) {
 		agent := fs.String("agent", "cli", "Agent ID")
 		acct := fs.String("account", "", "Account ID")
 		reg := fs.String("region", "", "Region")
+		nodePrefix := fs.String("node-prefix", "", "Optional namespace prefix for multi-workspace isolation")
 		prune := fs.Bool("prune", false, "Delete tracked nodes absent from HCL")
+		prunePrefix := fs.String("prune-prefix", "", "Optional prefix restricting which nodes --prune may delete")
 		_ = fs.Parse(args[1:])
 		data, err := projection.ImportIntoBranch(ctx, eng, projection.ImportReq{
-			TxID: *txID, AgentID: *agent, Path: *path, AccountID: *acct, Region: *reg, PruneMissing: *prune,
+			TxID: *txID, AgentID: *agent, Path: *path, AccountID: *acct, Region: *reg,
+			NodePrefix: *nodePrefix, PruneMissing: *prune, PrunePrefix: *prunePrefix,
 		})
 		emitAndExit(data, err)
 	case "import-tfjson":
@@ -511,10 +517,14 @@ func handleHCL(ctx context.Context, eng *tx.Engine, args []string) {
 		agent := fs.String("agent", "cli", "Agent ID")
 		acct := fs.String("account", "", "Account ID")
 		reg := fs.String("region", "", "Region")
+		prov := fs.String("provider", "", "Optional provider key override")
+		nodePrefix := fs.String("node-prefix", "", "Optional namespace prefix for multi-workspace isolation")
 		prune := fs.Bool("prune", false, "Delete tracked nodes absent from JSON")
+		prunePrefix := fs.String("prune-prefix", "", "Optional prefix restricting which nodes --prune may delete")
 		_ = fs.Parse(args[1:])
 		data, err := projection.ImportEvaluatedTFJSON(ctx, eng, projection.ImportTFJSONReq{
-			TxID: *txID, AgentID: *agent, Path: *path, AccountID: *acct, Region: *reg, PruneMissing: *prune,
+			TxID: *txID, AgentID: *agent, Path: *path, AccountID: *acct, Region: *reg, ProviderKey: *prov,
+			NodePrefix: *nodePrefix, PruneMissing: *prune, PrunePrefix: *prunePrefix,
 		})
 		emitAndExit(data, err)
 	case "export":
@@ -529,6 +539,47 @@ func handleHCL(ctx context.Context, eng *tx.Engine, args []string) {
 		emitAndExit(data, err)
 	default:
 		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "unknown hcl subcommand: "+args[0], false, "use import|import-tfjson|export", nil))
+	}
+}
+
+func handleState(ctx context.Context, eng *tx.Engine, args []string) {
+	if len(args) == 0 {
+		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "state subcommand required (import-tfstate|export-tfstate)", false, "use state import-tfstate|export-tfstate", nil))
+	}
+	switch args[0] {
+	case "import-tfstate":
+		fs := flag.NewFlagSet("state import-tfstate", flag.ExitOnError)
+		path := fs.String("path", "terraform.tfstate", "Path to terraform.tfstate v4 JSON file")
+		acct := fs.String("account", "", "Account ID")
+		reg := fs.String("region", "", "Region")
+		prov := fs.String("provider", "", "Optional provider key override")
+		nodePrefix := fs.String("node-prefix", "", "Optional namespace prefix (e.g. legacy.) for multi-workspace isolation")
+		actor := fs.String("actor", "cli", "Importing operator/agent ID")
+		_ = fs.Parse(args[1:])
+		data, err := projection.ImportTFState(ctx, eng, projection.ImportTFStateReq{
+			Path: *path, AccountID: *acct, Region: *reg, ProviderKey: *prov, NodePrefix: *nodePrefix, Actor: *actor,
+		})
+		emitAndExit(data, err)
+	case "export-tfstate":
+		fs := flag.NewFlagSet("state export-tfstate", flag.ExitOnError)
+		out := fs.String("out", "", "Output terraform.tfstate path (written atomically with mode 0600)")
+		prefix := fs.String("prefix", "", "Optional node prefix filter")
+		stripPrefix := fs.String("strip-prefix", "", "Optional prefix to strip from exported Terraform addresses")
+		serial := fs.Int64("serial", 0, "Optional state serial")
+		lineage := fs.String("lineage", "", "Optional state lineage UUID")
+		tfVer := fs.String("tf-version", "1.9.0", "terraform_version metadata")
+		_ = fs.Parse(args[1:])
+		data, err := projection.ExportTFState(ctx, eng, projection.ExportTFStateReq{
+			OutputPath:       *out,
+			Filter:           store.NodeFilter{Prefix: *prefix},
+			StripPrefix:      *stripPrefix,
+			Serial:           *serial,
+			Lineage:          *lineage,
+			TerraformVersion: *tfVer,
+		})
+		emitAndExit(data, err)
+	default:
+		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "unknown state subcommand: "+args[0], false, "use import-tfstate|export-tfstate", nil))
 	}
 }
 
@@ -667,7 +718,7 @@ Usage:
   substate [--db <dsn>] [--provider-mode memory|grpc] [--provider-bin key=/path] [--provider-config key={...}] <command> ...
 
 Commands:
-  mcp        [--ui-addr 127.0.0.1:8080]     Run native stdio JSON-RPC 2.0 MCP server (30 tools)
+  mcp        [--ui-addr 127.0.0.1:8080]     Run native stdio JSON-RPC 2.0 MCP server (32 tools)
   ui         [--addr 127.0.0.1:8080]        Launch real-time Mission Control web UI (SSE + approvals + freeze)
   watch      [--after-seq 0] [--json]       Stream live sensitive-masked agent activity in the terminal
   schema     list|describe|validate         Introspect & validate against live provider schemas
@@ -678,6 +729,7 @@ Commands:
   blueprint  list|instantiate|upgrade       Versioned Typed Graph Blueprints (replaces modules)
   drift      ingest|list|resolve            Causal Drift Triage & dual REVERT/ADOPT CoW proposals
   hcl        import|import-tfjson|export    Bidirectional HCL2 & evaluated tofu/terraform JSON bridge
+  state      import-tfstate|export-tfstate  Zero-recreate tfstate v4 onboarding & lossless rollback export
   locks                                     List active fenced subgraph leases
 `)
 }

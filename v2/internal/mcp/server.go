@@ -398,6 +398,20 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		}
 		return projection.ExportHCL(ctx, s.Engine, req)
 
+	case "substate_state_import_tfstate":
+		var req projection.ImportTFStateReq
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, err
+		}
+		return projection.ImportTFState(ctx, s.Engine, req)
+
+	case "substate_state_export_tfstate":
+		var req projection.ExportTFStateReq
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, err
+		}
+		return projection.ExportTFState(ctx, s.Engine, req)
+
 	default:
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, fmt.Sprintf("unknown tool %q", name), false, "call tools/list to inspect valid tools", nil)
 	}
@@ -448,8 +462,10 @@ func (s *Server) toolDefs() []toolDef {
 		{Name: "substate_drift_ingest", Description: "Ingest a CloudTrail/EventBridge event or node drift trigger, classify causality (SELF_ECHO/AWS_MANAGED/SECURITY_REGRESSION/HUMAN_BREAKGLASS), open dual pre-simulated REVERT & ADOPT CoW branches, and optionally auto-remediate reversible security regressions", InputSchema: obj(map[string]any{"node_id": str("Explicit node ID"), "actor_principal": str("IAM principal ARN"), "user_agent": str("AWS userAgent"), "event_name": str("CloudTrail eventName"), "event_time": num("Unix event time"), "cloudtrail_event": anyObj("Raw EventBridge/CloudTrail JSON event"), "auto_remediate_security": boolean("Auto-commit reversible security regressions (default true)")})},
 		{Name: "substate_drift_list", Description: "List causal drift triage tickets and their pre-simulated REVERT/ADOPT CoW branch IDs", InputSchema: obj(map[string]any{"status": str("Optional filter: OPEN | AUTO_REMEDIATED | RESOLVED_REVERT | RESOLVED_ADOPT | DISMISSED")})},
 		{Name: "substate_drift_resolve", Description: "Resolve an OPEN drift ticket in one call by committing its pre-simulated REVERT or ADOPT CoW branch (or dismissing it)", InputSchema: obj(map[string]any{"ticket_id": str("Drift ticket ID"), "choice": str("revert | adopt | dismiss"), "actor": str("Resolving agent/human"), "reason": str("Audit reason")}, "ticket_id", "choice")},
-		{Name: "substate_hcl_import", Description: "Project .tf HCL2 files or inline HCL content into schema-validated patches on a CoW branch", InputSchema: obj(map[string]any{"tx_id": str("Optional existing branch"), "agent_id": str("Agent ID"), "path": str("Path to .tf file or directory"), "hcl_content": str("Inline HCL2 content"), "account_id": str("Account ID"), "region": str("Region"), "variables": anyObj("Variable overrides"), "prune_missing": boolean("Delete tracked nodes absent from HCL")})},
-		{Name: "substate_hcl_import_tfjson", Description: "Import evaluated `terraform show -json` / `tofu show -json` output (flattening nested modules, for_each, count) directly into schema-validated CoW patches", InputSchema: obj(map[string]any{"tx_id": str("Optional existing branch"), "agent_id": str("Agent ID"), "path": str("Path to show -json file"), "json_content": str("Inline show -json content"), "account_id": str("Account ID"), "region": str("Region"), "provider_key": str("Optional provider key override"), "prune_missing": boolean("Delete tracked nodes absent from JSON")})},
+		{Name: "substate_hcl_import", Description: "Project .tf HCL2 files or inline HCL content into schema-validated patches on a CoW branch", InputSchema: obj(map[string]any{"tx_id": str("Optional existing branch"), "agent_id": str("Agent ID"), "path": str("Path to .tf file or directory"), "hcl_content": str("Inline HCL2 content"), "account_id": str("Account ID"), "region": str("Region"), "variables": anyObj("Variable overrides"), "node_prefix": str("Optional namespace prefix for multi-workspace isolation"), "prune_missing": boolean("Delete tracked nodes absent from HCL"), "prune_prefix": str("Optional prefix restricting which nodes prune_missing may delete")})},
+		{Name: "substate_hcl_import_tfjson", Description: "Import evaluated `terraform show -json` / `tofu show -json` output (flattening nested modules, for_each, count, and restoring $ref edges from configuration) directly into schema-validated CoW patches", InputSchema: obj(map[string]any{"tx_id": str("Optional existing branch"), "agent_id": str("Agent ID"), "path": str("Path to show -json file"), "json_content": str("Inline show -json content"), "account_id": str("Account ID"), "region": str("Region"), "provider_key": str("Optional provider key override"), "node_prefix": str("Optional namespace prefix for multi-workspace isolation"), "prune_missing": boolean("Delete tracked nodes absent from JSON"), "prune_prefix": str("Optional prefix restricting which nodes prune_missing may delete")})},
 		{Name: "substate_hcl_export", Description: "Deterministically export tracked GraphStore state to clean HCL2 with $ref traversals restored and sensitive values parameterized", InputSchema: obj(map[string]any{"output_path": str("Optional file path to write .tf output"), "filter": anyObj("Optional NodeFilter")})},
+		{Name: "substate_state_import_tfstate", Description: "Onboard an existing live Terraform/OpenTofu v4 terraform.tfstate directly into GraphStore live_state, private_state, desired_config, and dependency edges with zero resource recreation", InputSchema: obj(map[string]any{"path": str("Path to terraform.tfstate v4 JSON file"), "state_json": str("Inline terraform.tfstate v4 JSON"), "account_id": str("Account ID"), "region": str("Region"), "provider_key": str("Optional provider key override"), "node_prefix": str("Optional namespace prefix for multi-workspace isolation"), "actor": str("Importing operator/agent ID")})},
+		{Name: "substate_state_export_tfstate", Description: "Export GraphStore nodes atomically to a valid Terraform/OpenTofu v4 terraform.tfstate file as a lossless rollback escape hatch", InputSchema: obj(map[string]any{"output_path": str("File path to write terraform.tfstate atomically (mode 0600)"), "filter": anyObj("Optional NodeFilter"), "strip_prefix": str("Optional namespace prefix to strip from exported addresses"), "serial": num("Optional state serial"), "lineage": str("Optional state lineage UUID"), "terraform_version": str("Optional terraform_version field")})},
 	}
 }
