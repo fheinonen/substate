@@ -247,6 +247,59 @@ type RunSnapshot struct {
 	CreatedAt             int64          `json:"created_at"`
 }
 
+// DriftCause classifies the root cause and actor behind live cloud drift.
+type DriftCause string
+
+const (
+	DriftCauseSelfEcho           DriftCause = "SELF_ECHO"
+	DriftCauseAWSManaged         DriftCause = "AWS_MANAGED"
+	DriftCauseSecurityRegression DriftCause = "SECURITY_REGRESSION"
+	DriftCauseHumanBreakglass    DriftCause = "HUMAN_BREAKGLASS"
+	DriftCauseUnknown            DriftCause = "UNKNOWN"
+)
+
+// DriftTicketStatus tracks the lifecycle of a causal drift triage ticket.
+type DriftTicketStatus string
+
+const (
+	DriftTicketOpen           DriftTicketStatus = "OPEN"
+	DriftTicketAutoRemediated DriftTicketStatus = "AUTO_REMEDIATED"
+	DriftTicketResolvedRevert DriftTicketStatus = "RESOLVED_REVERT"
+	DriftTicketResolvedAdopt  DriftTicketStatus = "RESOLVED_ADOPT"
+	DriftTicketDismissed      DriftTicketStatus = "DISMISSED"
+)
+
+// DriftTicket represents a triaged drift event paired with pre-simulated REVERT and ADOPT CoW branches.
+type DriftTicket struct {
+	TicketID         string            `json:"ticket_id"`
+	NodeID           string            `json:"node_id"`
+	Cause            DriftCause        `json:"cause"`
+	ActorPrincipal   string            `json:"actor_principal,omitempty"`
+	UserAgent        string            `json:"user_agent,omitempty"`
+	EventName        string            `json:"event_name,omitempty"`
+	EventTime        int64             `json:"event_time"`
+	DiffJSON         string            `json:"diff_json,omitempty"`
+	RevertTxID       string            `json:"revert_tx_id,omitempty"`
+	RevertPlanDigest string            `json:"revert_plan_digest,omitempty"`
+	AdoptTxID        string            `json:"adopt_tx_id,omitempty"`
+	AdoptPlanDigest  string            `json:"adopt_plan_digest,omitempty"`
+	Status           DriftTicketStatus `json:"status"`
+	AutoRunID        string            `json:"auto_run_id,omitempty"`
+	ResolutionNote   string            `json:"resolution_note,omitempty"`
+	CreatedAt        int64             `json:"created_at"`
+	UpdatedAt        int64             `json:"updated_at"`
+}
+
+// BlueprintRecord stores a versioned, typed Infrastructure Graph Blueprint in the GraphStore.
+type BlueprintRecord struct {
+	BlueprintID string `json:"blueprint_id"`
+	Version     string `json:"version"`
+	Description string `json:"description,omitempty"`
+	SpecJSON    string `json:"spec_json"`
+	UpdatedBy   string `json:"updated_by,omitempty"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
 // NodeFilter filters ListNodes / QueryNodes results.
 type NodeFilter struct {
 	Prefix      string     `json:"prefix,omitempty"`
@@ -323,6 +376,16 @@ type Store interface {
 	SaveRunSnapshot(ctx context.Context, snap *RunSnapshot) error
 	UpdateRunSnapshotCommittedToken(ctx context.Context, runID, nodeID string, committedToken int64) error
 	ListRunSnapshots(ctx context.Context, runID string) ([]RunSnapshot, error)
+
+	// Causal Drift Triage Tickets
+	UpsertDriftTicket(ctx context.Context, ticket *DriftTicket) error
+	GetDriftTicket(ctx context.Context, ticketID string) (*DriftTicket, error)
+	ListDriftTickets(ctx context.Context, status DriftTicketStatus) ([]DriftTicket, error)
+
+	// Versioned Typed Graph Blueprints
+	UpsertBlueprint(ctx context.Context, bp *BlueprintRecord) error
+	GetBlueprint(ctx context.Context, blueprintID, version string) (*BlueprintRecord, error)
+	ListBlueprints(ctx context.Context) ([]BlueprintRecord, error)
 }
 
 // OpenStore dispatches a DSN to Postgres (`postgres://` or `postgresql://`) or SQLite.

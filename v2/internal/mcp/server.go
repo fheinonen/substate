@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/fheinonen/substate/v2/internal/blueprint"
+	"github.com/fheinonen/substate/v2/internal/drift"
 	"github.com/fheinonen/substate/v2/internal/oracle"
 	"github.com/fheinonen/substate/v2/internal/projection"
 	"github.com/fheinonen/substate/v2/internal/protocol"
@@ -311,12 +313,83 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		}
 		return s.Engine.Rollback(ctx, req)
 
+	case "substate_tx_patch_where":
+		var req tx.PatchWhereReq
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, err
+		}
+		return s.Engine.PatchWhere(ctx, req)
+
+	case "substate_tx_rebase":
+		var req tx.RebaseReq
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, err
+		}
+		return s.Engine.Rebase(ctx, req)
+
+	case "substate_blueprint_register":
+		var a struct {
+			Spec      blueprint.Spec `json:"spec"`
+			UpdatedBy string         `json:"updated_by"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		return blueprint.Register(ctx, s.Engine, a.Spec, a.UpdatedBy)
+
+	case "substate_blueprint_list":
+		return blueprint.List(ctx, s.Engine)
+
+	case "substate_blueprint_instantiate":
+		var req blueprint.InstantiateReq
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, err
+		}
+		return blueprint.Instantiate(ctx, s.Engine, req)
+
+	case "substate_blueprint_upgrade":
+		var req blueprint.UpgradeReq
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, err
+		}
+		return blueprint.Upgrade(ctx, s.Engine, req)
+
+	case "substate_drift_ingest":
+		var req drift.IngestReq
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, err
+		}
+		return drift.IngestEvent(ctx, s.Engine, req)
+
+	case "substate_drift_list":
+		var a struct {
+			Status store.DriftTicketStatus `json:"status"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		return s.Engine.Store.ListDriftTickets(ctx, a.Status)
+
+	case "substate_drift_resolve":
+		var req drift.ResolveReq
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, err
+		}
+		return drift.ResolveTicket(ctx, s.Engine, req)
+
 	case "substate_hcl_import":
 		var req projection.ImportReq
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return nil, err
 		}
 		return projection.ImportIntoBranch(ctx, s.Engine, req)
+
+	case "substate_hcl_import_tfjson":
+		var req projection.ImportTFJSONReq
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, err
+		}
+		return projection.ImportEvaluatedTFJSON(ctx, s.Engine, req)
 
 	case "substate_hcl_export":
 		var req projection.ExportReq
@@ -361,12 +434,22 @@ func (s *Server) toolDefs() []toolDef {
 		{Name: "substate_policy_list", Description: "List all configured agent capability policies", InputSchema: obj(map[string]any{})},
 		{Name: "substate_tx_begin", Description: "Open an isolated Copy-on-Write infrastructure transaction branch", InputSchema: obj(map[string]any{"agent_id": str("Calling agent ID"), "description": str("Change intent"), "claim_nodes": strArr("Optional nodes to claim"), "ttl_sec": num("Branch TTL seconds")}, "agent_id")},
 		{Name: "substate_tx_patch", Description: "Apply a live-schema-validated typed patch (UPSERT, PATCH_ATTRS, DELETE) onto a CoW transaction branch", InputSchema: obj(map[string]any{"tx_id": str("Transaction ID"), "op": str("UPSERT | PATCH_ATTRS | DELETE"), "node_id": str("Node ID"), "provider_key": str("Provider key"), "type_name": str("Resource type"), "account_id": str("Account ID"), "region": str("Region"), "config": anyObj("Attributes map"), "remove_attrs": strArr("Attrs to remove"), "explicit_deps": strArr("Explicit dependency node IDs")}, "tx_id", "op", "node_id")},
+		{Name: "substate_tx_patch_where", Description: "Set-oriented bulk attribute patch across all nodes matching a filter or downstream cone (replaces brittle for_each loops)", InputSchema: obj(map[string]any{"tx_id": str("Transaction ID"), "filter": anyObj("NodeFilter"), "downstream_of": str("Optional upstream node ID to scope to its transitive dependents"), "config": anyObj("Attributes to merge/set"), "remove_attrs": strArr("Attributes to remove"), "merge_maps": boolean("Deep-merge top-level map attrs like tags (default true)")}, "tx_id")},
+		{Name: "substate_tx_rebase", Description: "Rebase a CoW branch onto the latest fencing head with 3-way attribute-level commutativity checks against concurrent commits", InputSchema: obj(map[string]any{"tx_id": str("Transaction ID"), "strategy": str("fail_on_conflict | ours"), "refresh_mode": str("none | auto | deps | all")}, "tx_id")},
 		{Name: "substate_tx_simulate", Description: "Simulate a CoW branch in parallel DAG waves with scoped observer coverage, stale dependency-cone refresh, risk tiers, policy check, invariants, and deterministic plan_digest", InputSchema: obj(map[string]any{"tx_id": str("Transaction ID"), "refresh_mode": str("auto | all | deps | none"), "dep_max_age_sec": num("Upstream dependency staleness threshold seconds"), "target_nodes": strArr("Optional extra target nodes"), "invariants": map[string]any{"type": "array", "description": "Pre-commit invariant specs"}}, "tx_id")},
 		{Name: "substate_tx_approve", Description: "Bind a human approval receipt to an exact (tx_id, plan_digest) pair", InputSchema: obj(map[string]any{"tx_id": str("Transaction ID"), "plan_digest": str("Exact plan_digest from tx.simulate"), "approver": str("Approver identity"), "reason": str("Approval justification")}, "tx_id", "plan_digest", "approver")},
 		{Name: "substate_tx_commit", Description: "Commit a simulated branch with Stripe idempotency, fenced subgraph leases, non-overridable policy/approval enforcement, WAL, post-apply probes, and automatic rollback on probe failure", InputSchema: obj(map[string]any{"tx_id": str("Transaction ID"), "plan_digest": str("Exact plan_digest from tx.simulate"), "idempotency_key": str("Unique Stripe-style idempotency key"), "canary_count": num("Optional Wave 0 canary size"), "invariants": map[string]any{"type": "array", "description": "Pre-commit invariants"}, "probes": map[string]any{"type": "array", "description": "Post-apply convergence probes"}, "auto_rollback_on_oracle_failure": boolean("Automatically rollback on probe failure (default true)")}, "tx_id", "plan_digest", "idempotency_key")},
 		{Name: "substate_tx_abort", Description: "Abort an uncommitted CoW branch and release its claims", InputSchema: obj(map[string]any{"tx_id": str("Transaction ID"), "agent_id": str("Agent ID")}, "tx_id")},
 		{Name: "substate_tx_rollback", Description: "Roll back a committed run using fenced run_snapshots (guards against clobbering newer commits unless force=true)", InputSchema: obj(map[string]any{"run_id": str("Run ID returned by tx.commit"), "agent_id": str("Operator/agent ID"), "force": boolean("Override fencing conflict guard")}, "run_id")},
+		{Name: "substate_blueprint_register", Description: "Register or update a versioned Typed Graph Blueprint in the GraphStore", InputSchema: obj(map[string]any{"spec": anyObj("Blueprint Spec"), "updated_by": str("Author")}, "spec")},
+		{Name: "substate_blueprint_list", Description: "List all built-in and registered Typed Graph Blueprints", InputSchema: obj(map[string]any{})},
+		{Name: "substate_blueprint_instantiate", Description: "Expand a versioned Typed Graph Blueprint directly into schema-validated CoW patches, pinned constraints, and probes in one tool call", InputSchema: obj(map[string]any{"tx_id": str("Optional existing tx_id"), "agent_id": str("Agent ID"), "blueprint_id": str("Blueprint ID"), "version": str("Version, e.g. v1"), "instance": str("Optional instance label"), "params": anyObj("Typed parameter map")}, "blueprint_id", "version", "params")},
+		{Name: "substate_blueprint_upgrade", Description: "Upgrade all tracked instances of a blueprint from one version to another inside a single canary-ready CoW branch", InputSchema: obj(map[string]any{"tx_id": str("Optional existing tx_id"), "agent_id": str("Agent ID"), "blueprint_id": str("Blueprint ID"), "from_version": str("Current deployed version"), "to_version": str("Target version")}, "blueprint_id", "from_version", "to_version")},
+		{Name: "substate_drift_ingest", Description: "Ingest a CloudTrail/EventBridge event or node drift trigger, classify causality (SELF_ECHO/AWS_MANAGED/SECURITY_REGRESSION/HUMAN_BREAKGLASS), open dual pre-simulated REVERT & ADOPT CoW branches, and optionally auto-remediate reversible security regressions", InputSchema: obj(map[string]any{"node_id": str("Explicit node ID"), "actor_principal": str("IAM principal ARN"), "user_agent": str("AWS userAgent"), "event_name": str("CloudTrail eventName"), "event_time": num("Unix event time"), "cloudtrail_event": anyObj("Raw EventBridge/CloudTrail JSON event"), "auto_remediate_security": boolean("Auto-commit reversible security regressions (default true)")})},
+		{Name: "substate_drift_list", Description: "List causal drift triage tickets and their pre-simulated REVERT/ADOPT CoW branch IDs", InputSchema: obj(map[string]any{"status": str("Optional filter: OPEN | AUTO_REMEDIATED | RESOLVED_REVERT | RESOLVED_ADOPT | DISMISSED")})},
+		{Name: "substate_drift_resolve", Description: "Resolve an OPEN drift ticket in one call by committing its pre-simulated REVERT or ADOPT CoW branch (or dismissing it)", InputSchema: obj(map[string]any{"ticket_id": str("Drift ticket ID"), "choice": str("revert | adopt | dismiss"), "actor": str("Resolving agent/human"), "reason": str("Audit reason")}, "ticket_id", "choice")},
 		{Name: "substate_hcl_import", Description: "Project .tf HCL2 files or inline HCL content into schema-validated patches on a CoW branch", InputSchema: obj(map[string]any{"tx_id": str("Optional existing branch"), "agent_id": str("Agent ID"), "path": str("Path to .tf file or directory"), "hcl_content": str("Inline HCL2 content"), "account_id": str("Account ID"), "region": str("Region"), "variables": anyObj("Variable overrides"), "prune_missing": boolean("Delete tracked nodes absent from HCL")})},
+		{Name: "substate_hcl_import_tfjson", Description: "Import evaluated `terraform show -json` / `tofu show -json` output (flattening nested modules, for_each, count) directly into schema-validated CoW patches", InputSchema: obj(map[string]any{"tx_id": str("Optional existing branch"), "agent_id": str("Agent ID"), "path": str("Path to show -json file"), "json_content": str("Inline show -json content"), "account_id": str("Account ID"), "region": str("Region"), "provider_key": str("Optional provider key override"), "prune_missing": boolean("Delete tracked nodes absent from JSON")})},
 		{Name: "substate_hcl_export", Description: "Deterministically export tracked GraphStore state to clean HCL2 with $ref traversals restored and sensitive values parameterized", InputSchema: obj(map[string]any{"output_path": str("Optional file path to write .tf output"), "filter": anyObj("Optional NodeFilter")})},
 	}
 }

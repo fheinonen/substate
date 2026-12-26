@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/fheinonen/substate/v2/internal/blueprint"
+	"github.com/fheinonen/substate/v2/internal/drift"
 	"github.com/fheinonen/substate/v2/internal/mcp"
 	"github.com/fheinonen/substate/v2/internal/projection"
 	"github.com/fheinonen/substate/v2/internal/protocol"
@@ -109,6 +111,12 @@ func main() {
 
 	case "tx":
 		handleTx(ctx, eng, args[1:])
+
+	case "blueprint":
+		handleBlueprint(ctx, eng, args[1:])
+
+	case "drift":
+		handleDrift(ctx, eng, args[1:])
 
 	case "hcl":
 		handleHCL(ctx, eng, args[1:])
@@ -327,14 +335,128 @@ func handleTx(ctx context.Context, eng *tx.Engine, args []string) {
 		_ = fs.Parse(args[1:])
 		data, err := eng.Rollback(ctx, tx.RollbackReq{RunID: *runID, AgentID: *agent, Force: *force})
 		emitAndExit(data, err)
+	case "patch-where":
+		fs := flag.NewFlagSet("tx patch-where", flag.ExitOnError)
+		txID := fs.String("tx", "", "Transaction ID")
+		prefix := fs.String("prefix", "", "Node prefix filter")
+		tp := fs.String("type", "", "Resource type filter")
+		region := fs.String("region", "", "Region filter")
+		downstream := fs.String("downstream-of", "", "Scope to transitive downstream of node")
+		cfgRaw := fs.String("config", "{}", "JSON attributes to merge/set")
+		_ = fs.Parse(args[1:])
+		var cfg map[string]any
+		if err := json.Unmarshal([]byte(*cfgRaw), &cfg); err != nil {
+			emitAndExit(nil, err)
+		}
+		data, err := eng.PatchWhere(ctx, tx.PatchWhereReq{
+			TxID: *txID, DownstreamOf: *downstream, Config: cfg,
+			Filter: store.NodeFilter{Prefix: *prefix, TypeName: *tp, Region: *region},
+		})
+		emitAndExit(data, err)
+	case "rebase":
+		fs := flag.NewFlagSet("tx rebase", flag.ExitOnError)
+		txID := fs.String("tx", "", "Transaction ID")
+		strategy := fs.String("strategy", "fail_on_conflict", "fail_on_conflict | ours")
+		_ = fs.Parse(args[1:])
+		data, err := eng.Rebase(ctx, tx.RebaseReq{TxID: *txID, Strategy: *strategy})
+		emitAndExit(data, err)
 	default:
-		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "unknown tx subcommand: "+args[0], false, "use begin|patch|simulate|approve|commit|abort|rollback", nil))
+		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "unknown tx subcommand: "+args[0], false, "use begin|patch|patch-where|rebase|simulate|approve|commit|abort|rollback", nil))
+	}
+}
+
+func handleBlueprint(ctx context.Context, eng *tx.Engine, args []string) {
+	if len(args) == 0 {
+		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "blueprint subcommand required (list|instantiate|upgrade)", false, "use blueprint list|instantiate|upgrade", nil))
+	}
+	switch args[0] {
+	case "list":
+		data, err := blueprint.List(ctx, eng)
+		emitAndExit(data, err)
+	case "instantiate":
+		fs := flag.NewFlagSet("blueprint instantiate", flag.ExitOnError)
+		id := fs.String("id", "", "Blueprint ID")
+		ver := fs.String("version", "v1", "Blueprint version")
+		txID := fs.String("tx", "", "Optional existing tx_id")
+		agent := fs.String("agent", "cli", "Agent ID")
+		paramsRaw := fs.String("params", "{}", "JSON parameter map")
+		_ = fs.Parse(args[1:])
+		var params map[string]any
+		if err := json.Unmarshal([]byte(*paramsRaw), &params); err != nil {
+			emitAndExit(nil, err)
+		}
+		data, err := blueprint.Instantiate(ctx, eng, blueprint.InstantiateReq{
+			TxID: *txID, AgentID: *agent, BlueprintID: *id, Version: *ver, Params: params,
+		})
+		emitAndExit(data, err)
+	case "upgrade":
+		fs := flag.NewFlagSet("blueprint upgrade", flag.ExitOnError)
+		id := fs.String("id", "", "Blueprint ID")
+		from := fs.String("from", "v1", "Current version")
+		to := fs.String("to", "v2", "Target version")
+		agent := fs.String("agent", "cli", "Agent ID")
+		_ = fs.Parse(args[1:])
+		data, err := blueprint.Upgrade(ctx, eng, blueprint.UpgradeReq{
+			AgentID: *agent, BlueprintID: *id, FromVersion: *from, ToVersion: *to,
+		})
+		emitAndExit(data, err)
+	default:
+		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "unknown blueprint subcommand: "+args[0], false, "use list|instantiate|upgrade", nil))
+	}
+}
+
+func handleDrift(ctx context.Context, eng *tx.Engine, args []string) {
+	if len(args) == 0 {
+		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "drift subcommand required (ingest|list|resolve)", false, "use drift ingest|list|resolve", nil))
+	}
+	switch args[0] {
+	case "ingest":
+		fs := flag.NewFlagSet("drift ingest", flag.ExitOnError)
+		nid := fs.String("node", "", "Explicit node ID")
+		actor := fs.String("actor", "", "Actor principal ARN")
+		ua := fs.String("user-agent", "", "User agent")
+		eventName := fs.String("event-name", "", "Event name")
+		eventFile := fs.String("event-file", "", "Optional CloudTrail/EventBridge JSON file")
+		_ = fs.Parse(args[1:])
+		req := drift.IngestReq{NodeID: *nid, ActorPrincipal: *actor, UserAgent: *ua, EventName: *eventName}
+		if *eventFile != "" {
+			b, err := os.ReadFile(*eventFile)
+			if err != nil {
+				emitAndExit(nil, err)
+			}
+			var ev map[string]any
+			if err := json.Unmarshal(b, &ev); err != nil {
+				emitAndExit(nil, err)
+			}
+			req.CloudTrailEvent = ev
+		}
+		data, err := drift.IngestEvent(ctx, eng, req)
+		emitAndExit(data, err)
+	case "list":
+		fs := flag.NewFlagSet("drift list", flag.ExitOnError)
+		st := fs.String("status", "", "Optional status filter")
+		_ = fs.Parse(args[1:])
+		data, err := eng.Store.ListDriftTickets(ctx, store.DriftTicketStatus(*st))
+		emitAndExit(data, err)
+	case "resolve":
+		fs := flag.NewFlagSet("drift resolve", flag.ExitOnError)
+		tid := fs.String("ticket", "", "Ticket ID")
+		choice := fs.String("choice", "", "revert | adopt | dismiss")
+		actor := fs.String("actor", "cli", "Resolving actor")
+		reason := fs.String("reason", "", "Reason")
+		_ = fs.Parse(args[1:])
+		data, err := drift.ResolveTicket(ctx, eng, drift.ResolveReq{
+			TicketID: *tid, Choice: *choice, Actor: *actor, Reason: *reason,
+		})
+		emitAndExit(data, err)
+	default:
+		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "unknown drift subcommand: "+args[0], false, "use ingest|list|resolve", nil))
 	}
 }
 
 func handleHCL(ctx context.Context, eng *tx.Engine, args []string) {
 	if len(args) == 0 {
-		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "hcl subcommand required (import|export)", false, "use hcl import|export", nil))
+		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "hcl subcommand required (import|import-tfjson|export)", false, "use hcl import|import-tfjson|export", nil))
 	}
 	switch args[0] {
 	case "import":
@@ -350,6 +472,19 @@ func handleHCL(ctx context.Context, eng *tx.Engine, args []string) {
 			TxID: *txID, AgentID: *agent, Path: *path, AccountID: *acct, Region: *reg, PruneMissing: *prune,
 		})
 		emitAndExit(data, err)
+	case "import-tfjson":
+		fs := flag.NewFlagSet("hcl import-tfjson", flag.ExitOnError)
+		path := fs.String("path", "", "Path to terraform/tofu show -json file")
+		txID := fs.String("tx", "", "Optional existing transaction ID")
+		agent := fs.String("agent", "cli", "Agent ID")
+		acct := fs.String("account", "", "Account ID")
+		reg := fs.String("region", "", "Region")
+		prune := fs.Bool("prune", false, "Delete tracked nodes absent from JSON")
+		_ = fs.Parse(args[1:])
+		data, err := projection.ImportEvaluatedTFJSON(ctx, eng, projection.ImportTFJSONReq{
+			TxID: *txID, AgentID: *agent, Path: *path, AccountID: *acct, Region: *reg, PruneMissing: *prune,
+		})
+		emitAndExit(data, err)
 	case "export":
 		fs := flag.NewFlagSet("hcl export", flag.ExitOnError)
 		out := fs.String("out", "", "Optional output .tf path")
@@ -361,7 +496,7 @@ func handleHCL(ctx context.Context, eng *tx.Engine, args []string) {
 		})
 		emitAndExit(data, err)
 	default:
-		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "unknown hcl subcommand: "+args[0], false, "use import|export", nil))
+		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "unknown hcl subcommand: "+args[0], false, "use import|import-tfjson|export", nil))
 	}
 }
 
@@ -397,16 +532,18 @@ func printUsage() {
 	fmt.Print(`substate v2 — Agent-Native Transactional Infrastructure Graph Engine
 
 Usage:
-  substate [--db <dsn>] [--provider-mode memory|grpc] [--provider-bin key=/path] <command> ...
+  substate [--db <dsn>] [--provider-mode memory|grpc] [--provider-bin key=/path] [--provider-config key={...}] <command> ...
 
 Commands:
-  mcp                                   Run native stdio JSON-RPC 2.0 MCP server (20 tools)
-  schema  list|describe|validate        Introspect & validate against live provider schemas
-  graph   query|neighbors|impact|annotate  Query bounded subgraphs, blast radius, and memory
-  claim   acquire|release|list          Pre-edit advisory subgraph claims for multi-agent sync
-  policy  set|list                      Manage non-overridable DB-enforced capability policies
-  tx      begin|patch|simulate|approve|commit|abort|rollback  CoW infrastructure transactions
-  hcl     import|export                 Bidirectional HCL2 projection (with secret redaction)
-  locks                                 List active fenced subgraph leases
+  mcp                                       Run native stdio JSON-RPC 2.0 MCP server (30 tools)
+  schema     list|describe|validate         Introspect & validate against live provider schemas
+  graph      query|neighbors|impact|annotate  Query bounded subgraphs, blast radius, and memory
+  claim      acquire|release|list           Pre-edit advisory subgraph claims for multi-agent sync
+  policy     set|list                       Manage non-overridable DB-enforced capability policies
+  tx         begin|patch|patch-where|rebase|simulate|approve|commit|abort|rollback  CoW transactions
+  blueprint  list|instantiate|upgrade       Versioned Typed Graph Blueprints (replaces modules)
+  drift      ingest|list|resolve            Causal Drift Triage & dual REVERT/ADOPT CoW proposals
+  hcl        import|import-tfjson|export    Bidirectional HCL2 & evaluated tofu/terraform JSON bridge
+  locks                                     List active fenced subgraph leases
 `)
 }

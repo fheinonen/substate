@@ -26,6 +26,7 @@ const (
 	ErrProviderDiagnostic  ErrorCode = "PROVIDER_DIAGNOSTIC"
 	ErrTxStateInvalid      ErrorCode = "TX_STATE_INVALID"
 	ErrRollbackConflict    ErrorCode = "ROLLBACK_CONFLICT"
+	ErrRebaseConflict      ErrorCode = "REBASE_CONFLICT"
 	ErrInternal            ErrorCode = "INTERNAL_ERROR"
 )
 

@@ -193,6 +193,37 @@ CREATE TABLE IF NOT EXISTS run_snapshots (
 	created_at INTEGER NOT NULL,
 	PRIMARY KEY (run_id, node_id)
 );
+
+CREATE TABLE IF NOT EXISTS drift_tickets (
+	ticket_id TEXT PRIMARY KEY,
+	node_id TEXT NOT NULL,
+	cause TEXT NOT NULL,
+	actor_principal TEXT NOT NULL DEFAULT '',
+	user_agent TEXT NOT NULL DEFAULT '',
+	event_name TEXT NOT NULL DEFAULT '',
+	event_time INTEGER NOT NULL DEFAULT 0,
+	diff_json TEXT NOT NULL DEFAULT '',
+	revert_tx_id TEXT NOT NULL DEFAULT '',
+	revert_plan_digest TEXT NOT NULL DEFAULT '',
+	adopt_tx_id TEXT NOT NULL DEFAULT '',
+	adopt_plan_digest TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'OPEN',
+	auto_run_id TEXT NOT NULL DEFAULT '',
+	resolution_note TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_drift_tickets_status ON drift_tickets(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS blueprints (
+	blueprint_id TEXT NOT NULL,
+	version TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	spec_json TEXT NOT NULL,
+	updated_by TEXT NOT NULL DEFAULT '',
+	updated_at INTEGER NOT NULL,
+	PRIMARY KEY (blueprint_id, version)
+);
 `
 
 // SQLiteStore implements Store backed by pure-Go SQLite (modernc.org/sqlite).
@@ -929,9 +960,9 @@ func (s *SQLiteStore) ListTxBranches(ctx context.Context, status TxStatus) ([]*T
 func (s *SQLiteStore) UpdateTxBranch(ctx context.Context, b *TxBranch) error {
 	_, err := s.db.ExecContext(ctx, `
 UPDATE tx_branches
-SET status = ?, description = ?, plan_digest = ?, plan_summary_json = ?, updated_at = ?, expires_at = ?
+SET base_snapshot_token = ?, status = ?, description = ?, plan_digest = ?, plan_summary_json = ?, updated_at = ?, expires_at = ?
 WHERE tx_id = ?
-`, string(b.Status), b.Description, b.PlanDigest, b.PlanSummaryJSON, b.UpdatedAt, b.ExpiresAt, b.TxID)
+`, b.BaseSnapshotToken, string(b.Status), b.Description, b.PlanDigest, b.PlanSummaryJSON, b.UpdatedAt, b.ExpiresAt, b.TxID)
 	return err
 }
 
@@ -1358,6 +1389,140 @@ FROM run_snapshots WHERE run_id = ? ORDER BY node_id
 			return nil, err
 		}
 		out = append(out, rs)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpsertDriftTicket(ctx context.Context, t *DriftTicket) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO drift_tickets (
+	ticket_id, node_id, cause, actor_principal, user_agent, event_name, event_time,
+	diff_json, revert_tx_id, revert_plan_digest, adopt_tx_id, adopt_plan_digest,
+	status, auto_run_id, resolution_note, created_at, updated_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(ticket_id) DO UPDATE SET
+	cause = excluded.cause,
+	actor_principal = excluded.actor_principal,
+	user_agent = excluded.user_agent,
+	event_name = excluded.event_name,
+	event_time = excluded.event_time,
+	diff_json = excluded.diff_json,
+	revert_tx_id = excluded.revert_tx_id,
+	revert_plan_digest = excluded.revert_plan_digest,
+	adopt_tx_id = excluded.adopt_tx_id,
+	adopt_plan_digest = excluded.adopt_plan_digest,
+	status = excluded.status,
+	auto_run_id = excluded.auto_run_id,
+	resolution_note = excluded.resolution_note,
+	updated_at = excluded.updated_at
+`, t.TicketID, t.NodeID, string(t.Cause), t.ActorPrincipal, t.UserAgent, t.EventName, t.EventTime,
+		t.DiffJSON, t.RevertTxID, t.RevertPlanDigest, t.AdoptTxID, t.AdoptPlanDigest,
+		string(t.Status), t.AutoRunID, t.ResolutionNote, t.CreatedAt, t.UpdatedAt)
+	return err
+}
+
+func (s *SQLiteStore) GetDriftTicket(ctx context.Context, ticketID string) (*DriftTicket, error) {
+	var t DriftTicket
+	var causeRaw, statusRaw string
+	err := s.db.QueryRowContext(ctx, `
+SELECT ticket_id, node_id, cause, actor_principal, user_agent, event_name, event_time,
+       diff_json, revert_tx_id, revert_plan_digest, adopt_tx_id, adopt_plan_digest,
+       status, auto_run_id, resolution_note, created_at, updated_at
+FROM drift_tickets WHERE ticket_id = ?
+`, ticketID).Scan(
+		&t.TicketID, &t.NodeID, &causeRaw, &t.ActorPrincipal, &t.UserAgent, &t.EventName, &t.EventTime,
+		&t.DiffJSON, &t.RevertTxID, &t.RevertPlanDigest, &t.AdoptTxID, &t.AdoptPlanDigest,
+		&statusRaw, &t.AutoRunID, &t.ResolutionNote, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.Cause = DriftCause(causeRaw)
+	t.Status = DriftTicketStatus(statusRaw)
+	return &t, nil
+}
+
+func (s *SQLiteStore) ListDriftTickets(ctx context.Context, status DriftTicketStatus) ([]DriftTicket, error) {
+	var rows *sql.Rows
+	var err error
+	if status != "" {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT ticket_id, node_id, cause, actor_principal, user_agent, event_name, event_time,
+       diff_json, revert_tx_id, revert_plan_digest, adopt_tx_id, adopt_plan_digest,
+       status, auto_run_id, resolution_note, created_at, updated_at
+FROM drift_tickets WHERE status = ? ORDER BY updated_at DESC, ticket_id
+`, string(status))
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT ticket_id, node_id, cause, actor_principal, user_agent, event_name, event_time,
+       diff_json, revert_tx_id, revert_plan_digest, adopt_tx_id, adopt_plan_digest,
+       status, auto_run_id, resolution_note, created_at, updated_at
+FROM drift_tickets ORDER BY updated_at DESC, ticket_id
+`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DriftTicket
+	for rows.Next() {
+		var t DriftTicket
+		var causeRaw, statusRaw string
+		if err := rows.Scan(
+			&t.TicketID, &t.NodeID, &causeRaw, &t.ActorPrincipal, &t.UserAgent, &t.EventName, &t.EventTime,
+			&t.DiffJSON, &t.RevertTxID, &t.RevertPlanDigest, &t.AdoptTxID, &t.AdoptPlanDigest,
+			&statusRaw, &t.AutoRunID, &t.ResolutionNote, &t.CreatedAt, &t.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		t.Cause = DriftCause(causeRaw)
+		t.Status = DriftTicketStatus(statusRaw)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpsertBlueprint(ctx context.Context, bp *BlueprintRecord) error {
+	_, err := s.db.ExecContext(ctx, `
+INSERT INTO blueprints (blueprint_id, version, description, spec_json, updated_by, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(blueprint_id, version) DO UPDATE SET
+	description = excluded.description,
+	spec_json = excluded.spec_json,
+	updated_by = excluded.updated_by,
+	updated_at = excluded.updated_at
+`, bp.BlueprintID, bp.Version, bp.Description, bp.SpecJSON, bp.UpdatedBy, bp.UpdatedAt)
+	return err
+}
+
+func (s *SQLiteStore) GetBlueprint(ctx context.Context, blueprintID, version string) (*BlueprintRecord, error) {
+	var bp BlueprintRecord
+	err := s.db.QueryRowContext(ctx, `
+SELECT blueprint_id, version, description, spec_json, updated_by, updated_at
+FROM blueprints WHERE blueprint_id = ? AND version = ?
+`, blueprintID, version).Scan(&bp.BlueprintID, &bp.Version, &bp.Description, &bp.SpecJSON, &bp.UpdatedBy, &bp.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return &bp, err
+}
+
+func (s *SQLiteStore) ListBlueprints(ctx context.Context) ([]BlueprintRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT blueprint_id, version, description, spec_json, updated_by, updated_at FROM blueprints ORDER BY blueprint_id, version`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BlueprintRecord
+	for rows.Next() {
+		var bp BlueprintRecord
+		if err := rows.Scan(&bp.BlueprintID, &bp.Version, &bp.Description, &bp.SpecJSON, &bp.UpdatedBy, &bp.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, bp)
 	}
 	return out, rows.Err()
 }

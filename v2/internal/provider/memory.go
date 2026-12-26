@@ -76,6 +76,7 @@ func defaultMemSpecs() map[string]memSpec {
 			{Name: "arn", Type: "string", Computed: true},
 			{Name: "cidr_block", Type: "string", Required: true, ForceNew: true, Description: "IPv4 CIDR block for the VPC"},
 			{Name: "enable_dns_hostnames", Type: "bool", Optional: true},
+			{Name: "enable_dns_support", Type: "bool", Optional: true},
 			{Name: "region", Type: "string", Optional: true, Computed: true, ForceNew: true},
 			{Name: "tags", Type: "map(string)", Optional: true},
 		}),

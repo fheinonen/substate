@@ -191,6 +191,37 @@ CREATE TABLE IF NOT EXISTS run_snapshots (
 	created_at BIGINT NOT NULL,
 	PRIMARY KEY (run_id, node_id)
 );
+
+CREATE TABLE IF NOT EXISTS drift_tickets (
+	ticket_id TEXT PRIMARY KEY,
+	node_id TEXT NOT NULL,
+	cause TEXT NOT NULL,
+	actor_principal TEXT NOT NULL DEFAULT '',
+	user_agent TEXT NOT NULL DEFAULT '',
+	event_name TEXT NOT NULL DEFAULT '',
+	event_time BIGINT NOT NULL DEFAULT 0,
+	diff_json TEXT NOT NULL DEFAULT '',
+	revert_tx_id TEXT NOT NULL DEFAULT '',
+	revert_plan_digest TEXT NOT NULL DEFAULT '',
+	adopt_tx_id TEXT NOT NULL DEFAULT '',
+	adopt_plan_digest TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'OPEN',
+	auto_run_id TEXT NOT NULL DEFAULT '',
+	resolution_note TEXT NOT NULL DEFAULT '',
+	created_at BIGINT NOT NULL,
+	updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_drift_tickets_status ON drift_tickets(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS blueprints (
+	blueprint_id TEXT NOT NULL,
+	version TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	spec_json TEXT NOT NULL,
+	updated_by TEXT NOT NULL DEFAULT '',
+	updated_at BIGINT NOT NULL,
+	PRIMARY KEY (blueprint_id, version)
+);
 `
 
 // PostgresStore implements Store backed by pgx/v5 connection pooling (with native TLS support).
@@ -869,8 +900,8 @@ func (s *PostgresStore) ListTxBranches(ctx context.Context, status TxStatus) ([]
 }
 
 func (s *PostgresStore) UpdateTxBranch(ctx context.Context, b *TxBranch) error {
-	_, err := s.pool.Exec(ctx, `UPDATE tx_branches SET status=$1, description=$2, plan_digest=$3, plan_summary_json=$4, updated_at=$5, expires_at=$6 WHERE tx_id=$7`,
-		string(b.Status), b.Description, b.PlanDigest, b.PlanSummaryJSON, b.UpdatedAt, b.ExpiresAt, b.TxID)
+	_, err := s.pool.Exec(ctx, `UPDATE tx_branches SET base_snapshot_token=$1, status=$2, description=$3, plan_digest=$4, plan_summary_json=$5, updated_at=$6, expires_at=$7 WHERE tx_id=$8`,
+		b.BaseSnapshotToken, string(b.Status), b.Description, b.PlanDigest, b.PlanSummaryJSON, b.UpdatedAt, b.ExpiresAt, b.TxID)
 	return err
 }
 
@@ -1255,6 +1286,140 @@ FROM run_snapshots WHERE run_id = $1 ORDER BY node_id
 			return nil, err
 		}
 		out = append(out, rs)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpsertDriftTicket(ctx context.Context, t *DriftTicket) error {
+	_, err := s.pool.Exec(ctx, `
+INSERT INTO drift_tickets (
+	ticket_id, node_id, cause, actor_principal, user_agent, event_name, event_time,
+	diff_json, revert_tx_id, revert_plan_digest, adopt_tx_id, adopt_plan_digest,
+	status, auto_run_id, resolution_note, created_at, updated_at
+) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+ON CONFLICT(ticket_id) DO UPDATE SET
+	cause = EXCLUDED.cause,
+	actor_principal = EXCLUDED.actor_principal,
+	user_agent = EXCLUDED.user_agent,
+	event_name = EXCLUDED.event_name,
+	event_time = EXCLUDED.event_time,
+	diff_json = EXCLUDED.diff_json,
+	revert_tx_id = EXCLUDED.revert_tx_id,
+	revert_plan_digest = EXCLUDED.revert_plan_digest,
+	adopt_tx_id = EXCLUDED.adopt_tx_id,
+	adopt_plan_digest = EXCLUDED.adopt_plan_digest,
+	status = EXCLUDED.status,
+	auto_run_id = EXCLUDED.auto_run_id,
+	resolution_note = EXCLUDED.resolution_note,
+	updated_at = EXCLUDED.updated_at
+`, t.TicketID, t.NodeID, string(t.Cause), t.ActorPrincipal, t.UserAgent, t.EventName, t.EventTime,
+		t.DiffJSON, t.RevertTxID, t.RevertPlanDigest, t.AdoptTxID, t.AdoptPlanDigest,
+		string(t.Status), t.AutoRunID, t.ResolutionNote, t.CreatedAt, t.UpdatedAt)
+	return err
+}
+
+func (s *PostgresStore) GetDriftTicket(ctx context.Context, ticketID string) (*DriftTicket, error) {
+	var t DriftTicket
+	var causeRaw, statusRaw string
+	err := s.pool.QueryRow(ctx, `
+SELECT ticket_id, node_id, cause, actor_principal, user_agent, event_name, event_time,
+       diff_json, revert_tx_id, revert_plan_digest, adopt_tx_id, adopt_plan_digest,
+       status, auto_run_id, resolution_note, created_at, updated_at
+FROM drift_tickets WHERE ticket_id = $1
+`, ticketID).Scan(
+		&t.TicketID, &t.NodeID, &causeRaw, &t.ActorPrincipal, &t.UserAgent, &t.EventName, &t.EventTime,
+		&t.DiffJSON, &t.RevertTxID, &t.RevertPlanDigest, &t.AdoptTxID, &t.AdoptPlanDigest,
+		&statusRaw, &t.AutoRunID, &t.ResolutionNote, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	t.Cause = DriftCause(causeRaw)
+	t.Status = DriftTicketStatus(statusRaw)
+	return &t, nil
+}
+
+func (s *PostgresStore) ListDriftTickets(ctx context.Context, status DriftTicketStatus) ([]DriftTicket, error) {
+	var rows pgx.Rows
+	var err error
+	if status != "" {
+		rows, err = s.pool.Query(ctx, `
+SELECT ticket_id, node_id, cause, actor_principal, user_agent, event_name, event_time,
+       diff_json, revert_tx_id, revert_plan_digest, adopt_tx_id, adopt_plan_digest,
+       status, auto_run_id, resolution_note, created_at, updated_at
+FROM drift_tickets WHERE status = $1 ORDER BY updated_at DESC, ticket_id
+`, string(status))
+	} else {
+		rows, err = s.pool.Query(ctx, `
+SELECT ticket_id, node_id, cause, actor_principal, user_agent, event_name, event_time,
+       diff_json, revert_tx_id, revert_plan_digest, adopt_tx_id, adopt_plan_digest,
+       status, auto_run_id, resolution_note, created_at, updated_at
+FROM drift_tickets ORDER BY updated_at DESC, ticket_id
+`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DriftTicket
+	for rows.Next() {
+		var t DriftTicket
+		var causeRaw, statusRaw string
+		if err := rows.Scan(
+			&t.TicketID, &t.NodeID, &causeRaw, &t.ActorPrincipal, &t.UserAgent, &t.EventName, &t.EventTime,
+			&t.DiffJSON, &t.RevertTxID, &t.RevertPlanDigest, &t.AdoptTxID, &t.AdoptPlanDigest,
+			&statusRaw, &t.AutoRunID, &t.ResolutionNote, &t.CreatedAt, &t.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		t.Cause = DriftCause(causeRaw)
+		t.Status = DriftTicketStatus(statusRaw)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpsertBlueprint(ctx context.Context, bp *BlueprintRecord) error {
+	_, err := s.pool.Exec(ctx, `
+INSERT INTO blueprints (blueprint_id, version, description, spec_json, updated_by, updated_at)
+VALUES ($1,$2,$3,$4,$5,$6)
+ON CONFLICT(blueprint_id, version) DO UPDATE SET
+	description = EXCLUDED.description,
+	spec_json = EXCLUDED.spec_json,
+	updated_by = EXCLUDED.updated_by,
+	updated_at = EXCLUDED.updated_at
+`, bp.BlueprintID, bp.Version, bp.Description, bp.SpecJSON, bp.UpdatedBy, bp.UpdatedAt)
+	return err
+}
+
+func (s *PostgresStore) GetBlueprint(ctx context.Context, blueprintID, version string) (*BlueprintRecord, error) {
+	var bp BlueprintRecord
+	err := s.pool.QueryRow(ctx, `
+SELECT blueprint_id, version, description, spec_json, updated_by, updated_at
+FROM blueprints WHERE blueprint_id = $1 AND version = $2
+`, blueprintID, version).Scan(&bp.BlueprintID, &bp.Version, &bp.Description, &bp.SpecJSON, &bp.UpdatedBy, &bp.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return &bp, err
+}
+
+func (s *PostgresStore) ListBlueprints(ctx context.Context) ([]BlueprintRecord, error) {
+	rows, err := s.pool.Query(ctx, `SELECT blueprint_id, version, description, spec_json, updated_by, updated_at FROM blueprints ORDER BY blueprint_id, version`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BlueprintRecord
+	for rows.Next() {
+		var bp BlueprintRecord
+		if err := rows.Scan(&bp.BlueprintID, &bp.Version, &bp.Description, &bp.SpecJSON, &bp.UpdatedBy, &bp.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, bp)
 	}
 	return out, rows.Err()
 }
