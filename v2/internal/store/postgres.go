@@ -223,6 +223,23 @@ CREATE TABLE IF NOT EXISTS blueprints (
 	PRIMARY KEY (blueprint_id, version)
 );
 
+CREATE TABLE IF NOT EXISTS blueprint_instances (
+	instance_key TEXT PRIMARY KEY,
+	blueprint_id TEXT NOT NULL,
+	instance TEXT NOT NULL,
+	version TEXT NOT NULL,
+	params_json TEXT NOT NULL DEFAULT '',
+	node_ids_json TEXT NOT NULL DEFAULT '',
+	outputs_json TEXT NOT NULL DEFAULT '',
+	rendered_base_json TEXT NOT NULL DEFAULT '',
+	locked_attrs_json TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'ACTIVE',
+	updated_by TEXT NOT NULL DEFAULT '',
+	created_at BIGINT NOT NULL,
+	updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bp_instances_bp ON blueprint_instances(blueprint_id, version);
+
 CREATE TABLE IF NOT EXISTS audit_events (
 	seq BIGSERIAL PRIMARY KEY,
 	event_id TEXT NOT NULL,
@@ -1438,6 +1455,97 @@ func (s *PostgresStore) ListBlueprints(ctx context.Context) ([]BlueprintRecord, 
 		out = append(out, bp)
 	}
 	return out, rows.Err()
+}
+
+func (s *PostgresStore) UpsertBlueprintInstance(ctx context.Context, inst *BlueprintInstance) error {
+	if inst.InstanceKey == "" {
+		inst.InstanceKey = inst.BlueprintID + "/" + inst.Instance
+	}
+	if inst.Status == "" {
+		inst.Status = "ACTIVE"
+	}
+	paramsRaw, err := marshalJSONNullable(inst.Params)
+	if err != nil {
+		return err
+	}
+	nodesRaw, err := marshalJSONNullable(inst.NodeIDs)
+	if err != nil {
+		return err
+	}
+	outputsRaw, err := marshalJSONNullable(inst.Outputs)
+	if err != nil {
+		return err
+	}
+	baseRaw, err := marshalJSONNullable(inst.RenderedBase)
+	if err != nil {
+		return err
+	}
+	lockedRaw, err := marshalJSONNullable(inst.LockedAttrs)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
+INSERT INTO blueprint_instances (instance_key, blueprint_id, instance, version, params_json, node_ids_json, outputs_json, rendered_base_json, locked_attrs_json, status, updated_by, created_at, updated_at)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+ON CONFLICT(instance_key) DO UPDATE SET
+	version = EXCLUDED.version,
+	params_json = EXCLUDED.params_json,
+	node_ids_json = EXCLUDED.node_ids_json,
+	outputs_json = EXCLUDED.outputs_json,
+	rendered_base_json = EXCLUDED.rendered_base_json,
+	locked_attrs_json = EXCLUDED.locked_attrs_json,
+	status = EXCLUDED.status,
+	updated_by = EXCLUDED.updated_by,
+	updated_at = EXCLUDED.updated_at
+`, inst.InstanceKey, inst.BlueprintID, inst.Instance, inst.Version, paramsRaw, nodesRaw, outputsRaw, baseRaw, lockedRaw, inst.Status, inst.UpdatedBy, inst.CreatedAt, inst.UpdatedAt)
+	return err
+}
+
+func (s *PostgresStore) GetBlueprintInstance(ctx context.Context, blueprintID, instance string) (*BlueprintInstance, error) {
+	key := blueprintID + "/" + instance
+	row := s.pool.QueryRow(ctx, `
+SELECT instance_key, blueprint_id, instance, version, params_json, node_ids_json, outputs_json, rendered_base_json, locked_attrs_json, status, updated_by, created_at, updated_at
+FROM blueprint_instances WHERE instance_key = $1
+`, key)
+	inst, err := scanBlueprintInstance(row.Scan)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return inst, err
+}
+
+func (s *PostgresStore) ListBlueprintInstances(ctx context.Context, blueprintID string) ([]BlueprintInstance, error) {
+	var rows pgx.Rows
+	var err error
+	if blueprintID != "" {
+		rows, err = s.pool.Query(ctx, `
+SELECT instance_key, blueprint_id, instance, version, params_json, node_ids_json, outputs_json, rendered_base_json, locked_attrs_json, status, updated_by, created_at, updated_at
+FROM blueprint_instances WHERE blueprint_id = $1 ORDER BY blueprint_id, instance
+`, blueprintID)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+SELECT instance_key, blueprint_id, instance, version, params_json, node_ids_json, outputs_json, rendered_base_json, locked_attrs_json, status, updated_by, created_at, updated_at
+FROM blueprint_instances ORDER BY blueprint_id, instance
+`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BlueprintInstance
+	for rows.Next() {
+		inst, err := scanBlueprintInstance(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *inst)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) DeleteBlueprintInstance(ctx context.Context, blueprintID, instance string) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM blueprint_instances WHERE instance_key = $1`, blueprintID+"/"+instance)
+	return err
 }
 
 func (s *PostgresStore) AppendAuditEvent(ctx context.Context, ev *AuditEvent) error {

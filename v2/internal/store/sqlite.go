@@ -225,6 +225,23 @@ CREATE TABLE IF NOT EXISTS blueprints (
 	PRIMARY KEY (blueprint_id, version)
 );
 
+CREATE TABLE IF NOT EXISTS blueprint_instances (
+	instance_key TEXT PRIMARY KEY,
+	blueprint_id TEXT NOT NULL,
+	instance TEXT NOT NULL,
+	version TEXT NOT NULL,
+	params_json TEXT NOT NULL DEFAULT '',
+	node_ids_json TEXT NOT NULL DEFAULT '',
+	outputs_json TEXT NOT NULL DEFAULT '',
+	rendered_base_json TEXT NOT NULL DEFAULT '',
+	locked_attrs_json TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'ACTIVE',
+	updated_by TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bp_instances_bp ON blueprint_instances(blueprint_id, version);
+
 CREATE TABLE IF NOT EXISTS audit_events (
 	seq INTEGER PRIMARY KEY AUTOINCREMENT,
 	event_id TEXT NOT NULL,
@@ -1541,6 +1558,126 @@ func (s *SQLiteStore) ListBlueprints(ctx context.Context) ([]BlueprintRecord, er
 		out = append(out, bp)
 	}
 	return out, rows.Err()
+}
+
+func (s *SQLiteStore) UpsertBlueprintInstance(ctx context.Context, inst *BlueprintInstance) error {
+	if inst.InstanceKey == "" {
+		inst.InstanceKey = inst.BlueprintID + "/" + inst.Instance
+	}
+	if inst.Status == "" {
+		inst.Status = "ACTIVE"
+	}
+	paramsRaw, err := marshalJSONNullable(inst.Params)
+	if err != nil {
+		return err
+	}
+	nodesRaw, err := marshalJSONNullable(inst.NodeIDs)
+	if err != nil {
+		return err
+	}
+	outputsRaw, err := marshalJSONNullable(inst.Outputs)
+	if err != nil {
+		return err
+	}
+	baseRaw, err := marshalJSONNullable(inst.RenderedBase)
+	if err != nil {
+		return err
+	}
+	lockedRaw, err := marshalJSONNullable(inst.LockedAttrs)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, `
+INSERT INTO blueprint_instances (instance_key, blueprint_id, instance, version, params_json, node_ids_json, outputs_json, rendered_base_json, locked_attrs_json, status, updated_by, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(instance_key) DO UPDATE SET
+	version = excluded.version,
+	params_json = excluded.params_json,
+	node_ids_json = excluded.node_ids_json,
+	outputs_json = excluded.outputs_json,
+	rendered_base_json = excluded.rendered_base_json,
+	locked_attrs_json = excluded.locked_attrs_json,
+	status = excluded.status,
+	updated_by = excluded.updated_by,
+	updated_at = excluded.updated_at
+`, inst.InstanceKey, inst.BlueprintID, inst.Instance, inst.Version, paramsRaw, nodesRaw, outputsRaw, baseRaw, lockedRaw, inst.Status, inst.UpdatedBy, inst.CreatedAt, inst.UpdatedAt)
+	return err
+}
+
+func scanBlueprintInstance(scan func(dest ...any) error) (*BlueprintInstance, error) {
+	var inst BlueprintInstance
+	var paramsRaw, nodesRaw, outputsRaw, baseRaw, lockedRaw string
+	if err := scan(&inst.InstanceKey, &inst.BlueprintID, &inst.Instance, &inst.Version, &paramsRaw, &nodesRaw, &outputsRaw, &baseRaw, &lockedRaw, &inst.Status, &inst.UpdatedBy, &inst.CreatedAt, &inst.UpdatedAt); err != nil {
+		return nil, err
+	}
+	var err error
+	if inst.Params, err = unmarshalMapNullable(paramsRaw); err != nil {
+		return nil, err
+	}
+	if inst.NodeIDs, err = unmarshalStringsNullable(nodesRaw); err != nil {
+		return nil, err
+	}
+	if inst.Outputs, err = unmarshalMapNullable(outputsRaw); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(baseRaw) != "" {
+		if err := json.Unmarshal([]byte(baseRaw), &inst.RenderedBase); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(lockedRaw) != "" {
+		if err := json.Unmarshal([]byte(lockedRaw), &inst.LockedAttrs); err != nil {
+			return nil, err
+		}
+	}
+	return &inst, nil
+}
+
+func (s *SQLiteStore) GetBlueprintInstance(ctx context.Context, blueprintID, instance string) (*BlueprintInstance, error) {
+	key := blueprintID + "/" + instance
+	row := s.db.QueryRowContext(ctx, `
+SELECT instance_key, blueprint_id, instance, version, params_json, node_ids_json, outputs_json, rendered_base_json, locked_attrs_json, status, updated_by, created_at, updated_at
+FROM blueprint_instances WHERE instance_key = ?
+`, key)
+	inst, err := scanBlueprintInstance(row.Scan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return inst, err
+}
+
+func (s *SQLiteStore) ListBlueprintInstances(ctx context.Context, blueprintID string) ([]BlueprintInstance, error) {
+	var rows *sql.Rows
+	var err error
+	if blueprintID != "" {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT instance_key, blueprint_id, instance, version, params_json, node_ids_json, outputs_json, rendered_base_json, locked_attrs_json, status, updated_by, created_at, updated_at
+FROM blueprint_instances WHERE blueprint_id = ? ORDER BY blueprint_id, instance
+`, blueprintID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+SELECT instance_key, blueprint_id, instance, version, params_json, node_ids_json, outputs_json, rendered_base_json, locked_attrs_json, status, updated_by, created_at, updated_at
+FROM blueprint_instances ORDER BY blueprint_id, instance
+`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BlueprintInstance
+	for rows.Next() {
+		inst, err := scanBlueprintInstance(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *inst)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) DeleteBlueprintInstance(ctx context.Context, blueprintID, instance string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM blueprint_instances WHERE instance_key = ?`, blueprintID+"/"+instance)
+	return err
 }
 
 func (s *SQLiteStore) AppendAuditEvent(ctx context.Context, ev *AuditEvent) error {

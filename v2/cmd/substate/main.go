@@ -402,16 +402,54 @@ func handleTx(ctx context.Context, eng *tx.Engine, args []string) {
 
 func handleBlueprint(ctx context.Context, eng *tx.Engine, args []string) {
 	if len(args) == 0 {
-		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "blueprint subcommand required (list|instantiate|upgrade)", false, "use blueprint list|instantiate|upgrade", nil))
+		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "blueprint subcommand required (register|list|describe|instances|instantiate|reconfigure|upgrade|destroy)", false, "use blueprint register|list|describe|instances|instantiate|reconfigure|upgrade|destroy", nil))
 	}
 	switch args[0] {
+	case "register":
+		fs := flag.NewFlagSet("blueprint register", flag.ExitOnError)
+		file := fs.String("file", "", "Path to Blueprint Spec JSON file")
+		raw := fs.String("json", "", "Inline Blueprint Spec JSON")
+		author := fs.String("author", "cli", "Author identity")
+		_ = fs.Parse(args[1:])
+		var b []byte
+		var err error
+		if *file != "" {
+			b, err = os.ReadFile(*file)
+			if err != nil {
+				emitAndExit(nil, err)
+			}
+		} else if *raw != "" {
+			b = []byte(*raw)
+		} else {
+			emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "--file or --json is required", false, "provide blueprint spec JSON", nil))
+		}
+		var sp blueprint.Spec
+		if err := json.Unmarshal(b, &sp); err != nil {
+			emitAndExit(nil, err)
+		}
+		data, err := blueprint.Register(ctx, eng, sp, *author)
+		emitAndExit(data, err)
 	case "list":
 		data, err := blueprint.List(ctx, eng)
+		emitAndExit(data, err)
+	case "describe":
+		fs := flag.NewFlagSet("blueprint describe", flag.ExitOnError)
+		id := fs.String("id", "", "Blueprint ID")
+		ver := fs.String("version", "", "Optional blueprint version (defaults to latest)")
+		_ = fs.Parse(args[1:])
+		data, err := blueprint.Describe(ctx, eng, *id, *ver)
+		emitAndExit(data, err)
+	case "instances":
+		fs := flag.NewFlagSet("blueprint instances", flag.ExitOnError)
+		id := fs.String("id", "", "Optional blueprint ID filter")
+		_ = fs.Parse(args[1:])
+		data, err := blueprint.ListInstances(ctx, eng, *id)
 		emitAndExit(data, err)
 	case "instantiate":
 		fs := flag.NewFlagSet("blueprint instantiate", flag.ExitOnError)
 		id := fs.String("id", "", "Blueprint ID")
 		ver := fs.String("version", "v1", "Blueprint version")
+		inst := fs.String("instance", "", "Optional instance name (defaults to params.name)")
 		txID := fs.String("tx", "", "Optional existing tx_id")
 		agent := fs.String("agent", "cli", "Agent ID")
 		paramsRaw := fs.String("params", "{}", "JSON parameter map")
@@ -421,7 +459,24 @@ func handleBlueprint(ctx context.Context, eng *tx.Engine, args []string) {
 			emitAndExit(nil, err)
 		}
 		data, err := blueprint.Instantiate(ctx, eng, blueprint.InstantiateReq{
-			TxID: *txID, AgentID: *agent, BlueprintID: *id, Version: *ver, Params: params,
+			TxID: *txID, AgentID: *agent, BlueprintID: *id, Version: *ver, Instance: *inst, Params: params,
+		})
+		emitAndExit(data, err)
+	case "reconfigure":
+		fs := flag.NewFlagSet("blueprint reconfigure", flag.ExitOnError)
+		id := fs.String("id", "", "Blueprint ID")
+		inst := fs.String("instance", "", "Instance name")
+		ver := fs.String("version", "", "Optional new blueprint version")
+		txID := fs.String("tx", "", "Optional existing tx_id")
+		agent := fs.String("agent", "cli", "Agent ID")
+		paramsRaw := fs.String("params", "{}", "JSON parameter patch map")
+		_ = fs.Parse(args[1:])
+		var params map[string]any
+		if err := json.Unmarshal([]byte(*paramsRaw), &params); err != nil {
+			emitAndExit(nil, err)
+		}
+		data, err := blueprint.Reconfigure(ctx, eng, blueprint.ReconfigureReq{
+			TxID: *txID, AgentID: *agent, BlueprintID: *id, Instance: *inst, Version: *ver, ParamPatch: params,
 		})
 		emitAndExit(data, err)
 	case "upgrade":
@@ -429,14 +484,27 @@ func handleBlueprint(ctx context.Context, eng *tx.Engine, args []string) {
 		id := fs.String("id", "", "Blueprint ID")
 		from := fs.String("from", "v1", "Current version")
 		to := fs.String("to", "v2", "Target version")
+		insts := fs.String("instances", "", "Optional comma-separated subset of instance names")
+		txID := fs.String("tx", "", "Optional existing tx_id")
 		agent := fs.String("agent", "cli", "Agent ID")
 		_ = fs.Parse(args[1:])
 		data, err := blueprint.Upgrade(ctx, eng, blueprint.UpgradeReq{
-			AgentID: *agent, BlueprintID: *id, FromVersion: *from, ToVersion: *to,
+			TxID: *txID, AgentID: *agent, BlueprintID: *id, FromVersion: *from, ToVersion: *to, Instances: splitCSV(*insts),
+		})
+		emitAndExit(data, err)
+	case "destroy":
+		fs := flag.NewFlagSet("blueprint destroy", flag.ExitOnError)
+		id := fs.String("id", "", "Blueprint ID")
+		inst := fs.String("instance", "", "Instance name")
+		txID := fs.String("tx", "", "Optional existing tx_id")
+		agent := fs.String("agent", "cli", "Agent ID")
+		_ = fs.Parse(args[1:])
+		data, err := blueprint.Destroy(ctx, eng, blueprint.DestroyReq{
+			TxID: *txID, AgentID: *agent, BlueprintID: *id, Instance: *inst,
 		})
 		emitAndExit(data, err)
 	default:
-		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "unknown blueprint subcommand: "+args[0], false, "use list|instantiate|upgrade", nil))
+		emitAndExit(nil, protocol.NewError(protocol.ErrInvalidArgument, "unknown blueprint subcommand: "+args[0], false, "use register|list|describe|instances|instantiate|reconfigure|upgrade|destroy", nil))
 	}
 }
 
@@ -718,7 +786,7 @@ Usage:
   substate [--db <dsn>] [--provider-mode memory|grpc] [--provider-bin key=/path] [--provider-config key={...}] <command> ...
 
 Commands:
-  mcp        [--ui-addr 127.0.0.1:8080]     Run native stdio JSON-RPC 2.0 MCP server (32 tools)
+  mcp        [--ui-addr 127.0.0.1:8080]     Run native stdio JSON-RPC 2.0 MCP server (36 tools)
   ui         [--addr 127.0.0.1:8080]        Launch real-time Mission Control web UI (SSE + approvals + freeze)
   watch      [--after-seq 0] [--json]       Stream live sensitive-masked agent activity in the terminal
   schema     list|describe|validate         Introspect & validate against live provider schemas
@@ -726,7 +794,7 @@ Commands:
   claim      acquire|release|list           Pre-edit advisory subgraph claims for multi-agent sync
   policy     set|list                       Manage non-overridable DB-enforced capability policies
   tx         begin|patch|patch-where|rebase|simulate|approve|commit|abort|rollback  CoW transactions
-  blueprint  list|instantiate|upgrade       Versioned Typed Graph Blueprints (replaces modules)
+  blueprint  register|list|describe|instances|instantiate|reconfigure|upgrade|destroy  Native & tfmodule Blueprints
   drift      ingest|list|resolve            Causal Drift Triage & dual REVERT/ADOPT CoW proposals
   hcl        import|import-tfjson|export    Bidirectional HCL2 & evaluated tofu/terraform JSON bridge
   state      import-tfstate|export-tfstate  Zero-recreate tfstate v4 onboarding & lossless rollback export

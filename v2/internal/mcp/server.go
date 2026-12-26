@@ -340,6 +340,25 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 	case "substate_blueprint_list":
 		return blueprint.List(ctx, s.Engine)
 
+	case "substate_blueprint_describe":
+		var a struct {
+			BlueprintID string `json:"blueprint_id"`
+			Version     string `json:"version"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		return blueprint.Describe(ctx, s.Engine, a.BlueprintID, a.Version)
+
+	case "substate_blueprint_instances":
+		var a struct {
+			BlueprintID string `json:"blueprint_id"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		return blueprint.ListInstances(ctx, s.Engine, a.BlueprintID)
+
 	case "substate_blueprint_instantiate":
 		var req blueprint.InstantiateReq
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
@@ -347,12 +366,26 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 		}
 		return blueprint.Instantiate(ctx, s.Engine, req)
 
+	case "substate_blueprint_reconfigure":
+		var req blueprint.ReconfigureReq
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, err
+		}
+		return blueprint.Reconfigure(ctx, s.Engine, req)
+
 	case "substate_blueprint_upgrade":
 		var req blueprint.UpgradeReq
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return nil, err
 		}
 		return blueprint.Upgrade(ctx, s.Engine, req)
+
+	case "substate_blueprint_destroy":
+		var req blueprint.DestroyReq
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return nil, err
+		}
+		return blueprint.Destroy(ctx, s.Engine, req)
 
 	case "substate_drift_ingest":
 		var req drift.IngestReq
@@ -455,10 +488,14 @@ func (s *Server) toolDefs() []toolDef {
 		{Name: "substate_tx_commit", Description: "Commit a simulated branch with Stripe idempotency, fenced subgraph leases, non-overridable policy/approval enforcement, WAL, post-apply probes, and automatic rollback on probe failure", InputSchema: obj(map[string]any{"tx_id": str("Transaction ID"), "plan_digest": str("Exact plan_digest from tx.simulate"), "idempotency_key": str("Unique Stripe-style idempotency key"), "canary_count": num("Optional Wave 0 canary size"), "invariants": map[string]any{"type": "array", "description": "Pre-commit invariants"}, "probes": map[string]any{"type": "array", "description": "Post-apply convergence probes"}, "auto_rollback_on_oracle_failure": boolean("Automatically rollback on probe failure (default true)")}, "tx_id", "plan_digest", "idempotency_key")},
 		{Name: "substate_tx_abort", Description: "Abort an uncommitted CoW branch and release its claims", InputSchema: obj(map[string]any{"tx_id": str("Transaction ID"), "agent_id": str("Agent ID")}, "tx_id")},
 		{Name: "substate_tx_rollback", Description: "Roll back a committed run using fenced run_snapshots (guards against clobbering newer commits unless force=true)", InputSchema: obj(map[string]any{"run_id": str("Run ID returned by tx.commit"), "agent_id": str("Operator/agent ID"), "force": boolean("Override fencing conflict guard")}, "run_id")},
-		{Name: "substate_blueprint_register", Description: "Register or update a versioned Typed Graph Blueprint in the GraphStore", InputSchema: obj(map[string]any{"spec": anyObj("Blueprint Spec"), "updated_by": str("Author")}, "spec")},
+		{Name: "substate_blueprint_register", Description: "Register or update a versioned Typed Graph Blueprint (native or tfmodule-backed) in the GraphStore", InputSchema: obj(map[string]any{"spec": anyObj("Blueprint Spec"), "updated_by": str("Author")}, "spec")},
 		{Name: "substate_blueprint_list", Description: "List all built-in and registered Typed Graph Blueprints", InputSchema: obj(map[string]any{})},
-		{Name: "substate_blueprint_instantiate", Description: "Expand a versioned Typed Graph Blueprint directly into schema-validated CoW patches, pinned constraints, and probes in one tool call", InputSchema: obj(map[string]any{"tx_id": str("Optional existing tx_id"), "agent_id": str("Agent ID"), "blueprint_id": str("Blueprint ID"), "version": str("Version, e.g. v1"), "instance": str("Optional instance label"), "params": anyObj("Typed parameter map")}, "blueprint_id", "version", "params")},
-		{Name: "substate_blueprint_upgrade", Description: "Upgrade all tracked instances of a blueprint from one version to another inside a single canary-ready CoW branch", InputSchema: obj(map[string]any{"tx_id": str("Optional existing tx_id"), "agent_id": str("Agent ID"), "blueprint_id": str("Blueprint ID"), "from_version": str("Current deployed version"), "to_version": str("Target version")}, "blueprint_id", "from_version", "to_version")},
+		{Name: "substate_blueprint_describe", Description: "Inspect a Blueprint's compact typed contract (params, validators, locked attrs, outputs, probes, tfmodule source)", InputSchema: obj(map[string]any{"blueprint_id": str("Blueprint ID"), "version": str("Optional version (defaults to latest)")}, "blueprint_id")},
+		{Name: "substate_blueprint_instances", Description: "List all deployed Blueprint instances across the fleet with version compliance, outdated flag, and drift counts", InputSchema: obj(map[string]any{"blueprint_id": str("Optional blueprint ID filter")})},
+		{Name: "substate_blueprint_instantiate", Description: "Expand a versioned native or tfmodule-backed Blueprint directly into schema-validated CoW patches, locked attr guards, outputs, and probes in one tool call", InputSchema: obj(map[string]any{"tx_id": str("Optional existing tx_id"), "agent_id": str("Agent ID"), "blueprint_id": str("Blueprint ID"), "version": str("Version, e.g. v1"), "instance": str("Optional instance label"), "params": anyObj("Typed parameter map")}, "blueprint_id", "version", "params")},
+		{Name: "substate_blueprint_reconfigure", Description: "Update parameters on an existing Blueprint instance inside a CoW branch, preserving non-locked overrides via 3-way merge and pruning removed nodes", InputSchema: obj(map[string]any{"tx_id": str("Optional existing tx_id"), "agent_id": str("Agent ID"), "blueprint_id": str("Blueprint ID"), "instance": str("Instance name"), "version": str("Optional new version"), "param_patch": anyObj("Parameters to update")}, "blueprint_id", "instance", "param_patch")},
+		{Name: "substate_blueprint_upgrade", Description: "Upgrade tracked instances of a blueprint from one version to another inside a single canary-ready CoW branch with 3-way override preservation", InputSchema: obj(map[string]any{"tx_id": str("Optional existing tx_id"), "agent_id": str("Agent ID"), "blueprint_id": str("Blueprint ID"), "from_version": str("Current deployed version"), "to_version": str("Target version"), "instances": strArr("Optional subset of instance names for staged rollouts")}, "blueprint_id", "from_version", "to_version")},
+		{Name: "substate_blueprint_destroy", Description: "Stage full reverse-DAG deletion of a Blueprint instance inside a CoW branch with downstream blast-radius impact", InputSchema: obj(map[string]any{"tx_id": str("Optional existing tx_id"), "agent_id": str("Agent ID"), "blueprint_id": str("Blueprint ID"), "instance": str("Instance name")}, "blueprint_id", "instance")},
 		{Name: "substate_drift_ingest", Description: "Ingest a CloudTrail/EventBridge event or node drift trigger, classify causality (SELF_ECHO/AWS_MANAGED/SECURITY_REGRESSION/HUMAN_BREAKGLASS), open dual pre-simulated REVERT & ADOPT CoW branches, and optionally auto-remediate reversible security regressions", InputSchema: obj(map[string]any{"node_id": str("Explicit node ID"), "actor_principal": str("IAM principal ARN"), "user_agent": str("AWS userAgent"), "event_name": str("CloudTrail eventName"), "event_time": num("Unix event time"), "cloudtrail_event": anyObj("Raw EventBridge/CloudTrail JSON event"), "auto_remediate_security": boolean("Auto-commit reversible security regressions (default true)")})},
 		{Name: "substate_drift_list", Description: "List causal drift triage tickets and their pre-simulated REVERT/ADOPT CoW branch IDs", InputSchema: obj(map[string]any{"status": str("Optional filter: OPEN | AUTO_REMEDIATED | RESOLVED_REVERT | RESOLVED_ADOPT | DISMISSED")})},
 		{Name: "substate_drift_resolve", Description: "Resolve an OPEN drift ticket in one call by committing its pre-simulated REVERT or ADOPT CoW branch (or dismissing it)", InputSchema: obj(map[string]any{"ticket_id": str("Drift ticket ID"), "choice": str("revert | adopt | dismiss"), "actor": str("Resolving agent/human"), "reason": str("Audit reason")}, "ticket_id", "choice")},

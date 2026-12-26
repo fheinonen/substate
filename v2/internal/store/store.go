@@ -300,6 +300,25 @@ type BlueprintRecord struct {
 	UpdatedAt   int64  `json:"updated_at"`
 }
 
+// BlueprintInstance tracks a deployed instance of a Typed Graph Blueprint (native or tfmodule-backed),
+// storing its parameters, member node IDs, typed outputs, locked attributes, and rendered base config
+// for 3-way override-preserving reconfigurations and fleet upgrades.
+type BlueprintInstance struct {
+	InstanceKey  string                    `json:"instance_key"` // "<blueprint_id>/<instance>"
+	BlueprintID  string                    `json:"blueprint_id"`
+	Instance     string                    `json:"instance"`
+	Version      string                    `json:"version"`
+	Params       map[string]any            `json:"params,omitempty"`
+	NodeIDs      []string                  `json:"node_ids,omitempty"`
+	Outputs      map[string]any            `json:"outputs,omitempty"`
+	RenderedBase map[string]map[string]any `json:"rendered_base,omitempty"`
+	LockedAttrs  map[string][]string       `json:"locked_attrs,omitempty"`
+	Status       string                    `json:"status"` // ACTIVE | DESTROYING | DESTROYED
+	UpdatedBy    string                    `json:"updated_by,omitempty"`
+	CreatedAt    int64                     `json:"created_at"`
+	UpdatedAt    int64                     `json:"updated_at"`
+}
+
 // NodeFilter filters ListNodes / QueryNodes results.
 type NodeFilter struct {
 	Prefix      string     `json:"prefix,omitempty"`
@@ -382,10 +401,14 @@ type Store interface {
 	GetDriftTicket(ctx context.Context, ticketID string) (*DriftTicket, error)
 	ListDriftTickets(ctx context.Context, status DriftTicketStatus) ([]DriftTicket, error)
 
-	// Versioned Typed Graph Blueprints
+	// Versioned Typed Graph Blueprints & First-Class Instances
 	UpsertBlueprint(ctx context.Context, bp *BlueprintRecord) error
 	GetBlueprint(ctx context.Context, blueprintID, version string) (*BlueprintRecord, error)
 	ListBlueprints(ctx context.Context) ([]BlueprintRecord, error)
+	UpsertBlueprintInstance(ctx context.Context, inst *BlueprintInstance) error
+	GetBlueprintInstance(ctx context.Context, blueprintID, instance string) (*BlueprintInstance, error)
+	ListBlueprintInstances(ctx context.Context, blueprintID string) ([]BlueprintInstance, error)
+	DeleteBlueprintInstance(ctx context.Context, blueprintID, instance string) error
 
 	// Persistent Real-Time Audit Event Log (cross-process SSE / watch tailing)
 	AppendAuditEvent(ctx context.Context, ev *AuditEvent) error

@@ -428,17 +428,18 @@ func (e *Engine) Begin(ctx context.Context, req BeginReq) (*BeginResult, error) 
 }
 
 type PatchReq struct {
-	TxID            string            `json:"tx_id"`
-	Op              store.PatchOpType `json:"op"` // UPSERT | PATCH_ATTRS | DELETE
-	NodeID          string            `json:"node_id"`
-	AccountID       string            `json:"account_id,omitempty"`
-	Region          string            `json:"region,omitempty"`
-	ProviderKey     string            `json:"provider_key,omitempty"`
-	ProviderVersion string            `json:"provider_version,omitempty"`
-	TypeName        string            `json:"type_name,omitempty"`
-	Config          map[string]any    `json:"config,omitempty"`
-	RemoveAttrs     []string          `json:"remove_attrs,omitempty"`
-	ExplicitDeps    []string          `json:"explicit_deps,omitempty"`
+	TxID                     string            `json:"tx_id"`
+	Op                       store.PatchOpType `json:"op"` // UPSERT | PATCH_ATTRS | DELETE
+	NodeID                   string            `json:"node_id"`
+	AccountID                string            `json:"account_id,omitempty"`
+	Region                   string            `json:"region,omitempty"`
+	ProviderKey              string            `json:"provider_key,omitempty"`
+	ProviderVersion          string            `json:"provider_version,omitempty"`
+	TypeName                 string            `json:"type_name,omitempty"`
+	Config                   map[string]any    `json:"config,omitempty"`
+	RemoveAttrs              []string          `json:"remove_attrs,omitempty"`
+	ExplicitDeps             []string          `json:"explicit_deps,omitempty"`
+	AllowBlueprintLockUpdate bool              `json:"-"` // internal-only: never settable from MCP/CLI JSON
 }
 
 type PatchResult struct {
@@ -530,6 +531,27 @@ func (e *Engine) Patch(ctx context.Context, req PatchReq) (*PatchResult, error) 
 			effCfg = provider.DeepCloneMap(req.Config)
 			if effCfg == nil {
 				effCfg = map[string]any{}
+			}
+		}
+
+		// Enforce blueprint-locked attributes (pinned `lock:<attr>` annotations cannot be mutated by agents).
+		if !req.AllowBlueprintLockUpdate && cur != nil {
+			if anns, aerr := e.Store.ListAnnotations(ctx, []string{req.NodeID}); aerr == nil {
+				for _, ann := range anns {
+					if !ann.Pinned || !strings.HasPrefix(ann.Key, "lock:") {
+						continue
+					}
+					lockedAttr := strings.TrimPrefix(ann.Key, "lock:")
+					if !jsonEqual(cur.DesiredConfig[lockedAttr], effCfg[lockedAttr]) {
+						return nil, protocol.NewError(
+							protocol.ErrPolicyBlocked,
+							fmt.Sprintf("attribute %q on %s is locked by blueprint (%s)", lockedAttr, req.NodeID, ann.Value),
+							false,
+							"patch only non-locked attributes or upgrade/reconfigure the owning blueprint",
+							map[string]any{"node_id": req.NodeID, "locked_attr": lockedAttr, "locked_by": ann.Value},
+						)
+					}
+				}
 			}
 		}
 

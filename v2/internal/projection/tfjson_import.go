@@ -87,23 +87,20 @@ type parsedConfigRefs struct {
 	dependsOn    []string
 }
 
-// ImportEvaluatedTFJSON projects `terraform show -json` / `tofu show -json` output into a CoW branch,
-// giving 100% legacy module/`for_each`/`count`/stdlib parity while restoring `$ref` edges from
-// `configuration.root_module` and supporting prefix-scoped pruning for Git/agent coexistence.
-func ImportEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, req ImportTFJSONReq) (*ImportResult, error) {
-	var raw []byte
-	if req.JSONContent != "" {
-		raw = []byte(req.JSONContent)
-	} else if req.Path != "" {
-		var err error
-		raw, err = os.ReadFile(req.Path)
-		if err != nil {
-			return nil, protocol.NewError(protocol.ErrNotFound, fmt.Sprintf("read tfjson %q: %v", req.Path, err), false, "provide valid terraform/tofu show -json file path", nil)
-		}
-	} else {
-		return nil, protocol.NewError(protocol.ErrInvalidArgument, "path or json_content is required", false, "provide path or json_content from terraform/tofu show -json", nil)
-	}
+// TFJSONResourcePatch is a schema-filtered, $ref-restored resource parsed from `tofu`/`terraform show -json`.
+type TFJSONResourcePatch struct {
+	RawAddress   string
+	NodeID       string
+	ProviderKey  string
+	TypeName     string
+	Config       map[string]any
+	ExplicitDeps []string
+}
 
+// ParseEvaluatedTFJSON parses `terraform show -json` / `tofu show -json` output into normalized,
+// schema-filtered resource patches with `$ref` expressions and dependency edges restored from
+// `configuration.root_module`. Used by both `hcl import-tfjson` and Module-Backed Blueprints.
+func ParseEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, raw []byte, nodePrefix, providerKeyOverride string) ([]TFJSONResourcePatch, error) {
 	var doc tfShowDoc
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return nil, protocol.NewError(protocol.ErrInvalidArgument, fmt.Sprintf("parse tfjson: %v", err), false, "ensure input is valid terraform/tofu show -json output", nil)
@@ -189,7 +186,6 @@ func ImportEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, req ImportTFJSON
 		walkCfg("", doc.Configuration.RootModule)
 	}
 
-	// Build lookup maps of all imported managed resources (exact address & base address).
 	importedByAddr := make(map[string]tfShowResource, len(resources))
 	importedByBase := make(map[string][]string, len(resources))
 	for _, r := range resources {
@@ -211,49 +207,28 @@ func ImportEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, req ImportTFJSON
 		existingSet[n.NodeID] = true
 	}
 
-	txID := req.TxID
-	if txID == "" {
-		agent := req.AgentID
-		if agent == "" {
-			agent = "tfjson-importer"
-		}
-		beg, err := eng.Begin(ctx, tx.BeginReq{
-			AgentID:     agent,
-			Description: fmt.Sprintf("evaluated Terraform/OpenTofu JSON import (%d resource(s))", len(resources)),
-		})
-		if err != nil {
-			return nil, err
-		}
-		txID = beg.Branch.TxID
-	}
-
-	res := &ImportResult{TxID: txID, ParsedCount: len(resources)}
-	seen := make(map[string]bool, len(resources))
-
+	out := make([]TFJSONResourcePatch, 0, len(resources))
 	for _, r := range resources {
 		rawAddr := r.Address
 		if rawAddr == "" {
 			rawAddr = r.Type + "." + r.Name
 		}
-		nodeID := req.NodePrefix + rawAddr
-		seen[nodeID] = true
+		nodeID := nodePrefix + rawAddr
 
-		pKey := req.ProviderKey
+		pKey := providerKeyOverride
 		if pKey == "" {
 			pKey = inferProviderKey(r.Type)
 		}
 
-		// Filter out null & read-only computed attributes using live provider schema so the patch validates cleanly!
 		sc, _ := eng.DescribeSchema(ctx, pKey, r.Type)
 		cfg := filterWritableConfig(r.Values, sc)
 
-		// Collect explicit deps from resource depends_on + configuration expressions/depends_on.
 		var explicitDeps []string
 		addDep := func(targetRaw string) {
 			if targetRaw == "" || targetRaw == rawAddr {
 				return
 			}
-			prefixed := req.NodePrefix + targetRaw
+			prefixed := nodePrefix + targetRaw
 			if _, ok := importedByAddr[targetRaw]; ok {
 				explicitDeps = append(explicitDeps, prefixed)
 				return
@@ -265,7 +240,7 @@ func ImportEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, req ImportTFJSON
 			if instances, ok := importedByBase[stripTFIndices(targetRaw)]; ok {
 				for _, instAddr := range instances {
 					if instAddr != rawAddr {
-						explicitDeps = append(explicitDeps, req.NodePrefix+instAddr)
+						explicitDeps = append(explicitDeps, nodePrefix+instAddr)
 					}
 				}
 				return
@@ -279,10 +254,8 @@ func ImportEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, req ImportTFJSON
 			addDep(dep)
 		}
 
-		// Restore $ref expressions and implicit dependency edges from configuration.root_module!
 		normBase := stripTFIndices(rawAddr)
 		if cref, hasCfg := cfgByBaseAddr[normBase]; hasCfg {
-			// Resolve module-local prefix of THIS instance (preserving any module index like module.net["prod"]).
 			instModPrefix := extractModulePrefix(rawAddr)
 
 			for _, d := range cref.dependsOn {
@@ -311,19 +284,17 @@ func ImportEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, req ImportTFJSON
 					if !ok || tAddr == rawAddr {
 						continue
 					}
-					// Resolve against exact imported address or single-instance base address.
 					resolvedAddr := ""
 					if _, exact := importedByAddr[tAddr]; exact {
 						resolvedAddr = tAddr
 					} else if insts := importedByBase[stripTFIndices(tAddr)]; len(insts) == 1 {
 						resolvedAddr = insts[0]
 					} else if len(insts) > 1 {
-						// Fan-out reference (e.g. count/for_each): add all matching instances as explicit deps.
 						for _, ia := range insts {
 							addDep(ia)
 						}
 						continue
-					} else if existingSet[req.NodePrefix+tAddr] {
+					} else if existingSet[nodePrefix+tAddr] {
 						resolvedAddr = tAddr
 					}
 					if resolvedAddr == "" {
@@ -338,7 +309,6 @@ func ImportEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, req ImportTFJSON
 						rawTargets = append(rawTargets, refTarget{nodeAddr: resolvedAddr, attr: tAttr})
 					}
 				}
-				// Terraform always emits both "aws_vpc.core.id" and its prefix "aws_vpc.core"; drop bare prefix entries when an attr traversal exists.
 				targets := make([]refTarget, 0, len(rawTargets))
 				for _, t := range rawTargets {
 					if t.attr == "" && hasAttrForNode[t.nodeAddr] {
@@ -347,15 +317,12 @@ func ImportEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, req ImportTFJSON
 					targets = append(targets, t)
 				}
 
-				// If a single target resource+attribute is referenced for a writable scalar/unknown attribute,
-				// restore it as a true `{"$ref": ..., "attr": ...}` when the evaluated value matches (or is unknown/nil)!
 				restoredAsRef := false
 				if len(targets) == 1 && targets[0].attr != "" && isWritableAttr(sc, attrName) {
 					t := targets[0]
 					curVal, hasCur := cfg[attrName]
 					canReplace := false
 					if !hasCur || curVal == nil {
-						// Planned attribute was unknown during `tofu plan` (e.g., referencing new VPC's id)!
 						canReplace = true
 					} else if isScalarVal(curVal) {
 						if targetRes, ok := importedByAddr[t.nodeAddr]; ok {
@@ -368,7 +335,7 @@ func ImportEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, req ImportTFJSON
 					}
 					if canReplace {
 						cfg[attrName] = map[string]any{
-							"$ref": req.NodePrefix + t.nodeAddr,
+							"$ref": nodePrefix + t.nodeAddr,
 							"attr": t.attr,
 						}
 						restoredAsRef = true
@@ -383,23 +350,81 @@ func ImportEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, req ImportTFJSON
 			}
 		}
 
-		explicitDeps = dedupSortedStrings(explicitDeps)
-
-		if _, err := eng.Patch(ctx, tx.PatchReq{
-			TxID:         txID,
-			Op:           store.PatchUpsert,
+		out = append(out, TFJSONResourcePatch{
+			RawAddress:   rawAddr,
 			NodeID:       nodeID,
-			AccountID:    req.AccountID,
-			Region:       req.Region,
 			ProviderKey:  pKey,
 			TypeName:     r.Type,
 			Config:       cfg,
-			ExplicitDeps: explicitDeps,
+			ExplicitDeps: dedupSortedStrings(explicitDeps),
+		})
+	}
+	return out, nil
+}
+
+// ImportEvaluatedTFJSON projects `terraform show -json` / `tofu show -json` output into a CoW branch,
+// giving 100% legacy module/`for_each`/`count`/stdlib parity while restoring `$ref` edges from
+// `configuration.root_module` and supporting prefix-scoped pruning for Git/agent coexistence.
+func ImportEvaluatedTFJSON(ctx context.Context, eng *tx.Engine, req ImportTFJSONReq) (*ImportResult, error) {
+	var raw []byte
+	if req.JSONContent != "" {
+		raw = []byte(req.JSONContent)
+	} else if req.Path != "" {
+		var err error
+		raw, err = os.ReadFile(req.Path)
+		if err != nil {
+			return nil, protocol.NewError(protocol.ErrNotFound, fmt.Sprintf("read tfjson %q: %v", req.Path, err), false, "provide valid terraform/tofu show -json file path", nil)
+		}
+	} else {
+		return nil, protocol.NewError(protocol.ErrInvalidArgument, "path or json_content is required", false, "provide path or json_content from terraform/tofu show -json", nil)
+	}
+
+	patches, err := ParseEvaluatedTFJSON(ctx, eng, raw, req.NodePrefix, req.ProviderKey)
+	if err != nil {
+		return nil, err
+	}
+
+	existingNodes, err := eng.Store.ListNodes(ctx, store.NodeFilter{})
+	if err != nil {
+		return nil, err
+	}
+
+	txID := req.TxID
+	if txID == "" {
+		agent := req.AgentID
+		if agent == "" {
+			agent = "tfjson-importer"
+		}
+		beg, err := eng.Begin(ctx, tx.BeginReq{
+			AgentID:     agent,
+			Description: fmt.Sprintf("evaluated Terraform/OpenTofu JSON import (%d resource(s))", len(patches)),
+		})
+		if err != nil {
+			return nil, err
+		}
+		txID = beg.Branch.TxID
+	}
+
+	res := &ImportResult{TxID: txID, ParsedCount: len(patches)}
+	seen := make(map[string]bool, len(patches))
+
+	for _, p := range patches {
+		seen[p.NodeID] = true
+		if _, err := eng.Patch(ctx, tx.PatchReq{
+			TxID:         txID,
+			Op:           store.PatchUpsert,
+			NodeID:       p.NodeID,
+			AccountID:    req.AccountID,
+			Region:       req.Region,
+			ProviderKey:  p.ProviderKey,
+			TypeName:     p.TypeName,
+			Config:       p.Config,
+			ExplicitDeps: p.ExplicitDeps,
 		}); err != nil {
 			return nil, err
 		}
 		res.PatchesApplied++
-		res.Upserted = append(res.Upserted, nodeID)
+		res.Upserted = append(res.Upserted, p.NodeID)
 	}
 
 	if req.PruneMissing {

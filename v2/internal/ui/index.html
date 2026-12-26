@@ -677,12 +677,30 @@
     <section class="panel">
       <div class="panel-head">
         <div class="tabs">
-          <button class="tab-btn active" data-tab="nodes">Resource Graph Inventory</button>
+          <button class="tab-btn active" data-tab="blueprints">Blueprint Instances <span class="count-chip" id="bp-tab-chip">0</span></button>
+          <button class="tab-btn" data-tab="nodes">Resource Graph Inventory</button>
           <button class="tab-btn" data-tab="governance">Policies, Leases &amp; Claims</button>
         </div>
-        <input id="node-search" class="search-input" type="search" placeholder="Search resource node_id, type, status…" />
+        <input id="node-search" class="search-input" type="search" placeholder="Search blueprint, node_id, type, status…" />
       </div>
-      <div id="tab-nodes" class="table-wrap">
+      <div id="tab-blueprints" class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Instance</th>
+              <th>Version &amp; Source</th>
+              <th>Compliance</th>
+              <th>Members</th>
+              <th>Params &amp; Outputs (Masked)</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="bp-tbody">
+            <tr><td colspan="6" class="empty">No Blueprint instances deployed yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div id="tab-nodes" class="table-wrap" style="display:none;">
         <table>
           <thead>
             <tr>
@@ -717,7 +735,7 @@
       search: '',
       nodeSearch: '',
       paused: false,
-      activeTab: 'nodes',
+      activeTab: 'blueprints',
       es: null,
       syncTimer: null,
     };
@@ -1144,6 +1162,71 @@
       `;
     }
 
+    function renderBlueprints() {
+      const tbody = $('bp-tbody');
+      const snap = state.snapshot;
+      const list = (snap && snap.blueprint_instances) ? snap.blueprint_instances : [];
+      const chip = $('bp-tab-chip');
+      chip.textContent = list.length;
+      chip.className = 'count-chip' + ((snap?.counts?.outdated_blueprints ?? 0) > 0 ? ' warn' : '');
+
+      if (list.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" class="empty">No Blueprint instances deployed yet. Instantiate a native or tfmodule Blueprint via MCP or CLI.</td></tr>';
+        return;
+      }
+      const q = state.nodeSearch.toLowerCase();
+      const rows = list.filter(b => {
+        if (!q) return true;
+        return [b.blueprint_id, b.instance, b.version, b.kind, b.status, ...(b.node_ids || [])].join(' ').toLowerCase().includes(q);
+      });
+      if (rows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" class="empty">No matching Blueprint instances.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = rows.map(b => {
+        const compBadge = b.outdated
+          ? `<span class="badge b-warn">OUTDATED → ${esc(b.latest_version)}</span>`
+          : `<span class="badge b-success">UP TO DATE</span>`;
+        const driftBadge = b.drifted_nodes > 0
+          ? ` <span class="badge b-critical">${b.drifted_nodes} DRIFTED</span>`
+          : '';
+        const kindBadge = b.kind === 'tfmodule'
+          ? '<span class="badge b-info">TFMODULE</span>'
+          : '<span class="badge b-muted">NATIVE</span>';
+        const members = (b.node_ids || []).map(n => `<div>${esc(n)}</div>`).join('');
+        return `
+          <tr>
+            <td>
+              <div class="mono" style="font-weight:700;">${esc(b.blueprint_id)}/${esc(b.instance)}</div>
+              <div style="font-size:11px;color:var(--text-dim);">status: ${esc(b.status)} · by ${esc(b.updated_by || '—')}</div>
+            </td>
+            <td>
+              <div class="mono">${esc(b.version)} ${kindBadge}</div>
+            </td>
+            <td>${compBadge}${driftBadge}</td>
+            <td class="mono" style="font-size:11px;">
+              <div>${b.live_node_count}/${(b.node_ids || []).length} live</div>
+              <details class="ev-details" style="margin:0;">
+                <summary>Nodes</summary>
+                <div style="margin-top:4px;color:var(--text-muted);">${members}</div>
+              </details>
+            </td>
+            <td>
+              <details class="ev-details" style="margin:0;">
+                <summary>Params, Outputs &amp; Locks</summary>
+                <pre class="code-block">${esc(JSON.stringify({ params: b.params, outputs: b.outputs, locked_attrs: b.locked_attrs }, null, 2))}</pre>
+              </details>
+            </td>
+            <td>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${b.outdated ? `<button class="btn-amber btn-sm" onclick="upgradeBlueprint('${esc(b.blueprint_id)}','${esc(b.version)}','${esc(b.latest_version)}','${esc(b.instance)}')">↑ Upgrade → ${esc(b.latest_version)}</button>` : ''}
+                <button class="btn-rose btn-sm" onclick="destroyBlueprint('${esc(b.blueprint_id)}','${esc(b.instance)}')">✕ Stage Destroy</button>
+              </div>
+            </td>
+          </tr>`;
+      }).join('');
+    }
+
     function renderAll() {
       const snap = state.snapshot;
       if (!snap) return;
@@ -1177,11 +1260,38 @@
       renderBranches();
       renderDrift();
       renderRuns();
+      renderBlueprints();
       renderNodes();
       renderGovernance();
     }
 
     // Operator Control Actions
+    window.upgradeBlueprint = async (bpId, fromVer, toVer, instName) => {
+      if (!confirm(`Stage canary CoW upgrade branch for ${bpId}/${instName} (${fromVer} → ${toVer})?`)) return;
+      try {
+        const res = await apiPost('/api/blueprint/upgrade', {
+          blueprint_id: bpId, from_version: fromVer, to_version: toVer, instances: [instName], actor: operatorName()
+        });
+        showToast(`Staged simulated upgrade branch ${res?.upgrade?.tx_id || ''}`, true);
+        await loadSnapshot();
+      } catch (err) {
+        showToast('Blueprint upgrade failed: ' + err.message, false);
+      }
+    };
+
+    window.destroyBlueprint = async (bpId, instName) => {
+      if (!confirm(`Stage reverse-DAG destroy branch for ${bpId}/${instName}? (Simulated first; not committed until approved/committed)`)) return;
+      try {
+        const res = await apiPost('/api/blueprint/destroy', {
+          blueprint_id: bpId, instance: instName, actor: operatorName()
+        });
+        showToast(`Staged destroy branch ${res?.destroy?.tx_id || ''}`, true);
+        await loadSnapshot();
+      } catch (err) {
+        showToast('Blueprint destroy failed: ' + err.message, false);
+      }
+    };
+
     window.approveTx = async (txId, planDigest) => {
       const reason = prompt(`Approve exact plan digest for ${txId}?\nDigest: ${planDigest}\nOptional reason:`, 'verified in Mission Control');
       if (reason === null) return;
@@ -1268,6 +1378,7 @@
 
     $('node-search').addEventListener('input', (e) => {
       state.nodeSearch = e.target.value.trim();
+      renderBlueprints();
       renderNodes();
     });
 
@@ -1276,6 +1387,7 @@
         document.querySelectorAll('.tab-btn[data-tab]').forEach(b => b.classList.remove('active'));
         btn.classList.add('active');
         state.activeTab = btn.dataset.tab;
+        $('tab-blueprints').style.display = state.activeTab === 'blueprints' ? 'block' : 'none';
         $('tab-nodes').style.display = state.activeTab === 'nodes' ? 'block' : 'none';
         $('tab-governance').style.display = state.activeTab === 'governance' ? 'block' : 'none';
       });

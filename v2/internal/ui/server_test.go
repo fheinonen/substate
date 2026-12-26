@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fheinonen/substate/v2/internal/blueprint"
 	"github.com/fheinonen/substate/v2/internal/drift"
 	"github.com/fheinonen/substate/v2/internal/protocol"
 	"github.com/fheinonen/substate/v2/internal/provider"
@@ -276,6 +277,58 @@ func TestMissionControlRealTimeSSEAndControls(t *testing.T) {
 	gotExt := waitForEvent("tx.begin")
 	if gotExt.Actor != "remote-mcp-process" {
 		t.Fatalf("expected cross-process event from remote-mcp-process, got %+v", gotExt)
+	}
+}
+
+func TestMissionControlBlueprintUpgradeAndDestroy(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer st.Close()
+	eng := tx.NewEngine(st, provider.NewMemoryManager())
+
+	inst, err := blueprint.Instantiate(ctx, eng, blueprint.InstantiateReq{
+		AgentID: "platform-bot", BlueprintID: "private-vpc", Version: "v1",
+		Params: map[string]any{"name": "ui-net", "cidr_prefix": "10.61", "subnet_count": 2, "account_id": "111122223333", "region": "eu-north-1"},
+	})
+	if err != nil {
+		t.Fatalf("instantiate: %v", err)
+	}
+	sim, _ := eng.Simulate(ctx, tx.SimulateReq{TxID: inst.TxID})
+	if _, err := eng.Commit(ctx, tx.CommitReq{TxID: inst.TxID, PlanDigest: sim.PlanDigest, IdempotencyKey: "k-ui-bp-1"}); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+
+	ts := httptest.NewServer(NewServer(eng).Handler())
+	defer ts.Close()
+
+	snap := fetchSnapshot(t, ts.URL)
+	if snap.Counts["blueprint_instances"] != 1 || snap.Counts["outdated_blueprints"] != 1 {
+		t.Fatalf("expected 1 outdated blueprint instance in snapshot, got counts=%+v", snap.Counts)
+	}
+
+	// Stage 1-click upgrade v1 -> v2 via UI API!
+	upgResp := postJSON(t, ts.URL+"/api/blueprint/upgrade", map[string]any{
+		"blueprint_id": "private-vpc",
+		"from_version": "v1",
+		"to_version":   "v2",
+		"instances":    []string{"ui-net"},
+		"actor":        "alice-sre",
+	}, http.StatusOK)
+	if upgResp["simulation"] == nil {
+		t.Fatalf("expected simulated upgrade response, got %+v", upgResp)
+	}
+
+	// Stage 1-click destroy via UI API!
+	desResp := postJSON(t, ts.URL+"/api/blueprint/destroy", map[string]any{
+		"blueprint_id": "private-vpc",
+		"instance":     "ui-net",
+		"actor":        "alice-sre",
+	}, http.StatusOK)
+	if desResp["simulation"] == nil {
+		t.Fatalf("expected simulated destroy response, got %+v", desResp)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fheinonen/substate/v2/internal/blueprint"
 	"github.com/fheinonen/substate/v2/internal/drift"
 	"github.com/fheinonen/substate/v2/internal/graph"
 	"github.com/fheinonen/substate/v2/internal/protocol"
@@ -55,19 +56,20 @@ type DriftTicketView struct {
 
 // SnapshotResponse is the full sensitive-masked state snapshot returned by GET /api/snapshot.
 type SnapshotResponse struct {
-	ServerTime   int64                 `json:"server_time"`
-	Frozen       bool                  `json:"frozen"`
-	LatestSeq    int64                 `json:"latest_seq"`
-	Nodes        []*graph.NodeView     `json:"nodes"`
-	Edges        []store.Edge          `json:"edges"`
-	Branches     []BranchView          `json:"branches"`
-	DriftTickets []DriftTicketView     `json:"drift_tickets"`
-	ActiveLeases []store.Lease         `json:"active_leases"`
-	ActiveClaims []store.SubgraphClaim `json:"active_claims"`
-	Policies     []store.AgentPolicy   `json:"policies"`
-	RecentRuns   []store.RunSummary    `json:"recent_runs"`
-	Events       []store.AuditEvent    `json:"events"`
-	Counts       map[string]int        `json:"counts"`
+	ServerTime         int64                    `json:"server_time"`
+	Frozen             bool                     `json:"frozen"`
+	LatestSeq          int64                    `json:"latest_seq"`
+	Nodes              []*graph.NodeView        `json:"nodes"`
+	Edges              []store.Edge             `json:"edges"`
+	Branches           []BranchView             `json:"branches"`
+	DriftTickets       []DriftTicketView        `json:"drift_tickets"`
+	BlueprintInstances []blueprint.InstanceView `json:"blueprint_instances"`
+	ActiveLeases       []store.Lease            `json:"active_leases"`
+	ActiveClaims       []store.SubgraphClaim    `json:"active_claims"`
+	Policies           []store.AgentPolicy      `json:"policies"`
+	RecentRuns         []store.RunSummary       `json:"recent_runs"`
+	Events             []store.AuditEvent       `json:"events"`
+	Counts             map[string]int           `json:"counts"`
 }
 
 // Handler returns the HTTP handler for the Mission Control UI and APIs.
@@ -81,6 +83,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/tx/rollback", s.handleRollback)
 	mux.HandleFunc("/api/drift/resolve", s.handleDriftResolve)
 	mux.HandleFunc("/api/policy/freeze", s.handleFreeze)
+	mux.HandleFunc("/api/blueprint/upgrade", s.handleBlueprintUpgrade)
+	mux.HandleFunc("/api/blueprint/destroy", s.handleBlueprintDestroy)
 	return mux
 }
 
@@ -251,6 +255,21 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	bpInstances, err := blueprint.ListInstances(ctx, s.Engine, "")
+	if err != nil {
+		writeEngineErr(w, err)
+		return
+	}
+	if bpInstances == nil {
+		bpInstances = []blueprint.InstanceView{}
+	}
+	outdatedBlueprints := 0
+	for _, bi := range bpInstances {
+		if bi.Outdated {
+			outdatedBlueprints++
+		}
+	}
+
 	cleanCount, driftedCount, inFlightCount := 0, 0, 0
 	for _, n := range nodes {
 		switch n.Status {
@@ -264,28 +283,31 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, SnapshotResponse{
-		ServerTime:   now,
-		Frozen:       frozen,
-		LatestSeq:    latestSeq,
-		Nodes:        nodes,
-		Edges:        edges,
-		Branches:     branches,
-		DriftTickets: tickets,
-		ActiveLeases: leases,
-		ActiveClaims: claims,
-		Policies:     policies,
-		RecentRuns:   recentRuns,
-		Events:       allEvents,
+		ServerTime:         now,
+		Frozen:             frozen,
+		LatestSeq:          latestSeq,
+		Nodes:              nodes,
+		Edges:              edges,
+		Branches:           branches,
+		DriftTickets:       tickets,
+		BlueprintInstances: bpInstances,
+		ActiveLeases:       leases,
+		ActiveClaims:       claims,
+		Policies:           policies,
+		RecentRuns:         recentRuns,
+		Events:             allEvents,
 		Counts: map[string]int{
-			"nodes_total":       len(nodes),
-			"nodes_clean":       cleanCount,
-			"nodes_drifted":     driftedCount,
-			"nodes_in_flight":   inFlightCount,
-			"pending_approvals": pendingApprovals,
-			"active_branches":   activeBranches,
-			"open_drift":        openTickets,
-			"active_leases":     len(leases),
-			"active_claims":     len(claims),
+			"nodes_total":         len(nodes),
+			"nodes_clean":         cleanCount,
+			"nodes_drifted":       driftedCount,
+			"nodes_in_flight":     inFlightCount,
+			"pending_approvals":   pendingApprovals,
+			"active_branches":     activeBranches,
+			"open_drift":          openTickets,
+			"active_leases":       len(leases),
+			"active_claims":       len(claims),
+			"blueprint_instances": len(bpInstances),
+			"outdated_blueprints": outdatedBlueprints,
 		},
 	})
 }
@@ -525,6 +547,86 @@ func (s *Server) handleFreeze(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"frozen": req.Frozen,
 		"policy": saved,
+	})
+}
+
+func (s *Server) handleBlueprintUpgrade(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErrorJSON(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "expected POST")
+		return
+	}
+	var req struct {
+		BlueprintID string   `json:"blueprint_id"`
+		FromVersion string   `json:"from_version"`
+		ToVersion   string   `json:"to_version"`
+		Instances   []string `json:"instances"`
+		Actor       string   `json:"actor"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	actor := strings.TrimSpace(req.Actor)
+	if actor == "" {
+		actor = "human-operator"
+	}
+	upg, err := blueprint.Upgrade(r.Context(), s.Engine, blueprint.UpgradeReq{
+		AgentID:     actor,
+		BlueprintID: req.BlueprintID,
+		FromVersion: req.FromVersion,
+		ToVersion:   req.ToVersion,
+		Instances:   req.Instances,
+	})
+	if err != nil {
+		writeEngineErr(w, err)
+		return
+	}
+	sim, err := s.Engine.Simulate(r.Context(), tx.SimulateReq{TxID: upg.TxID, RefreshMode: "none"})
+	if err != nil {
+		writeEngineErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"upgrade":    upg,
+		"simulation": sim,
+	})
+}
+
+func (s *Server) handleBlueprintDestroy(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErrorJSON(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "expected POST")
+		return
+	}
+	var req struct {
+		BlueprintID string `json:"blueprint_id"`
+		Instance    string `json:"instance"`
+		Actor       string `json:"actor"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErrorJSON(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	actor := strings.TrimSpace(req.Actor)
+	if actor == "" {
+		actor = "human-operator"
+	}
+	des, err := blueprint.Destroy(r.Context(), s.Engine, blueprint.DestroyReq{
+		AgentID:     actor,
+		BlueprintID: req.BlueprintID,
+		Instance:    req.Instance,
+	})
+	if err != nil {
+		writeEngineErr(w, err)
+		return
+	}
+	sim, err := s.Engine.Simulate(r.Context(), tx.SimulateReq{TxID: des.TxID, RefreshMode: "none"})
+	if err != nil {
+		writeEngineErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"destroy":    des,
+		"simulation": sim,
 	})
 }
 
