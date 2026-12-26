@@ -1,0 +1,1293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>substate — Real-Time Agent Mission Control</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #121826;
+      --surface-2: #182032;
+      --surface-3: #1e2940;
+      --border: #25324a;
+      --border-hi: #354769;
+      --text: #e6edf7;
+      --text-muted: #8b9bb8;
+      --text-dim: #5f7191;
+      --emerald: #10b981;
+      --emerald-bg: rgba(16, 185, 129, 0.14);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.14);
+      --rose: #f43f5e;
+      --rose-bg: rgba(244, 63, 94, 0.15);
+      --cyan: #06b6d4;
+      --cyan-bg: rgba(6, 182, 212, 0.14);
+      --indigo: #818cf8;
+      --indigo-bg: rgba(129, 140, 248, 0.14);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Header */
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 12px 20px;
+      background: rgba(11, 15, 23, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .logo {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      background: linear-gradient(135deg, #06b6d4, #6366f1);
+      display: grid;
+      place-items: center;
+      font-family: var(--mono);
+      font-weight: 800;
+      font-size: 14px;
+      color: #0b0f17;
+      box-shadow: 0 0 16px rgba(6, 182, 212, 0.35);
+    }
+    .brand-title {
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .brand-sub {
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 500;
+    }
+
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .live-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--amber);
+    }
+    .dot.live {
+      background: var(--emerald);
+      box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.6);
+      animation: pulse 2s infinite;
+    }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.65); }
+      70% { box-shadow: 0 0 0 7px rgba(16, 185, 129, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+    }
+
+    .operator-box {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 4px 8px;
+      color: var(--text-muted);
+      font-size: 11px;
+    }
+    .operator-box input {
+      background: transparent;
+      border: none;
+      color: var(--text);
+      font-family: var(--mono);
+      font-size: 12px;
+      width: 130px;
+      outline: none;
+    }
+
+    button {
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 7px;
+      padding: 6px 12px;
+      cursor: pointer;
+      border: 1px solid var(--border-hi);
+      background: var(--surface-2);
+      color: var(--text);
+      transition: all 0.14s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    button:hover { background: var(--surface-3); border-color: #4b618a; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button.btn-emerald { background: var(--emerald-bg); border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
+    button.btn-emerald:hover { background: rgba(16, 185, 129, 0.25); }
+    button.btn-amber { background: var(--amber-bg); border-color: rgba(245, 158, 11, 0.45); color: #fcd34d; }
+    button.btn-amber:hover { background: rgba(245, 158, 11, 0.25); }
+    button.btn-rose { background: var(--rose-bg); border-color: rgba(244, 63, 94, 0.5); color: #fda4af; }
+    button.btn-rose:hover { background: rgba(244, 63, 94, 0.28); }
+    button.btn-cyan { background: var(--cyan-bg); border-color: rgba(6, 182, 212, 0.45); color: #67e8f9; }
+    button.btn-cyan:hover { background: rgba(6, 182, 212, 0.25); }
+    button.btn-sm { padding: 4px 9px; font-size: 11px; border-radius: 6px; }
+    button.btn-freeze-active {
+      background: #be123c;
+      border-color: #fb7185;
+      color: #fff;
+      box-shadow: 0 0 18px rgba(244, 63, 94, 0.45);
+    }
+    button.btn-freeze-active:hover { background: #e11d48; }
+
+    /* Freeze Banner */
+    #freeze-banner {
+      display: none;
+      background: linear-gradient(90deg, rgba(190, 18, 60, 0.92), rgba(159, 18, 57, 0.92));
+      color: #fff;
+      padding: 9px 20px;
+      font-weight: 600;
+      font-size: 12.5px;
+      border-bottom: 1px solid #fb7185;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    #freeze-banner.visible { display: flex; }
+
+    /* Main Container */
+    main {
+      max-width: 1640px;
+      margin: 0 auto;
+      padding: 16px 20px 40px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 10px;
+    }
+    @media (max-width: 1100px) { .kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+    @media (max-width: 640px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi-label {
+      color: var(--text-muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      font-weight: 600;
+    }
+    .kpi-val {
+      margin-top: 4px;
+      font-size: 24px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+    }
+    .kpi-sub {
+      font-size: 11px;
+      color: var(--text-dim);
+      font-weight: 500;
+    }
+    .kpi.alert-amber { border-color: rgba(245, 158, 11, 0.55); background: linear-gradient(180deg, rgba(245, 158, 11, 0.09), var(--surface)); }
+    .kpi.alert-rose { border-color: rgba(244, 63, 94, 0.55); background: linear-gradient(180deg, rgba(244, 63, 94, 0.09), var(--surface)); }
+
+    /* Split Workspace */
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 16px;
+      align-items: start;
+    }
+    @media (max-width: 1120px) {
+      .workspace { grid-template-columns: 1fr; }
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 11px 14px;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .panel-title {
+      font-weight: 700;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .count-chip {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--surface-3);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+    }
+    .count-chip.hot { background: var(--rose-bg); color: #fda4af; border-color: rgba(244, 63, 94, 0.45); }
+    .count-chip.warn { background: var(--amber-bg); color: #fcd34d; border-color: rgba(245, 158, 11, 0.45); }
+
+    /* Filters */
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(18, 24, 38, 0.6);
+      flex-wrap: wrap;
+    }
+    .pill {
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .pill.active {
+      background: var(--cyan-bg);
+      border-color: rgba(6, 182, 212, 0.55);
+      color: #67e8f9;
+    }
+    .search-input {
+      margin-left: auto;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font-size: 12px;
+      min-width: 170px;
+      outline: none;
+    }
+    .search-input:focus { border-color: var(--cyan); }
+
+    /* Live Feed */
+    .feed {
+      max-height: 640px;
+      overflow-y: auto;
+      divide-y: 1px solid var(--border);
+    }
+    .event-row {
+      padding: 10px 14px;
+      border-bottom: 1px solid rgba(37, 50, 74, 0.65);
+      transition: background 0.2s ease;
+    }
+    .event-row:hover { background: rgba(30, 41, 64, 0.45); }
+    .event-row.flash { animation: flashRow 1.6s ease; }
+    @keyframes flashRow {
+      0% { background: rgba(6, 182, 212, 0.25); }
+      100% { background: transparent; }
+    }
+    .event-top {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .ev-time {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .ev-seq {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--text-dim);
+    }
+    .ev-actor {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: #a5b4fc;
+      background: var(--indigo-bg);
+      padding: 1px 6px;
+      border-radius: 4px;
+    }
+    .ev-summary {
+      margin-top: 4px;
+      color: var(--text);
+      word-break: break-word;
+    }
+    .ev-meta {
+      margin-top: 4px;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+    details.ev-details {
+      margin-top: 6px;
+    }
+    details.ev-details summary {
+      cursor: pointer;
+      font-size: 11px;
+      color: var(--cyan);
+      user-select: none;
+    }
+    pre.code-block {
+      margin: 6px 0 0;
+      padding: 9px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      font-family: var(--mono);
+      font-size: 11px;
+      overflow-x: auto;
+      color: #cbd5e1;
+      max-height: 240px;
+    }
+
+    /* Badges */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 5px;
+      font-family: var(--mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+    }
+    .b-info { background: var(--cyan-bg); color: #67e8f9; }
+    .b-success { background: var(--emerald-bg); color: #6ee7b7; }
+    .b-warn { background: var(--amber-bg); color: #fcd34d; }
+    .b-critical { background: var(--rose-bg); color: #fda4af; }
+    .b-muted { background: var(--surface-3); color: var(--text-muted); }
+
+    /* Right Column Stack */
+    .stack {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .card-list {
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    .action-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 11px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .action-card.needs-approval {
+      border-color: rgba(245, 158, 11, 0.55);
+      box-shadow: inset 3px 0 0 var(--amber);
+    }
+    .action-card.irreversible {
+      border-color: rgba(244, 63, 94, 0.55);
+      box-shadow: inset 3px 0 0 var(--rose);
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .mono { font-family: var(--mono); }
+    .digest {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      background: var(--surface);
+      padding: 2px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+    }
+    .diff-box {
+      background: rgba(18, 24, 38, 0.85);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-family: var(--mono);
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .diff-add { color: #6ee7b7; }
+    .diff-del { color: #fda4af; }
+    .diff-chg { color: #fcd34d; }
+    .card-actions {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+    }
+
+    /* Tables */
+    .tabs {
+      display: flex;
+      gap: 4px;
+    }
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--text-muted);
+      padding: 5px 11px;
+      border-radius: 7px;
+      font-size: 12px;
+    }
+    .tab-btn.active {
+      background: var(--surface-3);
+      border-color: var(--border-hi);
+      color: var(--text);
+    }
+    .table-wrap {
+      overflow-x: auto;
+      max-height: 360px;
+      overflow-y: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th {
+      position: sticky;
+      top: 0;
+      background: var(--surface-2);
+      color: var(--text-muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      text-align: left;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    td {
+      padding: 8px 12px;
+      border-bottom: 1px solid rgba(37, 50, 74, 0.55);
+      vertical-align: top;
+    }
+    tr:hover td { background: rgba(30, 41, 64, 0.35); }
+    .empty {
+      padding: 24px 16px;
+      text-align: center;
+      color: var(--text-dim);
+      font-size: 12px;
+    }
+
+    /* Toast */
+    #toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      z-index: 60;
+      max-width: 440px;
+      padding: 11px 15px;
+      border-radius: 9px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-hi);
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+      display: none;
+      font-size: 12.5px;
+    }
+    #toast.show { display: block; }
+    #toast.ok { border-color: rgba(16, 185, 129, 0.65); color: #a7f3d0; }
+    #toast.err { border-color: rgba(244, 63, 94, 0.7); color: #fecdd3; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="logo">S</div>
+      <div>
+        <div class="brand-title">substate <span style="color:var(--cyan);font-weight:600">Mission Control</span></div>
+        <div class="brand-sub">Real-time human oversight for AI infrastructure agents</div>
+      </div>
+    </div>
+    <div class="header-right">
+      <div class="live-pill" id="sse-pill">
+        <span class="dot" id="sse-dot"></span>
+        <span id="sse-status">CONNECTING</span>
+        <span style="color:var(--text-dim)" id="sse-seq">#0</span>
+      </div>
+      <div class="operator-box" title="Recorded as approver/actor on every action you click">
+        <span>Operator</span>
+        <input id="operator-input" type="text" value="human-operator" spellcheck="false" />
+      </div>
+      <button id="refresh-btn" title="Refresh snapshot now">↻ Sync</button>
+      <button id="freeze-btn" class="btn-rose" title="Immediately block all AI agent commits via non-overridable DB policy">⏸ Freeze Agents</button>
+    </div>
+  </header>
+
+  <div id="freeze-banner">
+    <div>🛑 EMERGENCY AGENT FREEZE ACTIVE — All AI agent commits are blocked by non-overridable DB policy <code class="mono">__operator_freeze__</code>. Human rollbacks remain available.</div>
+    <button id="unfreeze-banner-btn" class="btn-sm" style="background:#fff;color:#881337;border-color:#fff;">Resume Agents</button>
+  </div>
+
+  <main>
+    <section class="kpi-grid" id="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Tracked Resources</div>
+        <div class="kpi-val"><span id="k-nodes">0</span><span class="kpi-sub" id="k-nodes-sub">0 clean</span></div>
+      </div>
+      <div class="kpi" id="kpi-approvals">
+        <div class="kpi-label">Pending Approvals</div>
+        <div class="kpi-val"><span id="k-approvals">0</span><span class="kpi-sub">digest-bound</span></div>
+      </div>
+      <div class="kpi" id="kpi-drift">
+        <div class="kpi-label">Open Drift Tickets</div>
+        <div class="kpi-val"><span id="k-drift">0</span><span class="kpi-sub">triage queue</span></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Active CoW Branches</div>
+        <div class="kpi-val"><span id="k-branches">0</span><span class="kpi-sub">open / simulated</span></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Fenced Leases</div>
+        <div class="kpi-val"><span id="k-leases">0</span><span class="kpi-sub" id="k-claims-sub">0 claims</span></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Streamed Events</div>
+        <div class="kpi-val"><span id="k-events">0</span><span class="kpi-sub">sensitive-masked</span></div>
+      </div>
+    </section>
+
+    <section class="workspace">
+      <!-- Left: Live Activity Stream -->
+      <div class="panel">
+        <div class="panel-head">
+          <div class="panel-title">Live Agent Activity Stream <span class="count-chip" id="feed-count">0</span></div>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <button class="btn-sm" id="pause-btn">Pause Feed</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <button class="pill active" data-filter="all">All</button>
+          <button class="pill" data-filter="commit">Commits</button>
+          <button class="pill" data-filter="approval">Approvals</button>
+          <button class="pill" data-filter="drift">Drift</button>
+          <button class="pill" data-filter="policy">Policy</button>
+          <button class="pill" data-filter="error">Warnings / Errors</button>
+          <input id="feed-search" class="search-input" type="search" placeholder="Filter node, agent, tx…" />
+        </div>
+        <div class="feed" id="feed-list">
+          <div class="empty">Waiting for live agent events…</div>
+        </div>
+      </div>
+
+      <!-- Right: Human-in-the-Loop Action Queue -->
+      <div class="stack">
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">Pending Approvals &amp; CoW Branches <span class="count-chip" id="branch-chip">0</span></div>
+          </div>
+          <div class="card-list" id="branches-list">
+            <div class="empty">No active CoW branches.</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">Causal Drift Triage Queue <span class="count-chip" id="drift-chip">0</span></div>
+          </div>
+          <div class="card-list" id="drift-list">
+            <div class="empty">No drift tickets detected.</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <div class="panel-title">Recent Committed Runs (1-Click Rollback) <span class="count-chip" id="runs-chip">0</span></div>
+          </div>
+          <div class="card-list" id="runs-list">
+            <div class="empty">No committed runs yet.</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Bottom Tabbed Graph & Governance Inspector -->
+    <section class="panel">
+      <div class="panel-head">
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="nodes">Resource Graph Inventory</button>
+          <button class="tab-btn" data-tab="governance">Policies, Leases &amp; Claims</button>
+        </div>
+        <input id="node-search" class="search-input" type="search" placeholder="Search resource node_id, type, status…" />
+      </div>
+      <div id="tab-nodes" class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Node ID</th>
+              <th>Type &amp; Provider</th>
+              <th>Status</th>
+              <th>Fence</th>
+              <th>Claims / Annotations</th>
+              <th>State (Sensitive-Masked)</th>
+            </tr>
+          </thead>
+          <tbody id="nodes-tbody">
+            <tr><td colspan="6" class="empty">No tracked resources yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div id="tab-governance" class="table-wrap" style="display:none;padding:12px;">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;" id="gov-grid"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast"></div>
+
+  <script>
+    const state = {
+      snapshot: null,
+      events: [],
+      seenSeq: new Set(),
+      latestSeq: 0,
+      filter: 'all',
+      search: '',
+      nodeSearch: '',
+      paused: false,
+      activeTab: 'nodes',
+      es: null,
+      syncTimer: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    // Operator name persistence
+    const savedOp = localStorage.getItem('substate_operator');
+    if (savedOp) $('operator-input').value = savedOp;
+    $('operator-input').addEventListener('change', (e) => {
+      localStorage.setItem('substate_operator', e.target.value.trim() || 'human-operator');
+    });
+    const operatorName = () => ($('operator-input').value.trim() || 'human-operator');
+
+    function esc(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function fmtTime(sec) {
+      if (!sec) return '—';
+      const d = new Date(sec * 1000);
+      return d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    }
+
+    function shortStr(s, n = 20) {
+      if (!s) return '';
+      return s.length > n ? s.slice(0, n) + '…' : s;
+    }
+
+    let toastTimer = null;
+    function showToast(msg, ok = true) {
+      const el = $('toast');
+      el.textContent = msg;
+      el.className = 'show ' + (ok ? 'ok' : 'err');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.className = ''; }, 4500);
+    }
+
+    async function apiPost(path, body) {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        const msg = data?.error?.message || data?.error || ('HTTP ' + res.status);
+        throw new Error(msg);
+      }
+      return data;
+    }
+
+    async function loadSnapshot() {
+      try {
+        const res = await fetch('/api/snapshot', { cache: 'no-store' });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const snap = await res.json();
+        state.snapshot = snap;
+        if (Array.isArray(snap.events)) {
+          for (const ev of snap.events) {
+            if (!state.seenSeq.has(ev.seq)) {
+              state.seenSeq.add(ev.seq);
+              state.events.push(ev);
+            }
+            if (ev.seq > state.latestSeq) state.latestSeq = ev.seq;
+          }
+          state.events.sort((a, b) => b.seq - a.seq);
+          if (state.events.length > 300) state.events.length = 300;
+        }
+        if (snap.latest_seq > state.latestSeq) state.latestSeq = snap.latest_seq;
+        renderAll();
+      } catch (err) {
+        console.error('snapshot error:', err);
+      }
+    }
+
+    function scheduleSnapshotRefresh() {
+      if (state.syncTimer) return;
+      state.syncTimer = setTimeout(() => {
+        state.syncTimer = null;
+        loadSnapshot();
+      }, 180);
+    }
+
+    function connectSSE() {
+      if (state.es) state.es.close();
+      const url = '/api/events?after_seq=' + encodeURIComponent(state.latestSeq);
+      const es = new EventSource(url);
+      state.es = es;
+
+      es.onopen = () => {
+        $('sse-dot').className = 'dot live';
+        $('sse-status').textContent = 'LIVE';
+      };
+
+      es.onerror = () => {
+        $('sse-dot').className = 'dot';
+        $('sse-status').textContent = 'RECONNECTING';
+      };
+
+      es.addEventListener('audit', (e) => {
+        try {
+          const ev = JSON.parse(e.data);
+          if (ev.seq > state.latestSeq) state.latestSeq = ev.seq;
+          $('sse-seq').textContent = '#' + state.latestSeq;
+          if (!state.seenSeq.has(ev.seq)) {
+            state.seenSeq.add(ev.seq);
+            ev._fresh = true;
+            state.events.unshift(ev);
+            if (state.events.length > 300) state.events.pop();
+            if (!state.paused) renderFeed();
+            $('k-events').textContent = state.events.length;
+            // Refresh graph/queue snapshot whenever state-changing event lands
+            scheduleSnapshotRefresh();
+          }
+        } catch (err) {
+          console.error('SSE parse error:', err);
+        }
+      });
+    }
+
+    function severityClass(sev) {
+      if (sev === 'critical') return 'b-critical';
+      if (sev === 'warn') return 'b-warn';
+      if (sev === 'success') return 'b-success';
+      return 'b-info';
+    }
+
+    function tierClass(tier) {
+      if (tier === 'IRREVERSIBLE') return 'b-critical';
+      if (tier === 'DISRUPTIVE') return 'b-warn';
+      return 'b-success';
+    }
+
+    function matchesFilter(ev) {
+      const k = (ev.kind || '').toLowerCase();
+      if (state.filter === 'commit' && !k.startsWith('tx.commit') && k !== 'tx.rollback' && k !== 'oracle.failed') return false;
+      if (state.filter === 'approval' && k !== 'tx.approval_required' && k !== 'tx.approve' && k !== 'tx.simulate') return false;
+      if (state.filter === 'drift' && !k.startsWith('drift.')) return false;
+      if (state.filter === 'policy' && k !== 'policy.updated' && k !== 'tx.commit.blocked') return false;
+      if (state.filter === 'error' && ev.severity !== 'warn' && ev.severity !== 'critical') return false;
+
+      if (state.search) {
+        const q = state.search.toLowerCase();
+        const hay = [ev.kind, ev.actor, ev.tx_id, ev.run_id, ev.node_id, ev.summary].join(' ').toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    }
+
+    function renderDiffLines(diffs) {
+      if (!Array.isArray(diffs) || diffs.length === 0) return '';
+      return '<div class="diff-box">' + diffs.map(d => {
+        const path = esc(d.path || d.attr || '');
+        const before = JSON.stringify(d.before);
+        const after = JSON.stringify(d.after);
+        const rep = d.requires_replace ? ' <span class="badge b-critical">FORCE-NEW</span>' : '';
+        if (d.before === undefined || d.before === null) {
+          return `<div class="diff-add">+ ${path}: ${esc(after)}${rep}</div>`;
+        }
+        if (d.after === undefined || d.after === null) {
+          return `<div class="diff-del">- ${path}: ${esc(before)}${rep}</div>`;
+        }
+        return `<div class="diff-chg">~ ${path}: ${esc(before)} → ${esc(after)}${rep}</div>`;
+      }).join('') + '</div>';
+    }
+
+    function renderFeed() {
+      const list = $('feed-list');
+      const filtered = state.events.filter(matchesFilter);
+      $('feed-count').textContent = filtered.length;
+      if (filtered.length === 0) {
+        list.innerHTML = '<div class="empty">No events match the current filter.</div>';
+        return;
+      }
+      list.innerHTML = filtered.map(ev => {
+        const freshCls = ev._fresh ? ' flash' : '';
+        ev._fresh = false;
+        const meta = [];
+        if (ev.tx_id) meta.push(`tx=${esc(ev.tx_id)}`);
+        if (ev.run_id) meta.push(`run=${esc(ev.run_id)}`);
+        if (ev.node_id) meta.push(`node=${esc(ev.node_id)}`);
+
+        let detailHTML = '';
+        if (ev.payload && Object.keys(ev.payload).length > 0) {
+          const inlineDiff = Array.isArray(ev.payload.diffs) ? renderDiffLines(ev.payload.diffs) : '';
+          detailHTML = `
+            ${inlineDiff}
+            <details class="ev-details">
+              <summary>Inspect masked payload</summary>
+              <pre class="code-block">${esc(JSON.stringify(ev.payload, null, 2))}</pre>
+            </details>`;
+        }
+
+        return `
+          <div class="event-row${freshCls}">
+            <div class="event-top">
+              <span class="ev-seq">#${ev.seq}</span>
+              <span class="ev-time">${fmtTime(ev.timestamp)}</span>
+              <span class="badge ${severityClass(ev.severity)}">${esc(ev.kind)}</span>
+              ${ev.risk_tier ? `<span class="badge ${tierClass(ev.risk_tier)}">${esc(ev.risk_tier)}</span>` : ''}
+              ${ev.actor ? `<span class="ev-actor">${esc(ev.actor)}</span>` : ''}
+            </div>
+            <div class="ev-summary">${esc(ev.summary)}</div>
+            ${meta.length ? `<div class="ev-meta">${meta.join(' · ')}</div>` : ''}
+            ${detailHTML}
+          </div>`;
+      }).join('');
+    }
+
+    function renderBranches() {
+      const list = $('branches-list');
+      const snap = state.snapshot;
+      if (!snap || !snap.branches || snap.branches.length === 0) {
+        $('branch-chip').textContent = '0';
+        list.innerHTML = '<div class="empty">No CoW branches yet.</div>';
+        return;
+      }
+      const active = snap.branches.filter(b => b.status === 'OPEN' || b.status === 'SIMULATED' || b.status === 'APPROVED');
+      const chip = $('branch-chip');
+      chip.textContent = active.length;
+      chip.className = 'count-chip' + (snap.counts.pending_approvals > 0 ? ' hot' : '');
+
+      if (active.length === 0) {
+        list.innerHTML = '<div class="empty">All branches committed or aborted.</div>';
+        return;
+      }
+
+      list.innerHTML = active.map(b => {
+        const prev = b.plan_preview || {};
+        const reqApp = !!prev.approval_required && b.status === 'SIMULATED';
+        const tier = prev.max_tier || 'REVERSIBLE';
+        const cardCls = tier === 'IRREVERSIBLE' ? ' irreversible' : (reqApp ? ' needs-approval' : '');
+        const actions = Array.isArray(prev.actions) ? prev.actions : [];
+        const diffBlocks = actions.filter(a => a.action !== 'NOOP').map(a => `
+          <div style="margin-top:4px;">
+            <span class="badge ${a.action === 'DELETE' || a.action === 'REPLACE' ? 'b-critical' : 'b-info'}">${esc(a.action)}</span>
+            <span class="mono" style="font-size:11.5px;margin-left:5px;">${esc(a.node_id)}</span>
+            <span style="color:var(--text-dim);font-size:11px;">(${esc(a.type_name)})</span>
+            ${renderDiffLines(a.diffs)}
+          </div>
+        `).join('');
+
+        const reasons = [...(prev.approval_reasons || []), ...(prev.denied_reasons || [])];
+        const reasonHTML = reasons.length > 0
+          ? `<div style="font-size:11.5px;color:#fcd34d;">⚠ ${reasons.map(esc).join(' · ')}</div>`
+          : '';
+
+        const canApprove = b.status === 'SIMULATED' && b.plan_digest;
+        return `
+          <div class="action-card${cardCls}">
+            <div class="card-head">
+              <div>
+                <span class="mono" style="font-weight:700;">${esc(b.tx_id)}</span>
+                <span class="ev-actor" style="margin-left:6px;">${esc(b.agent_id)}</span>
+              </div>
+              <div style="display:flex;gap:5px;align-items:center;">
+                <span class="badge ${tierClass(tier)}">${esc(tier)}</span>
+                <span class="badge ${b.status === 'APPROVED' ? 'b-success' : (reqApp ? 'b-warn' : 'b-info')}">${esc(b.status)}</span>
+              </div>
+            </div>
+            ${b.description ? `<div style="color:var(--text-muted);font-size:12px;">${esc(b.description)}</div>` : ''}
+            ${b.plan_digest ? `<div class="digest" title="${esc(b.plan_digest)}">digest: ${esc(shortStr(b.plan_digest, 30))} · blast radius: ${prev.impact_affected ?? 0}</div>` : ''}
+            ${reasonHTML}
+            ${diffBlocks}
+            <div class="card-actions">
+              ${canApprove ? `<button class="btn-emerald btn-sm" onclick="approveTx('${esc(b.tx_id)}','${esc(b.plan_digest)}')">✓ Approve Exact Digest</button>` : ''}
+              <button class="btn-rose btn-sm" onclick="abortTx('${esc(b.tx_id)}')">✕ Abort Branch</button>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function renderDrift() {
+      const list = $('drift-list');
+      const snap = state.snapshot;
+      if (!snap || !snap.drift_tickets || snap.drift_tickets.length === 0) {
+        $('drift-chip').textContent = '0';
+        list.innerHTML = '<div class="empty">No drift detected.</div>';
+        return;
+      }
+      const openCount = snap.counts.open_drift || 0;
+      const chip = $('drift-chip');
+      chip.textContent = openCount;
+      chip.className = 'count-chip' + (openCount > 0 ? ' warn' : '');
+
+      list.innerHTML = snap.drift_tickets.slice(0, 12).map(t => {
+        const isOpen = t.status === 'OPEN';
+        const causeCls = t.cause === 'SECURITY_REGRESSION' ? 'b-critical' : (t.cause === 'HUMAN_BREAKGLASS' ? 'b-warn' : 'b-info');
+        const stCls = isOpen ? 'b-warn' : 'b-success';
+        return `
+          <div class="action-card ${isOpen ? 'needs-approval' : ''}">
+            <div class="card-head">
+              <span class="mono" style="font-weight:700;">${esc(t.node_id)}</span>
+              <div style="display:flex;gap:5px;">
+                <span class="badge ${causeCls}">${esc(t.cause)}</span>
+                <span class="badge ${stCls}">${esc(t.status)}</span>
+              </div>
+            </div>
+            <div style="font-size:11.5px;color:var(--text-muted);">
+              Actor: <span class="mono">${esc(t.actor_principal || 'unknown')}</span> · Event: <span class="mono">${esc(t.event_name || '—')}</span>
+            </div>
+            ${renderDiffLines(t.diffs)}
+            ${t.resolution_note ? `<div style="font-size:11.5px;color:#6ee7b7;">✓ ${esc(t.resolution_note)}</div>` : ''}
+            ${isOpen ? `
+              <div class="card-actions">
+                <button class="btn-cyan btn-sm" onclick="resolveDrift('${esc(t.ticket_id)}','adopt')">Adopt Live</button>
+                <button class="btn-amber btn-sm" onclick="resolveDrift('${esc(t.ticket_id)}','revert')">Revert to Desired</button>
+                <button class="btn-sm" onclick="resolveDrift('${esc(t.ticket_id)}','dismiss')">Dismiss</button>
+              </div>` : ''}
+          </div>`;
+      }).join('');
+    }
+
+    function renderRuns() {
+      const list = $('runs-list');
+      const snap = state.snapshot;
+      if (!snap || !snap.recent_runs || snap.recent_runs.length === 0) {
+        $('runs-chip').textContent = '0';
+        list.innerHTML = '<div class="empty">No committed runs recorded yet.</div>';
+        return;
+      }
+      $('runs-chip').textContent = snap.recent_runs.length;
+      list.innerHTML = snap.recent_runs.slice(0, 10).map(r => `
+        <div class="action-card">
+          <div class="card-head">
+            <div>
+              <span class="mono" style="font-weight:700;">${esc(r.run_id)}</span>
+              <span class="ev-time" style="margin-left:8px;">${fmtTime(r.created_at)}</span>
+            </div>
+            <button class="btn-amber btn-sm" onclick="rollbackRun('${esc(r.run_id)}')">↶ Rollback</button>
+          </div>
+          <div class="mono" style="font-size:11px;color:var(--text-muted);">
+            tx=${esc(r.tx_id)} · ${r.node_count} node(s): ${esc((r.nodes || []).join(', '))}
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function renderNodes() {
+      const tbody = $('nodes-tbody');
+      const snap = state.snapshot;
+      if (!snap || !snap.nodes || snap.nodes.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" class="empty">No tracked resources in GraphStore.</td></tr>';
+        return;
+      }
+      const q = state.nodeSearch.toLowerCase();
+      const rows = snap.nodes.filter(n => {
+        if (!q) return true;
+        return [n.node_id, n.type_name, n.provider_key, n.status, n.region].join(' ').toLowerCase().includes(q);
+      });
+      if (rows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" class="empty">No matching resources.</td></tr>';
+        return;
+      }
+      const leaseSet = new Set((snap.active_leases || []).map(l => l.node_id));
+      tbody.innerHTML = rows.map(n => {
+        const stCls = n.status === 'CLEAN' ? 'b-success' : (n.status === 'DRIFTED' ? 'b-warn' : 'b-critical');
+        const tags = [];
+        if (leaseSet.has(n.node_id)) tags.push('<span class="badge b-critical">LEASED</span>');
+        if (n.active_claim) tags.push(`<span class="badge b-info">CLAIM: ${esc(n.active_claim.agent_id)}</span>`);
+        for (const a of (n.annotations || [])) {
+          if (a.pinned) tags.push(`<span class="badge b-warn">📌 ${esc(a.key)}=${esc(a.value)}</span>`);
+        }
+        return `
+          <tr>
+            <td class="mono" style="font-weight:600;">${esc(n.node_id)}</td>
+            <td><div class="mono">${esc(n.type_name)}</div><div style="font-size:11px;color:var(--text-dim);">${esc(n.provider_key)} ${n.region ? '· ' + esc(n.region) : ''}</div></td>
+            <td><span class="badge ${stCls}">${esc(n.status)}</span></td>
+            <td class="mono">#${n.fencing_token}</td>
+            <td style="display:flex;gap:4px;flex-wrap:wrap;">${tags.join('') || '<span style="color:var(--text-dim)">—</span>'}</td>
+            <td>
+              <details class="ev-details" style="margin:0;">
+                <summary>View masked config &amp; live state</summary>
+                <pre class="code-block">${esc(JSON.stringify({ desired: n.desired_config, live: n.live_state }, null, 2))}</pre>
+              </details>
+            </td>
+          </tr>`;
+      }).join('');
+    }
+
+    function renderGovernance() {
+      const grid = $('gov-grid');
+      const snap = state.snapshot;
+      if (!snap) return;
+      const policiesHTML = (snap.policies || []).length === 0
+        ? '<div class="empty">No agent policies configured.</div>'
+        : snap.policies.map(p => `
+            <div class="action-card" style="margin-bottom:8px;">
+              <div class="card-head">
+                <span class="mono" style="font-weight:700;">${esc(p.policy_id)}</span>
+                <span class="badge ${p.enabled ? (p.policy_id === '__operator_freeze__' ? 'b-critical' : 'b-success') : 'b-muted'}">${p.enabled ? 'ENABLED' : 'DISABLED'}</span>
+              </div>
+              <div class="mono" style="font-size:11px;color:var(--text-muted);">
+                pattern=${esc(p.agent_pattern)} · deny=${esc(JSON.stringify(p.deny_tiers || []))} · approval=${esc(JSON.stringify(p.require_approval_tiers || []))} · max_auto=${esc(p.max_reversibility_auto || '—')}
+              </div>
+            </div>`).join('');
+
+      const leasesHTML = (snap.active_leases || []).length === 0
+        ? '<div class="empty">No active fenced leases.</div>'
+        : snap.active_leases.map(l => `
+            <div class="action-card" style="margin-bottom:8px;">
+              <div class="mono"><b>${esc(l.node_id)}</b> · token #${l.fencing_token}</div>
+              <div class="mono" style="font-size:11px;color:var(--text-muted);">holder=${esc(l.holder_id)} · run=${esc(l.run_id)} · expires ${fmtTime(l.expires_at)}</div>
+            </div>`).join('');
+
+      const claimsHTML = (snap.active_claims || []).length === 0
+        ? '<div class="empty">No active advisory claims.</div>'
+        : snap.active_claims.map(c => `
+            <div class="action-card" style="margin-bottom:8px;">
+              <div class="mono"><b>${esc(c.node_id)}</b> · agent=${esc(c.agent_id)}</div>
+              <div class="mono" style="font-size:11px;color:var(--text-muted);">tx=${esc(c.tx_id || '—')} · intent=${esc(c.intent || '—')} · expires ${fmtTime(c.expires_at)}</div>
+            </div>`).join('');
+
+      grid.innerHTML = `
+        <div><h4 style="margin:0 0 8px;color:var(--text-muted);text-transform:uppercase;font-size:11px;">Non-Overridable Agent Policies</h4>${policiesHTML}</div>
+        <div><h4 style="margin:0 0 8px;color:var(--text-muted);text-transform:uppercase;font-size:11px;">Active Fenced Subgraph Leases</h4>${leasesHTML}</div>
+        <div><h4 style="margin:0 0 8px;color:var(--text-muted);text-transform:uppercase;font-size:11px;">Active Advisory Claims</h4>${claimsHTML}</div>
+      `;
+    }
+
+    function renderAll() {
+      const snap = state.snapshot;
+      if (!snap) return;
+      const c = snap.counts || {};
+      $('k-nodes').textContent = c.nodes_total ?? 0;
+      $('k-nodes-sub').textContent = `${c.nodes_clean ?? 0} clean · ${c.nodes_drifted ?? 0} drifted`;
+      $('k-approvals').textContent = c.pending_approvals ?? 0;
+      $('k-drift').textContent = c.open_drift ?? 0;
+      $('k-branches').textContent = c.active_branches ?? 0;
+      $('k-leases').textContent = c.active_leases ?? 0;
+      $('k-claims-sub').textContent = `${c.active_claims ?? 0} claims`;
+      $('k-events').textContent = state.events.length;
+      $('sse-seq').textContent = '#' + state.latestSeq;
+
+      $('kpi-approvals').className = 'kpi' + ((c.pending_approvals ?? 0) > 0 ? ' alert-rose' : '');
+      $('kpi-drift').className = 'kpi' + ((c.open_drift ?? 0) > 0 ? ' alert-amber' : '');
+
+      const freezeBtn = $('freeze-btn');
+      const banner = $('freeze-banner');
+      if (snap.frozen) {
+        freezeBtn.textContent = '🛑 AGENTS FROZEN — Unfreeze';
+        freezeBtn.className = 'btn-freeze-active';
+        banner.classList.add('visible');
+      } else {
+        freezeBtn.textContent = '⏸ Freeze Agents';
+        freezeBtn.className = 'btn-rose';
+        banner.classList.remove('visible');
+      }
+
+      if (!state.paused) renderFeed();
+      renderBranches();
+      renderDrift();
+      renderRuns();
+      renderNodes();
+      renderGovernance();
+    }
+
+    // Operator Control Actions
+    window.approveTx = async (txId, planDigest) => {
+      const reason = prompt(`Approve exact plan digest for ${txId}?\nDigest: ${planDigest}\nOptional reason:`, 'verified in Mission Control');
+      if (reason === null) return;
+      try {
+        await apiPost('/api/tx/approve', { tx_id: txId, plan_digest: planDigest, approver: operatorName(), reason });
+        showToast(`Approved ${txId} (${shortStr(planDigest, 18)})`, true);
+        await loadSnapshot();
+      } catch (err) {
+        showToast('Approve failed: ' + err.message, false);
+      }
+    };
+
+    window.abortTx = async (txId) => {
+      if (!confirm(`Abort CoW branch ${txId}?`)) return;
+      try {
+        await apiPost('/api/tx/abort', { tx_id: txId, actor: operatorName() });
+        showToast(`Aborted branch ${txId}`, true);
+        await loadSnapshot();
+      } catch (err) {
+        showToast('Abort failed: ' + err.message, false);
+      }
+    };
+
+    window.resolveDrift = async (ticketId, choice) => {
+      const reason = prompt(`Resolve drift ticket ${ticketId} with action "${choice.toUpperCase()}"?\nOptional reason:`, 'triaged in Mission Control');
+      if (reason === null) return;
+      try {
+        await apiPost('/api/drift/resolve', { ticket_id: ticketId, choice, actor: operatorName(), reason });
+        showToast(`Drift ticket ${ticketId} resolved via ${choice.toUpperCase()}`, true);
+        await loadSnapshot();
+      } catch (err) {
+        showToast('Drift resolve failed: ' + err.message, false);
+      }
+    };
+
+    window.rollbackRun = async (runId) => {
+      if (!confirm(`Roll back committed run ${runId} to its pre-commit fenced snapshot?`)) return;
+      try {
+        await apiPost('/api/tx/rollback', { run_id: runId, actor: operatorName(), force: false });
+        showToast(`Rolled back run ${runId}`, true);
+        await loadSnapshot();
+      } catch (err) {
+        showToast('Rollback failed: ' + err.message, false);
+      }
+    };
+
+    async function toggleFreeze(targetFrozen) {
+      try {
+        await apiPost('/api/policy/freeze', { frozen: targetFrozen, actor: operatorName() });
+        showToast(targetFrozen ? 'EMERGENCY FREEZE ENABLED — all agent commits blocked' : 'Agent freeze lifted — normal policies restored', true);
+        await loadSnapshot();
+      } catch (err) {
+        showToast('Freeze toggle failed: ' + err.message, false);
+      }
+    }
+
+    $('freeze-btn').addEventListener('click', () => {
+      const currentlyFrozen = !!(state.snapshot && state.snapshot.frozen);
+      if (!currentlyFrozen && !confirm('Freeze ALL AI agent commits immediately?')) return;
+      toggleFreeze(!currentlyFrozen);
+    });
+    $('unfreeze-banner-btn').addEventListener('click', () => toggleFreeze(false));
+    $('refresh-btn').addEventListener('click', () => loadSnapshot());
+
+    $('pause-btn').addEventListener('click', () => {
+      state.paused = !state.paused;
+      $('pause-btn').textContent = state.paused ? '▶ Resume Feed' : 'Pause Feed';
+      if (!state.paused) renderFeed();
+    });
+
+    document.querySelectorAll('.pill[data-filter]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.pill[data-filter]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.filter = btn.dataset.filter;
+        renderFeed();
+      });
+    });
+
+    $('feed-search').addEventListener('input', (e) => {
+      state.search = e.target.value.trim();
+      renderFeed();
+    });
+
+    $('node-search').addEventListener('input', (e) => {
+      state.nodeSearch = e.target.value.trim();
+      renderNodes();
+    });
+
+    document.querySelectorAll('.tab-btn[data-tab]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn[data-tab]').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        state.activeTab = btn.dataset.tab;
+        $('tab-nodes').style.display = state.activeTab === 'nodes' ? 'block' : 'none';
+        $('tab-governance').style.display = state.activeTab === 'governance' ? 'block' : 'none';
+      });
+    });
+
+    // Boot
+    (async () => {
+      await loadSnapshot();
+      connectSSE();
+      // Gentle background sync every 10s for lease/claim expirations
+      setInterval(loadSnapshot, 10000);
+    })();
+  </script>
+</body>
+</html>

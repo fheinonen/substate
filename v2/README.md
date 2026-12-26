@@ -143,7 +143,25 @@ All numbers below are **directly measured** head-to-head on identical workflows 
 ./bin/substate --db prod.db drift resolve --ticket <ticket_id> --choice adopt --actor sre-agent --reason "INC-991"
 ```
 
-### 3. Onboard Legacy Terraform/OpenTofu Repos & Scale to PostgreSQL
+### 3. Real-Time Human Oversight (`substate ui` & `substate watch`)
+
+Watch every agent patch, simulation diff, approval gate, commit node, oracle probe, and drift event in real time—with zero external message broker (backed by the append-only sensitive-masked `audit_events` log in SQLite/PostgreSQL + instant in-process SSE):
+
+```bash
+# Launch the embedded Mission Control web dashboard (SSE stream, 1-click Approve/Abort,
+# Drift Adopt/Revert/Dismiss, 1-click Rollback, and Emergency Freeze Agents kill-switch)
+./bin/substate --db prod.db ui --addr 127.0.0.1:8080
+
+# Or serve Mission Control right alongside the warm MCP server in the same process:
+./bin/substate --db prod.db --provider-mode grpc --provider-bin aws=/path/to/terraform-provider-aws \
+  mcp --ui-addr 127.0.0.1:8080
+
+# Or stream live sensitive-masked agent activity directly in a terminal / tmux pane:
+./bin/substate --db prod.db watch            # compact human-readable stream
+./bin/substate --db prod.db watch --json     # NDJSON stream for piping to jq/SIEM
+```
+
+### 4. Onboard Legacy Terraform/OpenTofu Repos & Scale to PostgreSQL
 
 ```bash
 # Import any complex Terraform/OpenTofu repo (nested modules, for_each, count, stdlib) losslessly
@@ -154,7 +172,7 @@ tofu show -json tfplan > plan.json
 ./bin/substate --db prod.db hcl export --out main.tf
 
 # Point the same binary at shared PostgreSQL (native pgx/v5 pooling + TLS) for multi-agent control planes
-./bin/substate --db "postgres://user:pass@host:5432/substate?sslmode=verify-full" mcp
+./bin/substate --db "postgres://user:pass@host:5432/substate?sslmode=verify-full" mcp --ui-addr 127.0.0.1:8080
 ```
 
 ---
@@ -163,7 +181,7 @@ tofu show -json tfplan > plan.json
 
 ```bash
 cd v2
-go test -race -count=1 ./...                                                                  # Full unit, store, projection, MCP & gRPC -race suite (~8s, $0)
+go test -race -count=1 ./...                                                                  # Full unit, store, projection, MCP, UI/SSE & gRPC -race suite (~8s, $0)
 SUBSTATE_LIVE_EMU_TEST=1 go test -v -run TestLivePracticeRealTerraformProviderAWS ./internal/tx/...   # 9 core theories live on real hashicorp/aws v6.75.0 ($0)
 SUBSTATE_LIVE_EMU_TEST=1 go test -v -run TestLiveAgenticPrimitivesRealAWS ./internal/drift/...        # Blueprints, patch_where, rebase, drift & tfjson live ($0)
 ```
@@ -174,11 +192,12 @@ SUBSTATE_LIVE_EMU_TEST=1 go test -v -run TestLiveAgenticPrimitivesRealAWS ./inte
 
 | Package | Responsibility |
 |---|---|
-| [`cmd/substate`](cmd/substate/main.go) | Unified single-binary CLI & stdio MCP entrypoint |
+| [`cmd/substate`](cmd/substate/main.go) | Unified single-binary CLI, stdio MCP server, `ui` server, and live `watch` stream |
+| [`internal/ui`](internal/ui/server.go) | Embedded real-time Mission Control web dashboard ([`index.html`](internal/ui/index.html)), SSE event stream (`/api/events`), digest-bound approvals, drift triage, rollback, and emergency agent freeze |
 | [`internal/mcp`](internal/mcp/server.go) | Native JSON-RPC 2.0 MCP server exposing all 30 typed agentic tools over one warm engine |
-| [`internal/tx`](internal/tx/engine.go) | CoW transaction engine (`Begin`, `Patch`, `PatchWhere`, `Rebase`, `Simulate`, `Approve`, `Commit`, `Abort`, `Rollback`) & sensitive-masked diffing ([`diff.go`](internal/tx/diff.go)) |
+| [`internal/tx`](internal/tx/engine.go) | CoW transaction engine (`Begin`, `Patch`, `PatchWhere`, `Rebase`, `Simulate`, `Approve`, `Commit`, `Abort`, `Rollback`), sensitive-masked diffing ([`diff.go`](internal/tx/diff.go)), and live event pub/sub ([`events.go`](internal/tx/events.go)) |
 | [`internal/provider`](internal/provider/grpc_pool.go) | Direct in-process Terraform Protocol v5/v6 gRPC pool, full block/NestedType `cty` codec ([`codec.go`](internal/provider/codec.go)), and deterministic `MemoryManager` |
-| [`internal/store`](internal/store/store.go) | Dual SQLite ([`sqlite.go`](internal/store/sqlite.go)) & PostgreSQL ([`postgres.go`](internal/store/postgres.go)) `GraphStore` (leases, fencing, WAL, Stripe idempotency, CoW branches, claims, annotations, policies, approvals, snapshots, drift tickets, blueprints) |
+| [`internal/store`](internal/store/store.go) | Dual SQLite ([`sqlite.go`](internal/store/sqlite.go)) & PostgreSQL ([`postgres.go`](internal/store/postgres.go)) `GraphStore` (leases, fencing, WAL, Stripe idempotency, CoW branches, claims, annotations, policies, approvals, snapshots, drift tickets, blueprints, `audit_events`) |
 | [`internal/drift`](internal/drift/triage.go) | Causal Drift Triage engine (`SELF_ECHO`, `AWS_MANAGED`, `HUMAN_BREAKGLASS`, `SECURITY_REGRESSION`), dual REVERT/ADOPT CoW proposals, and closed-loop security auto-remediation |
 | [`internal/blueprint`](internal/blueprint/blueprint.go) | Versioned Typed Graph Blueprints (`private-vpc@v1/v2`, `secure-ssm-service@v1`, custom DB specs) & fleet `Upgrade` |
 | [`internal/projection`](internal/projection/hcl_import.go) | Bidirectional HCL2 import/export (with secret parameterization) & evaluated `terraform`/`tofu show -json` bridge ([`tfjson_import.go`](internal/projection/tfjson_import.go)) |

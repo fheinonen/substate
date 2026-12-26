@@ -253,6 +253,32 @@ func IngestEvent(ctx context.Context, eng *tx.Engine, req IngestReq) (*IngestRes
 		if err := eng.Store.UpsertDriftTicket(ctx, ticket); err != nil {
 			return nil, err
 		}
+		evKind := "drift.detected"
+		evSev := "warn"
+		evSummary := fmt.Sprintf("%s drift on %s (%s by %s) — revert/adopt proposals ready", cause, nid, eventName, actor)
+		if ticket.Status == store.DriftTicketAutoRemediated {
+			evKind = "drift.auto_remediated"
+			evSev = "success"
+			evSummary = fmt.Sprintf("auto-remediated %s on %s (run %s, caused by %s)", cause, nid, ticket.AutoRunID, actor)
+		}
+		eng.EmitEvent(ctx, store.AuditEvent{
+			Kind:     evKind,
+			Severity: evSev,
+			Actor:    actor,
+			NodeID:   nid,
+			RunID:    ticket.AutoRunID,
+			Summary:  evSummary,
+			Payload: map[string]any{
+				"ticket_id":       ticket.TicketID,
+				"cause":           string(ticket.Cause),
+				"status":          string(ticket.Status),
+				"event_name":      ticket.EventName,
+				"revert_tx_id":    ticket.RevertTxID,
+				"adopt_tx_id":     ticket.AdoptTxID,
+				"diffs":           diffs,
+				"resolution_note": ticket.ResolutionNote,
+			},
+		})
 		res.Tickets = append(res.Tickets, ticket)
 	}
 
@@ -316,6 +342,16 @@ func ResolveTicket(ctx context.Context, eng *tx.Engine, req ResolveReq) (*Resolv
 		if err := eng.Store.UpsertDriftTicket(ctx, ticket); err != nil {
 			return nil, err
 		}
+		eng.EmitEvent(ctx, store.AuditEvent{
+			Kind:     "drift.resolved",
+			Severity: "success",
+			Actor:    actor,
+			NodeID:   ticket.NodeID,
+			RunID:    cRes.RunID,
+			TxID:     ticket.RevertTxID,
+			Summary:  fmt.Sprintf("resolved drift %s on %s via REVERT (run %s): %s", ticket.TicketID, ticket.NodeID, cRes.RunID, req.Reason),
+			Payload:  map[string]any{"ticket_id": ticket.TicketID, "choice": "revert", "status": string(ticket.Status), "reason": req.Reason},
+		})
 		return &ResolveResult{Ticket: ticket, Commit: cRes}, nil
 
 	case "adopt":
@@ -360,6 +396,16 @@ func ResolveTicket(ctx context.Context, eng *tx.Engine, req ResolveReq) (*Resolv
 		if err := eng.Store.UpsertDriftTicket(ctx, ticket); err != nil {
 			return nil, err
 		}
+		eng.EmitEvent(ctx, store.AuditEvent{
+			Kind:     "drift.resolved",
+			Severity: "success",
+			Actor:    actor,
+			NodeID:   ticket.NodeID,
+			RunID:    cRes.RunID,
+			TxID:     ticket.AdoptTxID,
+			Summary:  fmt.Sprintf("resolved drift %s on %s via ADOPT (from %s): %s", ticket.TicketID, ticket.NodeID, ticket.ActorPrincipal, req.Reason),
+			Payload:  map[string]any{"ticket_id": ticket.TicketID, "choice": "adopt", "status": string(ticket.Status), "reason": req.Reason},
+		})
 		return &ResolveResult{Ticket: ticket, Commit: cRes}, nil
 
 	case "dismiss":
@@ -375,6 +421,14 @@ func ResolveTicket(ctx context.Context, eng *tx.Engine, req ResolveReq) (*Resolv
 		if err := eng.Store.UpsertDriftTicket(ctx, ticket); err != nil {
 			return nil, err
 		}
+		eng.EmitEvent(ctx, store.AuditEvent{
+			Kind:     "drift.resolved",
+			Severity: "info",
+			Actor:    actor,
+			NodeID:   ticket.NodeID,
+			Summary:  fmt.Sprintf("dismissed drift %s on %s: %s", ticket.TicketID, ticket.NodeID, req.Reason),
+			Payload:  map[string]any{"ticket_id": ticket.TicketID, "choice": "dismiss", "status": string(ticket.Status), "reason": req.Reason},
+		})
 		return &ResolveResult{Ticket: ticket}, nil
 
 	default:

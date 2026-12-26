@@ -222,6 +222,22 @@ CREATE TABLE IF NOT EXISTS blueprints (
 	updated_at BIGINT NOT NULL,
 	PRIMARY KEY (blueprint_id, version)
 );
+
+CREATE TABLE IF NOT EXISTS audit_events (
+	seq BIGSERIAL PRIMARY KEY,
+	event_id TEXT NOT NULL,
+	ts BIGINT NOT NULL,
+	kind TEXT NOT NULL,
+	severity TEXT NOT NULL DEFAULT 'info',
+	actor TEXT NOT NULL DEFAULT '',
+	tx_id TEXT NOT NULL DEFAULT '',
+	run_id TEXT NOT NULL DEFAULT '',
+	node_id TEXT NOT NULL DEFAULT '',
+	risk_tier TEXT NOT NULL DEFAULT '',
+	summary TEXT NOT NULL DEFAULT '',
+	payload_json TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events(ts DESC);
 `
 
 // PostgresStore implements Store backed by pgx/v5 connection pooling (with native TLS support).
@@ -1420,6 +1436,81 @@ func (s *PostgresStore) ListBlueprints(ctx context.Context) ([]BlueprintRecord, 
 			return nil, err
 		}
 		out = append(out, bp)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) AppendAuditEvent(ctx context.Context, ev *AuditEvent) error {
+	payloadRaw, err := marshalJSONNullable(ev.Payload)
+	if err != nil {
+		return err
+	}
+	sev := ev.Severity
+	if sev == "" {
+		sev = "info"
+	}
+	return s.pool.QueryRow(ctx, `
+INSERT INTO audit_events (event_id, ts, kind, severity, actor, tx_id, run_id, node_id, risk_tier, summary, payload_json)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING seq
+`, ev.EventID, ev.Timestamp, ev.Kind, sev, ev.Actor, ev.TxID, ev.RunID, ev.NodeID, ev.RiskTier, ev.Summary, payloadRaw).Scan(&ev.Seq)
+}
+
+func (s *PostgresStore) ListAuditEventsSince(ctx context.Context, afterSeq int64, limit int) ([]AuditEvent, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.pool.Query(ctx, `
+SELECT seq, event_id, ts, kind, severity, actor, tx_id, run_id, node_id, risk_tier, summary, payload_json
+FROM audit_events
+WHERE seq > $1
+ORDER BY seq ASC
+LIMIT $2
+`, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditEvent
+	for rows.Next() {
+		var ev AuditEvent
+		var payloadRaw string
+		if err := rows.Scan(&ev.Seq, &ev.EventID, &ev.Timestamp, &ev.Kind, &ev.Severity, &ev.Actor, &ev.TxID, &ev.RunID, &ev.NodeID, &ev.RiskTier, &ev.Summary, &payloadRaw); err != nil {
+			return nil, err
+		}
+		if ev.Payload, err = unmarshalMapNullable(payloadRaw); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *PostgresStore) ListRecentRuns(ctx context.Context, limit int) ([]RunSummary, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	rows, err := s.pool.Query(ctx, `
+SELECT run_id, MAX(tx_id), COUNT(*)::int, STRING_AGG(node_id, ',' ORDER BY node_id), MAX(created_at)
+FROM run_snapshots
+GROUP BY run_id
+ORDER BY MAX(created_at) DESC, run_id DESC
+LIMIT $1
+`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RunSummary
+	for rows.Next() {
+		var rs RunSummary
+		var nodesCSV string
+		if err := rows.Scan(&rs.RunID, &rs.TxID, &rs.NodeCount, &nodesCSV, &rs.CreatedAt); err != nil {
+			return nil, err
+		}
+		if nodesCSV != "" {
+			rs.Nodes = strings.Split(nodesCSV, ",")
+		}
+		out = append(out, rs)
 	}
 	return out, rows.Err()
 }

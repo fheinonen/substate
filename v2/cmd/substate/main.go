@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/fheinonen/substate/v2/internal/blueprint"
 	"github.com/fheinonen/substate/v2/internal/drift"
@@ -18,6 +20,7 @@ import (
 	"github.com/fheinonen/substate/v2/internal/provider"
 	"github.com/fheinonen/substate/v2/internal/store"
 	"github.com/fheinonen/substate/v2/internal/tx"
+	"github.com/fheinonen/substate/v2/internal/ui"
 )
 
 type multiFlag []string
@@ -86,11 +89,40 @@ func main() {
 
 	switch args[0] {
 	case "mcp":
+		fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+		uiAddr := fs.String("ui-addr", "", "Optional Mission Control HTTP address to serve alongside MCP (e.g. 127.0.0.1:8080)")
+		_ = fs.Parse(args[1:])
+		if *uiAddr != "" {
+			uiSrv := &http.Server{
+				Addr:              *uiAddr,
+				Handler:           ui.NewServer(eng).Handler(),
+				ReadHeaderTimeout: 10 * time.Second,
+			}
+			go func() {
+				fmt.Fprintf(os.Stderr, "substate mission control listening on http://%s\n", *uiAddr)
+				if err := uiSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+					fmt.Fprintf(os.Stderr, "mission control server error: %v\n", err)
+				}
+			}()
+			defer func() {
+				shCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				_ = uiSrv.Shutdown(shCtx)
+			}()
+		}
 		srv := mcp.NewServer(eng)
 		if err := srv.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintf(os.Stderr, "mcp server error: %v\n", err)
 			os.Exit(1)
 		}
+		return
+
+	case "ui":
+		handleUI(ctx, eng, args[1:])
+		return
+
+	case "watch":
+		handleWatch(ctx, eng, args[1:])
 		return
 
 	case "locks":
@@ -528,6 +560,106 @@ func splitCSV(s string) []string {
 	return out
 }
 
+func handleUI(ctx context.Context, eng *tx.Engine, args []string) {
+	fs := flag.NewFlagSet("ui", flag.ExitOnError)
+	addr := fs.String("addr", "127.0.0.1:8080", "HTTP bind address for Mission Control UI")
+	pollMs := fs.Int("poll-ms", 250, "Cross-process audit log tail interval in milliseconds")
+	_ = fs.Parse(args)
+
+	uiSrv := ui.NewServer(eng)
+	if *pollMs > 0 {
+		uiSrv.PollInterval = time.Duration(*pollMs) * time.Millisecond
+	}
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           uiSrv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shCtx)
+	}()
+
+	fmt.Fprintf(os.Stderr, "substate Mission Control listening on http://%s (Ctrl+C to stop)\n", *addr)
+	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		emitAndExit(nil, err)
+	}
+}
+
+func handleWatch(ctx context.Context, eng *tx.Engine, args []string) {
+	fs := flag.NewFlagSet("watch", flag.ExitOnError)
+	afterSeq := fs.Int64("after-seq", 0, "Start streaming events strictly after this sequence number")
+	asJSON := fs.Bool("json", false, "Emit NDJSON event objects instead of human-readable lines")
+	intervalMs := fs.Int("interval-ms", 250, "Polling interval in milliseconds")
+	once := fs.Bool("once", false, "Print currently available events and exit")
+	_ = fs.Parse(args)
+
+	lastSeq := *afterSeq
+	printEvent := func(ev store.AuditEvent) {
+		if *asJSON {
+			b, _ := json.Marshal(ev)
+			fmt.Println(string(b))
+			return
+		}
+		ts := time.Unix(ev.Timestamp, 0).Format("15:04:05")
+		actor := ev.Actor
+		if actor == "" {
+			actor = "-"
+		}
+		tier := ""
+		if ev.RiskTier != "" {
+			tier = " [" + ev.RiskTier + "]"
+		}
+		fmt.Printf("#%-5d %s %-20s %-18s%s %s\n", ev.Seq, ts, ev.Kind, actor, tier, ev.Summary)
+	}
+
+	drain := func() error {
+		for {
+			evs, err := eng.Store.ListAuditEventsSince(ctx, lastSeq, 100)
+			if err != nil {
+				return err
+			}
+			for _, ev := range evs {
+				if ev.Seq <= lastSeq {
+					continue
+				}
+				printEvent(ev)
+				lastSeq = ev.Seq
+			}
+			if len(evs) < 100 {
+				return nil
+			}
+		}
+	}
+
+	if err := drain(); err != nil {
+		emitAndExit(nil, err)
+	}
+	if *once {
+		return
+	}
+
+	interval := time.Duration(*intervalMs) * time.Millisecond
+	if interval <= 0 {
+		interval = 250 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := drain(); err != nil {
+				fmt.Fprintf(os.Stderr, "watch error: %v\n", err)
+			}
+		}
+	}
+}
+
 func printUsage() {
 	fmt.Print(`substate v2 — Agent-Native Transactional Infrastructure Graph Engine
 
@@ -535,7 +667,9 @@ Usage:
   substate [--db <dsn>] [--provider-mode memory|grpc] [--provider-bin key=/path] [--provider-config key={...}] <command> ...
 
 Commands:
-  mcp                                       Run native stdio JSON-RPC 2.0 MCP server (30 tools)
+  mcp        [--ui-addr 127.0.0.1:8080]     Run native stdio JSON-RPC 2.0 MCP server (30 tools)
+  ui         [--addr 127.0.0.1:8080]        Launch real-time Mission Control web UI (SSE + approvals + freeze)
+  watch      [--after-seq 0] [--json]       Stream live sensitive-masked agent activity in the terminal
   schema     list|describe|validate         Introspect & validate against live provider schemas
   graph      query|neighbors|impact|annotate  Query bounded subgraphs, blast radius, and memory
   claim      acquire|release|list           Pre-edit advisory subgraph claims for multi-agent sync

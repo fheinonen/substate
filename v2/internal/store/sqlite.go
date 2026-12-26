@@ -224,6 +224,22 @@ CREATE TABLE IF NOT EXISTS blueprints (
 	updated_at INTEGER NOT NULL,
 	PRIMARY KEY (blueprint_id, version)
 );
+
+CREATE TABLE IF NOT EXISTS audit_events (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	event_id TEXT NOT NULL,
+	ts INTEGER NOT NULL,
+	kind TEXT NOT NULL,
+	severity TEXT NOT NULL DEFAULT 'info',
+	actor TEXT NOT NULL DEFAULT '',
+	tx_id TEXT NOT NULL DEFAULT '',
+	run_id TEXT NOT NULL DEFAULT '',
+	node_id TEXT NOT NULL DEFAULT '',
+	risk_tier TEXT NOT NULL DEFAULT '',
+	summary TEXT NOT NULL DEFAULT '',
+	payload_json TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_events_ts ON audit_events(ts DESC);
 `
 
 // SQLiteStore implements Store backed by pure-Go SQLite (modernc.org/sqlite).
@@ -1523,6 +1539,87 @@ func (s *SQLiteStore) ListBlueprints(ctx context.Context) ([]BlueprintRecord, er
 			return nil, err
 		}
 		out = append(out, bp)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) AppendAuditEvent(ctx context.Context, ev *AuditEvent) error {
+	payloadRaw, err := marshalJSONNullable(ev.Payload)
+	if err != nil {
+		return err
+	}
+	sev := ev.Severity
+	if sev == "" {
+		sev = "info"
+	}
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO audit_events (event_id, ts, kind, severity, actor, tx_id, run_id, node_id, risk_tier, summary, payload_json)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`, ev.EventID, ev.Timestamp, ev.Kind, sev, ev.Actor, ev.TxID, ev.RunID, ev.NodeID, ev.RiskTier, ev.Summary, payloadRaw)
+	if err != nil {
+		return err
+	}
+	ev.Seq, _ = res.LastInsertId()
+	return nil
+}
+
+func (s *SQLiteStore) ListAuditEventsSince(ctx context.Context, afterSeq int64, limit int) ([]AuditEvent, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT seq, event_id, ts, kind, severity, actor, tx_id, run_id, node_id, risk_tier, summary, payload_json
+FROM audit_events
+WHERE seq > ?
+ORDER BY seq ASC
+LIMIT ?
+`, afterSeq, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AuditEvent
+	for rows.Next() {
+		var ev AuditEvent
+		var payloadRaw string
+		if err := rows.Scan(&ev.Seq, &ev.EventID, &ev.Timestamp, &ev.Kind, &ev.Severity, &ev.Actor, &ev.TxID, &ev.RunID, &ev.NodeID, &ev.RiskTier, &ev.Summary, &payloadRaw); err != nil {
+			return nil, err
+		}
+		if ev.Payload, err = unmarshalMapNullable(payloadRaw); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) ListRecentRuns(ctx context.Context, limit int) ([]RunSummary, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	rows, err := s.db.QueryContext(ctx, `
+SELECT run_id, MAX(tx_id), COUNT(*), GROUP_CONCAT(node_id, ','), MAX(created_at)
+FROM run_snapshots
+GROUP BY run_id
+ORDER BY MAX(created_at) DESC, run_id DESC
+LIMIT ?
+`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RunSummary
+	for rows.Next() {
+		var rs RunSummary
+		var nodesCSV string
+		if err := rows.Scan(&rs.RunID, &rs.TxID, &rs.NodeCount, &nodesCSV, &rs.CreatedAt); err != nil {
+			return nil, err
+		}
+		if nodesCSV != "" {
+			rs.Nodes = strings.Split(nodesCSV, ",")
+			sort.Strings(rs.Nodes)
+		}
+		out = append(out, rs)
 	}
 	return out, rows.Err()
 }

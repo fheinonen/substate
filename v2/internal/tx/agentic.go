@@ -304,6 +304,13 @@ func (e *Engine) Rebase(ctx context.Context, req RebaseReq) (*RebaseResult, erro
 		return nil, err
 	}
 	sort.Strings(commuted)
+	e.EmitEvent(ctx, store.AuditEvent{
+		Kind:    "tx.rebase",
+		Actor:   branch.AgentID,
+		TxID:    req.TxID,
+		Summary: fmt.Sprintf("rebased %s from token %d -> %d (%d commuted node(s), digest %s)", req.TxID, oldBase, curMaxTok, len(commuted), shortDigest(sim.PlanDigest)),
+		Payload: map[string]any{"old_base_token": oldBase, "new_base_token": curMaxTok, "commuted_nodes": commuted, "plan_digest": sim.PlanDigest},
+	})
 	return &RebaseResult{
 		TxID:          req.TxID,
 		Rebased:       true,

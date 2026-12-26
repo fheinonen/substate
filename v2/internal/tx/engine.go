@@ -35,6 +35,9 @@ type Engine struct {
 	EventOnlyMaxAgeSec      int64
 	ObserverHeartbeatTTLSec int64
 	DefaultBranchTTLSec     int64
+
+	eventsMu    sync.Mutex
+	subscribers map[chan store.AuditEvent]struct{}
 }
 
 func NewEngine(s store.Store, pm provider.Manager) *Engine {
@@ -270,6 +273,13 @@ func (e *Engine) ClaimSubgraph(ctx context.Context, req ClaimReq) ([]store.Subgr
 			map[string]any{"conflicts": conflicts},
 		), maxRetry)
 	}
+	e.EmitEvent(ctx, store.AuditEvent{
+		Kind:    "claim.acquire",
+		Actor:   req.AgentID,
+		TxID:    req.TxID,
+		Summary: fmt.Sprintf("claimed %d node(s) (%s)", len(acq), req.Intent),
+		Payload: map[string]any{"node_ids": req.NodeIDs, "intent": req.Intent, "ttl_sec": ttl},
+	})
 	return acq, nil
 }
 
@@ -321,6 +331,24 @@ func (e *Engine) SetPolicy(ctx context.Context, pol *store.AgentPolicy) (*store.
 	if err := e.Store.UpsertPolicy(ctx, pol); err != nil {
 		return nil, err
 	}
+	sev := "info"
+	if pol.Enabled && len(pol.DenyTiers) > 0 {
+		sev = "warn"
+	}
+	e.EmitEvent(ctx, store.AuditEvent{
+		Kind:     "policy.updated",
+		Severity: sev,
+		Actor:    pol.UpdatedBy,
+		Summary:  fmt.Sprintf("policy %s (pattern=%s enabled=%v deny=%v approval=%v)", pol.PolicyID, pol.AgentPattern, pol.Enabled, pol.DenyTiers, pol.RequireApprovalTiers),
+		Payload: map[string]any{
+			"policy_id":              pol.PolicyID,
+			"agent_pattern":          pol.AgentPattern,
+			"enabled":                pol.Enabled,
+			"deny_tiers":             pol.DenyTiers,
+			"require_approval_tiers": pol.RequireApprovalTiers,
+			"max_mutations":          pol.MaxMutations,
+		},
+	})
 	return pol, nil
 }
 
@@ -389,6 +417,13 @@ func (e *Engine) Begin(ctx context.Context, req BeginReq) (*BeginResult, error) 
 		res.ActiveClaims = acq
 		res.OtherClaims = conflicts
 	}
+	e.EmitEvent(ctx, store.AuditEvent{
+		Kind:    "tx.begin",
+		Actor:   req.AgentID,
+		TxID:    branch.TxID,
+		Summary: fmt.Sprintf("opened CoW branch %s (%s)", branch.TxID, req.Description),
+		Payload: map[string]any{"description": req.Description, "claim_nodes": req.ClaimNodes},
+	})
 	return res, nil
 }
 
@@ -544,13 +579,22 @@ func (e *Engine) Patch(ctx context.Context, req PatchReq) (*PatchResult, error) 
 	}
 
 	sens := e.sensitiveAttrsFor(ctx, pKey, tName)
+	maskedCfg := MaskMap(effCfg, sens)
+	e.EmitEvent(ctx, store.AuditEvent{
+		Kind:    "tx.patch",
+		Actor:   branch.AgentID,
+		TxID:    req.TxID,
+		NodeID:  req.NodeID,
+		Summary: fmt.Sprintf("%s %s (%s) on branch %s", op, req.NodeID, tName, req.TxID),
+		Payload: map[string]any{"op": string(op), "type_name": tName, "patch_seq": patch.Seq},
+	})
 	return &PatchResult{
 		TxID:            req.TxID,
 		PatchSeq:        patch.Seq,
 		NodeID:          req.NodeID,
 		Op:              string(op),
 		ExtractedRefs:   extractedRefs,
-		EffectiveConfig: MaskMap(effCfg, sens),
+		EffectiveConfig: maskedCfg,
 	}, nil
 }
 
@@ -623,8 +667,41 @@ func (e *Engine) Simulate(ctx context.Context, req SimulateReq) (*SimulationResu
 		return nil, err
 	}
 
-	// Persist simulation receipt on tx_branch without touching persisted nodes/edges!
-	summaryBytes, _ := json.Marshal(sim.Summary)
+	// Persist rich sensitive-masked simulation preview on tx_branch so live UI renders exact diffs & risk!
+	type previewAction struct {
+		NodeID          string     `json:"node_id"`
+		TypeName        string     `json:"type_name"`
+		Action          string     `json:"action"`
+		RiskTier        string     `json:"risk_tier"`
+		RequiresReplace []string   `json:"requires_replace,omitempty"`
+		DiffText        string     `json:"diff_text,omitempty"`
+		Diffs           []AttrDiff `json:"diffs,omitempty"`
+	}
+	previews := make([]previewAction, 0, len(sim.Actions))
+	for _, a := range sim.Actions {
+		if a.Action == "NOOP" {
+			continue
+		}
+		previews = append(previews, previewAction{
+			NodeID:          a.NodeID,
+			TypeName:        a.TypeName,
+			Action:          a.Action,
+			RiskTier:        string(a.Risk.Tier),
+			RequiresReplace: a.RequiresReplace,
+			DiffText:        a.DiffText,
+			Diffs:           a.Diffs,
+		})
+	}
+	summaryBytes, _ := json.Marshal(map[string]any{
+		"summary":           sim.Summary,
+		"max_tier":          sim.Policy.MaxTier,
+		"allowed":           sim.Policy.Allowed,
+		"approval_required": sim.Policy.ApprovalRequired,
+		"approval_reasons":  sim.Policy.ApprovalReasons,
+		"denied_reasons":    sim.Policy.DeniedReasons,
+		"impact_affected":   sim.Impact.TotalAffected,
+		"actions":           previews,
+	})
 	branch.PlanDigest = sim.PlanDigest
 	branch.PlanSummaryJSON = string(summaryBytes)
 	branch.Status = store.TxSimulated
@@ -632,6 +709,26 @@ func (e *Engine) Simulate(ctx context.Context, req SimulateReq) (*SimulationResu
 	if err := e.Store.UpdateTxBranch(ctx, branch); err != nil {
 		return nil, err
 	}
+	sev := "info"
+	if !sim.Policy.Allowed {
+		sev = "critical"
+	} else if sim.Policy.ApprovalRequired || sim.Policy.MaxTier == risk.TierIrreversible {
+		sev = "warn"
+	}
+	e.EmitEvent(ctx, store.AuditEvent{
+		Kind:     "tx.simulate",
+		Severity: sev,
+		Actor:    branch.AgentID,
+		TxID:     branch.TxID,
+		RiskTier: string(sim.Policy.MaxTier),
+		Summary:  fmt.Sprintf("simulated %s (+%d ~%d -%d ±%d) tier=%s approval_required=%v", branch.TxID, sim.Summary["CREATE"], sim.Summary["UPDATE"], sim.Summary["DELETE"], sim.Summary["REPLACE"], sim.Policy.MaxTier, sim.Policy.ApprovalRequired),
+		Payload: map[string]any{
+			"plan_digest":       sim.PlanDigest,
+			"summary":           sim.Summary,
+			"approval_required": sim.Policy.ApprovalRequired,
+			"actions":           previews,
+		},
+	})
 	return sim, nil
 }
 
@@ -1111,6 +1208,14 @@ func (e *Engine) Approve(ctx context.Context, req ApproveReq) (*store.TxApproval
 	if err := e.Store.UpdateTxBranch(ctx, branch); err != nil {
 		return nil, err
 	}
+	e.EmitEvent(ctx, store.AuditEvent{
+		Kind:     "tx.approve",
+		Severity: "success",
+		Actor:    req.Approver,
+		TxID:     req.TxID,
+		Summary:  fmt.Sprintf("approved %s (digest %s) by %s: %s", req.TxID, shortDigest(req.PlanDigest), req.Approver, req.Reason),
+		Payload:  map[string]any{"plan_digest": req.PlanDigest, "reason": req.Reason},
+	})
 	return app, nil
 }
 
@@ -1239,6 +1344,15 @@ func (e *Engine) Commit(ctx context.Context, req CommitReq) (*CommitResult, erro
 
 	// 2. Non-overridable Policy & Digest-Bound Approval Gate!
 	if !sim.Policy.Allowed {
+		e.EmitEvent(ctx, store.AuditEvent{
+			Kind:     "tx.commit.blocked",
+			Severity: "critical",
+			Actor:    branch.AgentID,
+			TxID:     req.TxID,
+			RiskTier: string(sim.Policy.MaxTier),
+			Summary:  fmt.Sprintf("commit blocked by policy on %s: %s", req.TxID, strings.Join(sim.Policy.DeniedReasons, "; ")),
+			Payload:  map[string]any{"plan_digest": req.PlanDigest, "denied_reasons": sim.Policy.DeniedReasons},
+		})
 		return nil, protocol.NewError(
 			protocol.ErrPolicyBlocked,
 			fmt.Sprintf("commit blocked by agent capability policy: %s", strings.Join(sim.Policy.DeniedReasons, "; ")),
@@ -1253,6 +1367,15 @@ func (e *Engine) Commit(ctx context.Context, req CommitReq) (*CommitResult, erro
 			return nil, err
 		}
 		if app == nil {
+			e.EmitEvent(ctx, store.AuditEvent{
+				Kind:     "tx.approval_required",
+				Severity: "warn",
+				Actor:    branch.AgentID,
+				TxID:     req.TxID,
+				RiskTier: string(sim.Policy.MaxTier),
+				Summary:  fmt.Sprintf("awaiting human approval for %s (%s): %s", req.TxID, shortDigest(req.PlanDigest), strings.Join(sim.Policy.ApprovalReasons, "; ")),
+				Payload:  map[string]any{"plan_digest": req.PlanDigest, "reasons": sim.Policy.ApprovalReasons},
+			})
 			return nil, protocol.NewError(
 				protocol.ErrApprovalRequired,
 				fmt.Sprintf("human approval required for (tx_id=%s, plan_digest=%s): %s", req.TxID, req.PlanDigest, strings.Join(sim.Policy.ApprovalReasons, "; ")),
@@ -1306,6 +1429,17 @@ func (e *Engine) Commit(ctx context.Context, req CommitReq) (*CommitResult, erro
 	defer func() {
 		_ = e.Store.ReleaseLease(ctx, mutIDs, branch.AgentID, runID)
 	}()
+
+	e.EmitEvent(ctx, store.AuditEvent{
+		Kind:     "tx.commit.start",
+		Severity: "info",
+		Actor:    branch.AgentID,
+		TxID:     req.TxID,
+		RunID:    runID,
+		RiskTier: string(sim.Policy.MaxTier),
+		Summary:  fmt.Sprintf("starting fenced commit %s (%d mutation(s))", runID, len(mutIDs)),
+		Payload:  map[string]any{"nodes": mutIDs, "plan_digest": req.PlanDigest},
+	})
 
 	// 4. Save pre-commit RunSnapshots for every mutating node (for manual or automatic rollback).
 	snapTime := e.now()
@@ -1617,6 +1751,17 @@ func (e *Engine) Commit(ctx context.Context, req CommitReq) (*CommitResult, erro
 		}
 		summary[pa.Action]++
 		liveMu.Unlock()
+		e.EmitEvent(ctx, store.AuditEvent{
+			Kind:     "tx.commit.node",
+			Severity: "info",
+			Actor:    branch.AgentID,
+			TxID:     req.TxID,
+			RunID:    runID,
+			NodeID:   nid,
+			RiskTier: string(pa.Risk.Tier),
+			Summary:  fmt.Sprintf("%s %s (token=%d)", pa.Action, nid, tok),
+			Payload:  map[string]any{"action": pa.Action, "fencing_token": tok, "diffs": pa.Diffs},
+		})
 		return nil
 	}
 
@@ -1673,6 +1818,15 @@ func (e *Engine) Commit(ctx context.Context, req CommitReq) (*CommitResult, erro
 			if rbErr != nil {
 				details["rollback_error"] = rbErr.Error()
 			}
+			e.EmitEvent(ctx, store.AuditEvent{
+				Kind:     "oracle.failed",
+				Severity: "critical",
+				Actor:    branch.AgentID,
+				TxID:     req.TxID,
+				RunID:    runID,
+				Summary:  fmt.Sprintf("post-apply probe failed for %s (auto_rollback=%v)", runID, autoRollback && rbErr == nil),
+				Payload:  details,
+			})
 			return nil, protocol.NewError(
 				protocol.ErrOracleFailed,
 				fmt.Sprintf("post-apply convergence oracle failed for run %s (auto_rollback=%v)", runID, autoRollback && rbErr == nil),
@@ -1704,6 +1858,16 @@ func (e *Engine) Commit(ctx context.Context, req CommitReq) (*CommitResult, erro
 		_ = e.Store.CompleteIdempotencyKey(ctx, req.IdempotencyKey, runID, store.IdemCompleted, string(respBytes), e.IdemRetentionTTLSec, e.now())
 		completedIdem = true
 	}
+	e.EmitEvent(ctx, store.AuditEvent{
+		Kind:     "tx.commit.done",
+		Severity: "success",
+		Actor:    branch.AgentID,
+		TxID:     req.TxID,
+		RunID:    runID,
+		RiskTier: string(sim.Policy.MaxTier),
+		Summary:  fmt.Sprintf("committed %s (+%d ~%d -%d ±%d)", runID, summary["CREATE"], summary["UPDATE"], summary["DELETE"], summary["REPLACE"]),
+		Payload:  map[string]any{"summary": summary, "node_count": len(appliedNodes)},
+	})
 	return result, nil
 }
 
@@ -1723,6 +1887,17 @@ func (e *Engine) Abort(ctx context.Context, txID, agentID string) error {
 	if err := e.Store.UpdateTxBranch(ctx, branch); err != nil {
 		return err
 	}
+	actor := agentID
+	if actor == "" {
+		actor = branch.AgentID
+	}
+	e.EmitEvent(ctx, store.AuditEvent{
+		Kind:     "tx.abort",
+		Severity: "warn",
+		Actor:    actor,
+		TxID:     txID,
+		Summary:  fmt.Sprintf("aborted branch %s", txID),
+	})
 	return e.Store.ReleaseClaims(ctx, agentID, txID, nil)
 }
 
@@ -1775,7 +1950,19 @@ func (e *Engine) Rollback(ctx context.Context, req RollbackReq) (*RollbackResult
 		_ = e.Store.ReleaseLease(ctx, nodeIDs, agentID, rbRunID)
 	}()
 
-	return e.rollbackRunWithLease(ctx, req.RunID, tokens, req.Force)
+	rbRes, err := e.rollbackRunWithLease(ctx, req.RunID, tokens, req.Force)
+	if err != nil {
+		return nil, err
+	}
+	e.EmitEvent(ctx, store.AuditEvent{
+		Kind:     "tx.rollback",
+		Severity: "warn",
+		Actor:    agentID,
+		RunID:    req.RunID,
+		Summary:  fmt.Sprintf("rolled back %s (restored=%d deleted=%d)", req.RunID, len(rbRes.RestoredNodes), len(rbRes.DeletedNodes)),
+		Payload:  map[string]any{"restored": rbRes.RestoredNodes, "deleted": rbRes.DeletedNodes, "force": req.Force},
+	})
+	return rbRes, nil
 }
 
 func (e *Engine) rollbackRunWithLease(ctx context.Context, runID string, leaseTokens map[string]int64, force bool) (*RollbackResult, error) {

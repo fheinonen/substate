@@ -386,6 +386,37 @@ type Store interface {
 	UpsertBlueprint(ctx context.Context, bp *BlueprintRecord) error
 	GetBlueprint(ctx context.Context, blueprintID, version string) (*BlueprintRecord, error)
 	ListBlueprints(ctx context.Context) ([]BlueprintRecord, error)
+
+	// Persistent Real-Time Audit Event Log (cross-process SSE / watch tailing)
+	AppendAuditEvent(ctx context.Context, ev *AuditEvent) error
+	ListAuditEventsSince(ctx context.Context, afterSeq int64, limit int) ([]AuditEvent, error)
+	ListRecentRuns(ctx context.Context, limit int) ([]RunSummary, error)
+}
+
+// AuditEvent is an append-only, sensitive-masked real-time event persisted in the GraphStore
+// so `substate ui` (SSE) and `substate watch` stream live activity across all agent processes.
+type AuditEvent struct {
+	Seq       int64          `json:"seq"`
+	EventID   string         `json:"event_id"`
+	Timestamp int64          `json:"timestamp"`
+	Kind      string         `json:"kind"`     // tx.begin | tx.patch | tx.simulate | tx.approve | tx.commit.start | tx.commit.node | tx.commit.done | tx.rollback | tx.abort | tx.rebase | claim.acquire | oracle.failed | drift.detected | drift.auto_remediated | drift.resolved | policy.updated
+	Severity  string         `json:"severity"` // info | warn | critical | success
+	Actor     string         `json:"actor,omitempty"`
+	TxID      string         `json:"tx_id,omitempty"`
+	RunID     string         `json:"run_id,omitempty"`
+	NodeID    string         `json:"node_id,omitempty"`
+	RiskTier  string         `json:"risk_tier,omitempty"`
+	Summary   string         `json:"summary"`
+	Payload   map[string]any `json:"payload,omitempty"`
+}
+
+// RunSummary summarizes a committed run from run_snapshots for live operator rollback UI.
+type RunSummary struct {
+	RunID     string   `json:"run_id"`
+	TxID      string   `json:"tx_id"`
+	NodeCount int      `json:"node_count"`
+	Nodes     []string `json:"nodes"`
+	CreatedAt int64    `json:"created_at"`
 }
 
 // OpenStore dispatches a DSN to Postgres (`postgres://` or `postgresql://`) or SQLite.
